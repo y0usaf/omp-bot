@@ -382,10 +382,31 @@ end
 
 local registered = ""
 
+local function owner_file(name: string): string
+	return STATE .. "/bots/" .. name .. "/owner"
+end
+
+local function parked_pane(cx: WindowCx, name: string): number?
+	local path = owner_file(name)
+	if not tern.fs.exists(path) then
+		return nil
+	end
+	local id = tonumber((tern.fs.read(path):match("^%s*(%d+)")))
+	if not id then
+		return nil
+	end
+	for _, pane in ipairs(cx.session:panes()) do
+		if pane.pane == id and pane.parked and pane.exited == nil then
+			return pane.pane
+		end
+	end
+	return nil
+end
+
 local function register(bots: { Bot })
 	local tabs = {}
 	for _, bot in ipairs(bots) do
-		tabs[bot.name] = { command = command(bot.name), tint = bot.tint }
+		tabs[bot.name] = { command = command(bot.name), tint = bot.tint, owner = owner_file(bot.name) }
 	end
 	local text = tern.json.encode(tabs)
 	if text ~= registered then
@@ -405,23 +426,64 @@ local function show(bots: { Bot })
 end
 
 local function open(cx: WindowCx, bot: Bot, new: boolean?)
-	local id = cx.layout:new_tab({ command = command(bot.name, new and bot.tint or nil) })
-	if not id then
-		cx:toast("error", "Could not open " .. bot.name)
-		return
+	local tab: number? = nil
+	if not new then
+		local parked = parked_pane(cx, bot.name)
+		if parked then
+			tab = cx.layout:move_to_new_tab(parked, nil, { focus = true })
+		end
 	end
-	local tab = cx.session:tab_of(id) or id
+	if not tab then
+		local id = cx.layout:new_tab({ command = command(bot.name, new and bot.tint or nil) })
+		if not id then
+			cx:toast("error", "Could not open " .. bot.name)
+			return
+		end
+		tab = cx.session:tab_of(id) or id
+	end
 	cx.layout:name_tab(tab, bot.name)
 	if bot.tint then
 		cx.layout:color_tab(tab, bot.tint :: any)
 	end
 end
 
+local function replace_exited(cx: WindowCx, pane: number, bot: Bot): boolean
+	local info = cx.session:pane(pane)
+	if not (info and info.exited ~= nil) then
+		return false
+	end
+	local tab = cx.session:tab_of(pane)
+	local parked = parked_pane(cx, bot.name)
+	if parked and tab then
+		local moved = cx.layout:move_to_tab(parked, tab, { focus = true })
+		if moved then
+			cx.layout:close(pane)
+			if bot.tint then
+				cx.layout:color_tab(tab, bot.tint :: any)
+			end
+			return true
+		end
+	end
+	local repl = cx.layout:split(pane, "right", { command = command(bot.name) })
+	if not repl then
+		return false
+	end
+	cx.layout:close(pane)
+	local rtab = cx.session:tab_of(repl)
+	if rtab and bot.tint then
+		cx.layout:color_tab(rtab, bot.tint :: any)
+	end
+	return true
+end
+
 local function open_all(cx: WindowCx)
 	local names = open_names(cx)
 	for _, bot in ipairs(roster()) do
-		if not names[bot.name] then
+		local pane = names[bot.name]
+		if not pane then
 			open(cx, bot)
+		else
+			replace_exited(cx, pane, bot)
 		end
 	end
 end
@@ -537,7 +599,9 @@ local function new_bot(cx: WindowCx)
 		if item.bot then
 			local pane = open_names(cx2)[item.bot.name]
 			if pane then
-				cx2.layout:focus(pane)
+				if not replace_exited(cx2, pane, item.bot) then
+					cx2.layout:focus(pane)
+				end
 			else
 				open(cx2, item.bot)
 			end

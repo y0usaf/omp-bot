@@ -64,8 +64,17 @@ export PATH="$root/tools/$name/bin:$PATH"
 [ "$(field work)" != true ] || set -- -e "$root/omp/work.ts" "$@"
 model=$(field model)
 model=${model:-${OMP_BOT_MODEL:-}}
+thinking=
+case $model in
+*:off | *:minimal | *:low | *:medium | *:high | *:xhigh | *:max | *:auto)
+	thinking=${model##*:}
+	model=${model%:*}
+	;;
+esac
+[ -z "$thinking" ] || set -- --thinking "$thinking" "$@"
 [ -z "$model" ] || set -- --model "$model" "$@"
 export OMP_BOT_HELPER_MODEL="$model"
+export OMP_BOT_HELPER_THINKING="$thinking"
 [ ! -f "$dir/config.yml" ] || set -- --config "$dir/config.yml" "$@"
 export OMP_BOT_HELPER_CONFIG="$dir/config.yml"
 post() {
@@ -87,10 +96,19 @@ post() {
 		done
 	done
 }
+mailer=
+summariser=
+cleanup() {
+	rc=$?
+	trap - EXIT
+	[ -z "$summariser" ] || kill "$summariser" 2>/dev/null || true
+	[ -z "$mailer" ] || kill "$mailer" 2>/dev/null || true
+	exit "$rc"
+}
+trap cleanup EXIT
 [ -n "${boxed:-}" ] || "$root/bin/omp-bot-helper" reap || true
 post &
 mailer=$!
-trap 'kill "$mailer" 2>/dev/null' EXIT
 memory=$(field memory)
 memory=${memory:-optchat}
 export OMP_BOT_MEMORY="$memory"
@@ -102,22 +120,90 @@ optchat)
 	set -- -e "$OMP_BOT_OPTCHAT/extension.ts" --config "$root/omp/memory.yml" "$@"
 	"$root/bin/omp-bot-memory" "$name" >>"$dir/optchat/optchatd.log" 2>&1 &
 	summariser=$!
-	trap 'kill "$summariser" "$mailer" 2>/dev/null' EXIT
 	;;
 none) ;;
 *) echo "omp-bot: $name has unknown memory '$memory' (optchat or none)" >&2; exit 1 ;;
 esac
+find_detached_orphan() {
+	info=$(tern inspect --json 2>/dev/null) || return 1
+	[ -n "$info" ] || return 1
+	attached=$(printf '%s' "$info" | jq -c '[.sessions[]?.tabs[]?.blocks[]?.id]') || return 1
+	windows=$(printf '%s' "$info" | jq -r '[.clients[]? | select(.kind != "cli" and ((.window // "") != "")) | .window] | unique | .[]') || windows=
+	if [ -n "$windows" ]; then
+		extra=$(printf '%s\n' "$windows" | while IFS= read -r w; do
+			tern inspect --window "$w" --json 2>/dev/null | jq -r '.sessions[]?.tabs[]?.blocks[]?.id' || true
+		done | jq -s '.')
+		[ -z "$extra" ] || attached=$(jq -cn --argjson a "$attached" --argjson b "$extra" '($a + $b) | unique')
+	fi
+	owner=$(tr -cd '0-9' <"$dir/owner" 2>/dev/null || true)
+	if [ -n "$owner" ] && [ "$owner" != "${TERN_PANE:-}" ]; then
+		if printf '%s' "$attached" | jq -e --argjson id "$owner" 'index($id) != null' >/dev/null; then
+			return 1
+		fi
+		if printf '%s' "$info" | jq -e --argjson id "$owner" 'any(.detached[]?; .id == $id and .exited == null)' >/dev/null; then
+			printf '%s\n' "$owner"
+			return 0
+		fi
+	fi
+	orphan=$(printf '%s' "$info" | jq -r --arg n "$name" --arg self "${TERN_PANE:-}" --argjson att "$attached" '
+		[
+			.detached[]?
+			| select(.exited == null)
+			| select((.id | tostring) != $self)
+			| .id as $id | select(($att | index($id)) == null)
+			| select(
+				((.args // []) | join(" ")) as $a
+				| ($a | endswith("/bin/omp-bot\u0027 \u0027" + $n + "\u0027"))
+				or ($a | contains("/bin/omp-bot\u0027 \u0027" + $n + "\u0027 "))
+				or ($a | endswith("/omp-bot " + $n))
+				or ((.program // "" | endswith("/omp-bot")) and ((.args // [])[0] == $n))
+			)
+			| .id
+		][0] // empty
+	') || return 1
+	[ -n "$orphan" ] || return 1
+	printf '%s\n' "$orphan"
+}
+reclaim_detached() {
+	[ -n "${TERN_PANE:-}" ] && command -v tern >/dev/null 2>&1 || return 1
+	orphan=$(find_detached_orphan) || return 1
+	waited=0
+	while [ "$(tern inspect --json 2>/dev/null | jq -r --argjson id "$orphan" '[.panes[]? | select(.pane == $id) | .working][0] // false')" = true ]; do
+		[ "$waited" != 0 ] || echo "omp-bot: $name is finishing a turn in a detached pane ($orphan); taking over once idle…" >&2
+		[ "$waited" -lt 300 ] || return 1
+		sleep 2
+		waited=$((waited + 2))
+		still=$(find_detached_orphan) || return 1
+		[ "$still" = "$orphan" ] || return 1
+	done
+	still=$(find_detached_orphan) || return 1
+	[ "$still" = "$orphan" ] || return 1
+	echo "omp-bot: taking over detached $name pane ($orphan)…" >&2
+	tern close "$orphan" >/dev/null 2>&1 || true
+	i=0
+	while [ "$i" -lt 20 ]; do
+		flock -n -E 75 -o "$dir/lock" true 2>/dev/null && return 0
+		sleep 0.25
+		i=$((i + 1))
+	done
+	return 1
+}
 set -- -e "$root/omp/core.ts" -e "$root/omp/mail.ts" -e "$root/omp/cwd.ts" -e "$root/omp/done.ts" -e "$root/omp/supervise.ts" --config "$root/omp/demo.yml" --session-dir "$dir/sessions" "$@"
 export OMP_BOT_RELAUNCH="$dir/relaunch.$$"
 rm -f "$OMP_BOT_RELAUNCH"
 starts=0
+reclaims=0
 while :; do
 	code=0
 	[ "$memory" != optchat ] || flock -n -E 75 -o "$dir/lock" "$root/bin/omp-bot-trim" "$dir/sessions" || true
 	session=$(ls -t "$dir/sessions"/*.jsonl 2>/dev/null | head -n 1) || session=
 	started=$(date +%s)
-	flock -n -E 75 -o "$dir/lock" "$omp" -e "$root/omp/omp-bot.ts" ${session:+--restore} ${session:+"$session"} "$@" || code=$?
+	flock -n -E 75 -o "$dir/lock" sh -c 'owner=$1; shift; if [ -n "${TERN_PANE:-}" ]; then printf "%s\n" "$TERN_PANE" >"$owner.tmp" && mv -f "$owner.tmp" "$owner"; else rm -f "$owner"; fi; exec "$@"' _ "$dir/owner" "$omp" -e "$root/omp/omp-bot.ts" ${session:+--restore} ${session:+"$session"} "$@" || code=$?
 	if [ "$code" = 75 ]; then
+		if [ "$reclaims" -lt 2 ] && reclaim_detached; then
+			reclaims=$((reclaims + 1))
+			continue
+		fi
 		echo "omp-bot: $name is already open somewhere else" >&2
 		exit 75
 	fi
