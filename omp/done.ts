@@ -35,6 +35,7 @@ function normalizeAudit(raw) {
 async function loadGoldfish() {
 	const candidates = [
 		process.env.OMP_GOLDFISH_EXT,
+		join(homedir(), ".omp", "agent", "ext", "goldfish", "goldfish.ts"),
 		join(homedir(), ".omp", "agent", "ext", "goldfish.ts"),
 	].filter(Boolean);
 	for (const candidate of candidates) {

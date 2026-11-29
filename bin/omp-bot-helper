@@ -1,90 +1,1192 @@
 #!/usr/bin/env bun
-import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, openSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import {
+	appendFileSync,
+	closeSync,
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	openSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import { send } from "../omp/mail.ts";
-import { STATE } from "../omp/paths.ts";
+import { STATE as RAW_STATE } from "../omp/paths.ts";
+
+type JobState =
+	| "starting"
+	| "running"
+	| "done"
+	| "failed"
+	| "check_failed"
+	| "audit_failed"
+	| "audit_rethink"
+	| "timeout"
+	| "killed"
+	| "lost";
+
+type GoldfishKind = "design" | "code" | "repo";
+
+interface GoldfishSpec {
+	kind: GoldfishKind;
+	targets: string[];
+	base?: string;
+	rounds: number;
+}
+
+interface JobSpec {
+	name: string;
+	run_id: string;
+	task: string;
+	cwd: string;
+	worktree: string;
+	repo: string;
+	read_only: boolean;
+	check: string;
+	check_rounds: number;
+	check_timeout: number;
+	goldfish?: GoldfishSpec;
+	max_time: number;
+}
+
+interface JobStatus {
+	name: string;
+	state: JobState;
+	run_id: string;
+	started_at: string;
+	finished_at: string;
+	cwd: string;
+	worktree: string;
+	repo: string;
+	read_only: boolean;
+	check_rounds: number;
+	audit_rounds: number;
+	child_pid: string;
+	rc: string;
+	verdict: string;
+	summary: string;
+	task: string;
+	legacy?: boolean;
+}
+
+interface GoldfishFinding {
+	severity: "blocking" | "note";
+	file: string;
+	line: number;
+	issue: string;
+	scenario: string;
+	fix: string;
+}
+
+interface GoldfishOutput {
+	verdict: "SHIP" | "FIX_FIRST" | "RETHINK";
+	summary: string;
+	findings: GoldfishFinding[];
+	model?: string;
+}
 
 const fail = (text: string): never => {
 	console.error(`omp-bot-helper: ${text}`);
 	process.exit(2);
 };
-const bot = process.env.OMP_BOT_NAME || fail("only a bot can run helpers (OMP_BOT_NAME is unset)");
+
+const usage =
+	"usage: omp-bot-helper [--bot NAME] start [FLAGS] NAME [TASK] | list [--json] | tail NAME | kill NAME | clean NAME [--force] | reap";
+
+const rawArgs = process.argv.slice(2);
+let cliBot = "";
+const restArgs: string[] = [];
+for (let i = 0; i < rawArgs.length; i++) {
+	const a = rawArgs[i];
+	if (restArgs.length === 0 && a === "--bot") {
+		if (i + 1 >= rawArgs.length) fail("--bot requires a value");
+		cliBot = rawArgs[++i];
+		continue;
+	}
+	if (restArgs.length === 0 && a.startsWith("--bot=")) {
+		cliBot = a.slice(6);
+		continue;
+	}
+	restArgs.push(a);
+}
+
+const bot = cliBot || process.env.OMP_BOT_NAME || fail("only a bot can run helpers (OMP_BOT_NAME is unset and --bot not provided)");
+if (!/^[A-Za-z0-9._-]+$/.test(bot) || bot.startsWith(".")) fail(`bad bot name "${bot}"`);
+
+const STATE = resolve(RAW_STATE);
 const dir = join(STATE, "bots", bot);
 const home = join(dir, "helper-jobs");
-const [cmd, name, ...words] = process.argv.slice(2);
-const usage = "usage: omp-bot-helper start NAME [TASK] | list | tail NAME | kill NAME  (TASK from stdin when omitted)";
+const [cmd, ...cmdArgs] = restArgs;
+
 const at = (n: string) => {
 	if (!/^[A-Za-z0-9._-]+$/.test(n) || n.startsWith(".")) fail(`bad helper name "${n}"`);
 	return join(home, n);
 };
-const read = (path: string) => (existsSync(path) ? readFileSync(path, "utf8").trim() : "");
+
+const pathExists = (path: string) => {
+	try {
+		lstatSync(path);
+		return true;
+	} catch {
+		return false;
+	}
+};
+const read = (path: string) => {
+	try {
+		return readFileSync(path, "utf8").trim();
+	} catch {
+		return "";
+	}
+};
+const readRaw = (path: string) => {
+	try {
+		return readFileSync(path, "utf8");
+	} catch {
+		return "";
+	}
+};
+function readJson<T>(path: string): T | undefined {
+	try {
+		return JSON.parse(readFileSync(path, "utf8")) as T;
+	} catch {
+		return undefined;
+	}
+}
+const writeAtomic = (path: string, content: string) => {
+	const tmp = `${path}.tmp.${process.pid}`;
+	writeFileSync(tmp, content);
+	renameSync(tmp, path);
+};
+const readStatus = (h: string) => readJson<JobStatus>(join(h, "status.json"));
+const writeStatus = (h: string, st: JobStatus) => writeAtomic(join(h, "status.json"), `${JSON.stringify(st, null, 2)}\n`);
+const isTerminal = (s: string) => s !== "starting" && s !== "running";
+
 const boot = () => read("/proc/sys/kernel/random/boot_id");
 const started = (pid: number) => {
 	const stat = read(`/proc/${pid}/stat`);
-	return stat ? stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] : "";
+	if (!stat) return "";
+	const idx = stat.lastIndexOf(")");
+	return idx >= 0 ? (stat.slice(idx + 2).split(" ")[19] ?? "") : "";
 };
 const identity = (pid: number) => `${pid} ${boot()} ${started(pid)}`;
-const jobs = () => (existsSync(home) ? readdirSync(home, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name).sort() : []);
-const live = (h: string) => {
-	const [pid, id, start] = read(join(h, "pid")).split(" ");
+const liveId = (idStr: string) => {
+	if (!idStr) return 0;
+	const [pid, id, start] = idStr.trim().split(" ");
 	const n = Number(pid);
 	return Number.isInteger(n) && n > 0 && !!id && id === boot() && !!start && start === started(n) ? n : 0;
 };
-const state = (h: string) => {
+const live = (h: string) => liveId(read(join(h, "pid")));
+const liveChild = (h: string) => liveId(readStatus(h)?.child_pid || "");
+
+const killSafe = (pid: number, sig: NodeJS.Signals) => {
+	try {
+		process.kill(pid, sig);
+	} catch {}
+};
+const killGroupSafe = (pid: number, sig: NodeJS.Signals) => {
+	try {
+		process.kill(-pid, sig);
+	} catch {
+		killSafe(pid, sig);
+	}
+};
+
+const jobs = () =>
+	existsSync(home)
+		? readdirSync(home, { withFileTypes: true })
+				.filter(e => e.isDirectory())
+				.map(e => e.name)
+				.sort()
+		: [];
+
+const legacyStatus = (h: string, n: string): JobStatus => {
+	const rc = read(join(h, "rc"));
+	const st: JobState = rc
+		? rc === "0"
+			? "done"
+			: rc === "killed"
+				? "killed"
+				: rc === "lost"
+					? "lost"
+					: "failed"
+		: live(h)
+			? "running"
+			: "lost";
+	return {
+		name: n,
+		state: st,
+		run_id: "",
+		started_at: "",
+		finished_at: "",
+		cwd: read(join(h, "cwd")),
+		worktree: "",
+		repo: "",
+		read_only: false,
+		check_rounds: 0,
+		audit_rounds: 0,
+		child_pid: "",
+		rc,
+		verdict: "",
+		summary: "",
+		task: read(join(h, "task")),
+		legacy: true,
+	};
+};
+
+const stateLabel = (h: string) => {
+	const st = readStatus(h);
+	if (st) {
+		if (!isTerminal(st.state)) return live(h) ? "running" : "lost (no exit recorded; killed by a reboot or crash)";
+		if (st.state === "done") return "done";
+		if (st.state === "killed") return "stopped by kill";
+		if (st.state === "lost") return "lost (killed by a reboot or crash before it finished)";
+		if (st.state === "timeout") return "timed out";
+		if (st.state === "check_failed") return "check failed";
+		if (st.state === "audit_rethink") return "audit rethink";
+		if (st.state === "audit_failed") return "audit failed";
+		return `failed (exit ${st.rc || "1"})`;
+	}
 	const rc = read(join(h, "rc"));
 	if (rc) return rc === "0" ? "done" : rc === "killed" ? "stopped by kill" : rc === "lost" ? "lost (killed by a reboot or crash before it finished)" : `failed (exit ${rc})`;
 	return live(h) ? "running" : "lost (no exit recorded; killed by a reboot or crash)";
 };
 
+const tailText = (text: string, max: number) => (text.length > max ? `…${text.slice(-max)}` : text);
+
 function report(h: string) {
 	const n = h.slice(home.length + 1);
+	const st = readStatus(h);
 	const out = read(join(h, "out"));
-	const tail = out.length > 6000 ? `…${out.slice(-6000)}` : out || read(join(h, "err")).slice(-2000) || "(no output)";
-	send(dir, bot, `Helper ${n} ${state(h)}. Task: ${read(join(h, "task")).slice(0, 300)}\n\n${tail}\n\nFull output: ${join(h, "out")}`, 1);
+	const tail = out ? tailText(out, 6000) : read(join(h, "err")).slice(-2000) || "(no output)";
+	const meta: string[] = [];
+	if (st?.worktree) meta.push(`Worktree: ${st.worktree}`);
+	if (st?.verdict) meta.push(`Goldfish: ${st.verdict}`);
+	if (st?.summary) meta.push(`Summary: ${st.summary}`);
+	const header = `Helper ${n} ${stateLabel(h)}. Task: ${read(join(h, "task")).slice(0, 300)}`;
+	const body = meta.length ? `${header}\n${meta.join("\n")}\n\n${tail}\n\nFull output: ${join(h, "out")}` : `${header}\n\n${tail}\n\nFull output: ${join(h, "out")}`;
+	send(dir, bot, body, 1);
 }
 
+const parseIntClamped = (raw: string, flag: string, min: number, max: number) => {
+	if (!/^-?\d+$/.test(raw.trim())) fail(`${flag} requires an integer (got "${raw}")`);
+	const n = Number.parseInt(raw.trim(), 10);
+	return Math.max(min, Math.min(max, n));
+};
+
+const git = (repo: string, args: string[]) =>
+	spawnSync("git", ["-C", repo, ...args], { encoding: "utf8" });
+
+const removeWorktreePath = (wtPath: string, repos: string[]) => {
+	const seen = new Set<string>();
+	for (const r of repos) {
+		if (!r || seen.has(r) || !existsSync(r)) continue;
+		seen.add(r);
+		git(r, ["worktree", "remove", "--force", "--", wtPath]);
+		git(r, ["worktree", "prune"]);
+	}
+	if (pathExists(wtPath)) rmSync(wtPath, { recursive: true, force: true });
+	for (const r of seen) git(r, ["worktree", "prune"]);
+};
+
+const parseGoldfish = (spec: string, cwd: string): { kind: GoldfishKind; targets: string[] } => {
+	const idx = spec.indexOf(":");
+	if (idx <= 0) fail(`bad --goldfish "${spec}" (expected KIND:TARGET[,TARGET...])`);
+	const kind = spec.slice(0, idx).trim();
+	if (kind !== "design" && kind !== "code" && kind !== "repo") fail(`bad --goldfish kind "${kind}" (expected design, code, or repo)`);
+	const rawTargets = spec.slice(idx + 1).split(",");
+	const targets: string[] = [];
+	for (const t of rawTargets) {
+		const trimmed = t.trim();
+		if (!trimmed) fail(`empty target in --goldfish "${spec}"`);
+		targets.push(resolve(cwd, trimmed));
+	}
+	if (!targets.length) fail(`no targets in --goldfish "${spec}"`);
+	return { kind, targets };
+};
+
+const formatFindings = (audit: GoldfishOutput) => {
+	const lines: string[] = [`Goldfish verdict: ${audit.verdict}`];
+	if (audit.summary) lines.push(`Summary: ${audit.summary}`);
+	const findings = Array.isArray(audit.findings) ? audit.findings : [];
+	for (const f of findings) {
+		lines.push(`- [${f.severity}] ${f.file}:${f.line} — ${f.issue}`);
+		if (f.scenario) lines.push(`  Scenario: ${f.scenario}`);
+		if (f.fix) lines.push(`  Fix: ${f.fix}`);
+	}
+	return lines.join("\n");
+};
+
+const childCleanEnv = (): Record<string, string | undefined> => {
+	const env: Record<string, string | undefined> = { ...process.env };
+	delete env.OMP_BOT_NAME;
+	delete env.OMP_BOT_MEMORY;
+	delete env.OPTCHAT_DIR;
+	delete env.OPTCHAT_BOT;
+	delete env.OPTCHAT_BOTS;
+	return env;
+};
+
 if (cmd === "start") {
+	let name = "";
+	let cwdArg = "";
+	let worktreeRepo = "";
+	let worktreeRef = "";
+	let force = false;
+	let readOnly = false;
+	let checkCmd = "";
+	let checkRoundsExplicit: number | undefined;
+	let checkTimeout = 300;
+	let goldfishRaw = "";
+	let goldfishBase = "";
+	let auditRounds = 2;
+	let maxTime = 3600;
+	const taskWords: string[] = [];
+	let endOfFlags = false;
+
+	const valueFlags = new Set([
+		"--cwd",
+		"--worktree",
+		"--ref",
+		"--check",
+		"--check-rounds",
+		"--check-timeout",
+		"--goldfish",
+		"--base",
+		"--audit-rounds",
+		"--max-time",
+	]);
+	const boolFlags = new Set(["--force", "--read-only"]);
+
+	for (let i = 0; i < cmdArgs.length; i++) {
+		const a = cmdArgs[i];
+		if (!endOfFlags && a === "--") {
+			endOfFlags = true;
+			continue;
+		}
+		if (!endOfFlags) {
+			const eq = a.indexOf("=");
+			const flag = eq > 0 ? a.slice(0, eq) : a;
+			if (boolFlags.has(a)) {
+				if (a === "--force") force = true;
+				else if (a === "--read-only") readOnly = true;
+				continue;
+			}
+			if (valueFlags.has(flag)) {
+				let val = "";
+				if (eq > 0) val = a.slice(eq + 1);
+				else {
+					if (i + 1 >= cmdArgs.length) fail(`${flag} requires a value`);
+					val = cmdArgs[++i];
+				}
+				if (flag === "--cwd") cwdArg = val;
+				else if (flag === "--worktree") worktreeRepo = val;
+				else if (flag === "--ref") worktreeRef = val;
+				else if (flag === "--check") checkCmd = val;
+				else if (flag === "--check-rounds") checkRoundsExplicit = parseIntClamped(val, "--check-rounds", 0, 5);
+				else if (flag === "--check-timeout") checkTimeout = parseIntClamped(val, "--check-timeout", 10, 3600);
+				else if (flag === "--goldfish") goldfishRaw = val;
+				else if (flag === "--base") goldfishBase = val;
+				else if (flag === "--audit-rounds") auditRounds = parseIntClamped(val, "--audit-rounds", 1, 3);
+				else if (flag === "--max-time") maxTime = parseIntClamped(val, "--max-time", 30, 28800);
+				continue;
+			}
+			if (a.startsWith("-") && a !== "-") fail(`unknown option "${a}"`);
+		}
+		if (!name) {
+			name = a;
+			endOfFlags = true;
+		} else {
+			taskWords.push(a);
+		}
+	}
+
 	if (!name) fail(usage);
 	const h = at(name);
-	if (live(h)) fail(`${name} is already running`);
-	const task = (words.length ? words.join(" ") : await Bun.stdin.text()).trim() || fail("the task is empty");
+	if (live(h) || liveChild(h)) fail(`${name} is already running`);
+	if (cwdArg && worktreeRepo) fail("--cwd and --worktree are mutually exclusive");
+	if (worktreeRef && !worktreeRepo) fail("--ref requires --worktree");
+	if (goldfishBase && !goldfishRaw) fail("--base requires --goldfish");
+
+	const checkRounds = checkRoundsExplicit !== undefined ? checkRoundsExplicit : 2;
+	if (readOnly && goldfishRaw) fail("--read-only cannot be combined with --goldfish");
+	if (readOnly && ((checkRoundsExplicit !== undefined && checkRoundsExplicit > 0) || (Boolean(checkCmd) && checkRounds > 0))) {
+		fail("--read-only cannot be combined with --check-rounds > 0");
+	}
+	if (checkCmd && !checkCmd.trim()) fail("--check command is empty");
+
+	let cwd = process.cwd();
+	let repo = "";
+	let worktree = "";
+	const wtRoot = join(dir, "worktrees");
+
+	if (cwdArg) {
+		cwd = resolve(cwdArg);
+		if (!existsSync(cwd) || !statSync(cwd).isDirectory()) fail(`--cwd directory does not exist: ${cwd}`);
+	} else if (worktreeRepo) {
+		cwd = join(wtRoot, name);
+	}
+
+	let goldfish: GoldfishSpec | undefined;
+	if (goldfishRaw) {
+		const parsed = parseGoldfish(goldfishRaw, cwd);
+		goldfish = {
+			kind: parsed.kind,
+			targets: parsed.targets,
+			...(goldfishBase ? { base: goldfishBase } : {}),
+			rounds: auditRounds,
+		};
+	}
+
+	const task = (taskWords.length ? taskWords.join(" ") : await Bun.stdin.text()).trim() || fail("the task is empty");
+
+	const prev = readStatus(h);
+	const defaultWt = join(wtRoot, name);
+	if (worktreeRepo) {
+		repo = resolve(worktreeRepo);
+		const checkRepo = git(repo, ["rev-parse", "--git-dir"]);
+		if (checkRepo.status !== 0) fail(`not a git repo: ${repo}`);
+		if (!worktreeRef && !force) {
+			const dirty = git(repo, ["status", "--porcelain"]);
+			if (dirty.status !== 0) fail(`git status failed in ${repo}: ${(dirty.stderr || "").trim()}`);
+			if ((dirty.stdout || "").trim().length > 0) fail(`repo ${repo} has uncommitted changes (pass --ref or --force)`);
+		}
+		git(repo, ["worktree", "prune"]);
+		worktree = defaultWt;
+		const existingPaths: string[] = [];
+		if (pathExists(worktree)) existingPaths.push(worktree);
+		if (prev?.worktree && prev.worktree !== worktree && pathExists(prev.worktree)) existingPaths.push(prev.worktree);
+		if (existingPaths.length > 0) {
+			if (!force) fail(`worktree ${existingPaths[0]} already exists (pass --force or run clean ${name})`);
+			for (const p of existingPaths) {
+				removeWorktreePath(p, [prev?.repo || "", repo]);
+			}
+		} else if (prev?.worktree && prev.repo && prev.repo !== repo && existsSync(prev.repo)) {
+			git(prev.repo, ["worktree", "prune"]);
+		}
+		mkdirSync(wtRoot, { recursive: true });
+		const add = git(repo, ["worktree", "add", "--detach", "--", worktree, worktreeRef || "HEAD"]);
+		if (add.status !== 0) fail(`git worktree add failed: ${(add.stderr || add.stdout || "").trim()}`);
+		cwd = worktree;
+	} else {
+		const existingPaths: string[] = [];
+		if (prev?.worktree && pathExists(prev.worktree)) existingPaths.push(prev.worktree);
+		if (pathExists(defaultWt) && !existingPaths.includes(defaultWt)) existingPaths.push(defaultWt);
+		if (existingPaths.length > 0) {
+			if (!force) fail(`worktree ${existingPaths[0]} already exists (pass --force or run clean ${name})`);
+			for (const p of existingPaths) {
+				removeWorktreePath(p, [prev?.repo || ""]);
+			}
+		} else if (prev?.worktree && prev.repo && existsSync(prev.repo)) {
+			git(prev.repo, ["worktree", "prune"]);
+		}
+	}
+
+	const runId = randomBytes(8).toString("hex");
 	mkdirSync(h, { recursive: true });
-	for (const f of ["pid", "rc", "out", "err"]) writeFileSync(join(h, f), "");
+	writeAtomic(join(h, "pid"), "");
+	for (const f of ["rc", "out", "err"]) writeFileSync(join(h, f), "");
+	rmSync(join(h, "check-last.txt"), { force: true });
+	rmSync(join(h, "check.out"), { force: true });
+	rmSync(join(h, "audit.out"), { force: true });
+	rmSync(join(h, "audit.err"), { force: true });
 	writeFileSync(join(h, "task"), task);
-	const script = 'env -u OMP_BOT_MEMORY -u OPTCHAT_DIR -u OPTCHAT_BOT -u OPTCHAT_BOTS omp ${OMP_BOT_HELPER_MODEL:+--model "$OMP_BOT_HELPER_MODEL"} ${OMP_BOT_HELPER_THINKING:+--thinking "$OMP_BOT_HELPER_THINKING"} $( [ -f "${OMP_BOT_HELPER_CONFIG:-}" ] && printf %s "--config=$OMP_BOT_HELPER_CONFIG") -p "$(cat "$2/task")" >"$2/out" 2>"$2/err"; echo $? >"$2/rc"; exec "$0" report "$1"';
-	const child = spawn("sh", ["-c", script, process.argv[1], name, h], { cwd: process.cwd(), detached: true, stdio: ["ignore", openSync(join(h, "log"), "a"), openSync(join(h, "log"), "a")] });
-	writeFileSync(join(h, "pid"), child.pid ? identity(child.pid) : "");
-	writeFileSync(join(h, "cwd"), process.cwd());
+	writeFileSync(join(h, "cwd"), cwd);
+
+	const cfg: Record<string, unknown> = {
+		bash: { autoBackground: { enabled: false } },
+		eval: { autoBackground: { enabled: false } },
+		advisor: { enabled: false },
+	};
+	if (readOnly) {
+		cfg.tools = { xdev: false };
+		cfg.mcp = { enableProjectConfig: false };
+		cfg.grep = { enabled: true };
+		cfg.glob = { enabled: true };
+		cfg.find = { enabled: "on" };
+	}
+	writeFileSync(join(h, "config.yml"), JSON.stringify(cfg));
+
+	const jobSpec: JobSpec = {
+		name,
+		run_id: runId,
+		task,
+		cwd,
+		worktree,
+		repo,
+		read_only: readOnly,
+		check: checkCmd.trim(),
+		check_rounds: checkRounds,
+		check_timeout: checkTimeout,
+		...(goldfish ? { goldfish } : {}),
+		max_time: maxTime,
+	};
+	writeAtomic(join(h, "job.json"), `${JSON.stringify(jobSpec, null, 2)}\n`);
+
+	const initialStatus: JobStatus = {
+		name,
+		state: "starting",
+		run_id: runId,
+		started_at: new Date().toISOString(),
+		finished_at: "",
+		cwd,
+		worktree,
+		repo,
+		read_only: readOnly,
+		check_rounds: 0,
+		audit_rounds: 0,
+		child_pid: "",
+		rc: "",
+		verdict: "",
+		summary: "",
+		task,
+	};
+	writeStatus(h, initialStatus);
+
+	const logFd = openSync(join(h, "log"), "a");
+	const child = spawn(process.execPath, [resolve(process.argv[1]), "--bot", bot, "_run", name, runId], {
+		cwd,
+		env: { ...process.env, OMP_BOT_STATE: STATE },
+		detached: true,
+		stdio: ["ignore", logFd, logFd],
+	});
+	closeSync(logFd);
+	writeAtomic(join(h, "pid"), child.pid ? identity(child.pid) : "");
 	child.unref();
 	console.log(`Started ${name} (pid ${child.pid}). Its result arrives as a note to yourself; end this turn instead of waiting.`);
+} else if (cmd === "_run") {
+	const [name, runId] = cmdArgs;
+	if (!name || !runId) process.exit(1);
+	const h = at(name);
+	const job = readJson<JobSpec>(join(h, "job.json"));
+	const diskStatus = readStatus(h);
+	if (!job || !diskStatus || job.run_id !== runId || diskStatus.run_id !== runId) process.exit(1);
+
+	const st: JobStatus = { ...diskStatus, state: "running" };
+	writeStatus(h, st);
+
+	const saveStatus = (patch: Partial<JobStatus>) => {
+		Object.assign(st, patch);
+		writeStatus(h, st);
+	};
+
+	const deadlineMs = performance.now() + job.max_time * 1000;
+	const remainingMs = () => Math.max(0, deadlineMs - performance.now());
+
+	let stopping = false;
+	let activeChildPgid = 0;
+	let signalEscalationTimer: ReturnType<typeof setTimeout> | null = null;
+	let finalized = false;
+
+	const onStopSignal = () => {
+		if (stopping) return;
+		stopping = true;
+		if (activeChildPgid > 0) {
+			const pgid = activeChildPgid;
+			killSafe(-pgid, "SIGTERM");
+			signalEscalationTimer = setTimeout(() => {
+				killSafe(-pgid, "SIGKILL");
+			}, 2000);
+			signalEscalationTimer.unref();
+		}
+	};
+	process.on("SIGTERM", onStopSignal);
+	process.on("SIGINT", onStopSignal);
+
+	const finalize = (finalState: JobState, rcVal: string, extra?: Partial<JobStatus>) => {
+		if (finalized) return;
+		const latest = readStatus(h);
+		if (!latest || latest.run_id !== runId || isTerminal(latest.state)) {
+			finalized = true;
+			return;
+		}
+		finalized = true;
+		saveStatus({
+			...extra,
+			state: finalState,
+			rc: rcVal,
+			child_pid: "",
+			finished_at: new Date().toISOString(),
+		});
+		writeFileSync(join(h, "rc"), rcVal);
+		report(h);
+	};
+
+	const runDetached = (
+		bin: string,
+		args: string[],
+		opts: {
+			cwd: string;
+			env: Record<string, string | undefined>;
+			timeoutMs: number;
+			stdoutPath: string;
+			stderrPath: string;
+			append?: boolean;
+			immediateKillOnTimeout?: boolean;
+		},
+	): Promise<{ code: number; signal: string | null; timedOut: boolean; error?: string }> => {
+		if (stopping) return Promise.resolve({ code: 143, signal: "SIGTERM", timedOut: false });
+		return new Promise(resolveRun => {
+			const mode = opts.append ? "a" : "w";
+			const outFd = openSync(opts.stdoutPath, mode);
+			const errFd = opts.stderrPath === opts.stdoutPath ? outFd : openSync(opts.stderrPath, mode);
+			let child: ChildProcess;
+			try {
+				child = spawn(bin, args, {
+					cwd: opts.cwd,
+					env: opts.env,
+					detached: true,
+					stdio: ["ignore", outFd, errFd],
+				});
+			} catch (err) {
+				closeSync(outFd);
+				if (errFd !== outFd) closeSync(errFd);
+				resolveRun({ code: 127, signal: null, timedOut: false, error: String(err) });
+				return;
+			}
+			closeSync(outFd);
+			if (errFd !== outFd) closeSync(errFd);
+
+			const pgid = child.pid ?? 0;
+			activeChildPgid = pgid;
+			if (pgid > 0) saveStatus({ child_pid: identity(pgid) });
+
+			let timedOut = false;
+			let settled = false;
+			let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+			let timeoutEscalation: ReturnType<typeof setTimeout> | null = null;
+
+			const cleanup = () => {
+				if (timeoutTimer) clearTimeout(timeoutTimer);
+				if (timeoutEscalation) clearTimeout(timeoutEscalation);
+				if (signalEscalationTimer) {
+					clearTimeout(signalEscalationTimer);
+					signalEscalationTimer = null;
+				}
+				if (pgid > 0) killSafe(-pgid, "SIGKILL");
+				activeChildPgid = 0;
+				saveStatus({ child_pid: "" });
+			};
+
+			if (stopping && pgid > 0) {
+				killSafe(-pgid, "SIGTERM");
+				signalEscalationTimer = setTimeout(() => {
+					killSafe(-pgid, "SIGKILL");
+				}, 2000);
+				signalEscalationTimer.unref();
+			}
+
+			const effectiveTimeout = Math.max(1, opts.timeoutMs);
+			timeoutTimer = setTimeout(() => {
+				timedOut = true;
+				if (pgid > 0) {
+					if (opts.immediateKillOnTimeout) {
+						killSafe(-pgid, "SIGKILL");
+					} else {
+						killSafe(-pgid, "SIGTERM");
+						timeoutEscalation = setTimeout(() => {
+							killSafe(-pgid, "SIGKILL");
+						}, 2000);
+						timeoutEscalation.unref();
+					}
+				}
+			}, effectiveTimeout);
+			timeoutTimer.unref();
+
+			child.once("error", err => {
+				if (settled) return;
+				settled = true;
+				cleanup();
+				resolveRun({ code: 127, signal: null, timedOut, error: err.message });
+			});
+
+			child.once("exit", (code, signal) => {
+				if (settled) return;
+				settled = true;
+				cleanup();
+				resolveRun({ code: code ?? (signal ? 1 : 0), signal, timedOut });
+			});
+		});
+	};
+
+	const buildOmpArgs = (prompt: string) => {
+		const args: string[] = ["--no-session"];
+		if (process.env.OMP_BOT_HELPER_MODEL) args.push("--model", process.env.OMP_BOT_HELPER_MODEL);
+		if (process.env.OMP_BOT_HELPER_THINKING) args.push("--thinking", process.env.OMP_BOT_HELPER_THINKING);
+		if (process.env.OMP_BOT_HELPER_CONFIG && existsSync(process.env.OMP_BOT_HELPER_CONFIG)) {
+			args.push(`--config=${process.env.OMP_BOT_HELPER_CONFIG}`);
+		}
+		args.push(`--config=${join(h, "config.yml")}`);
+		if (job.read_only) {
+			args.push("--no-extensions");
+			const extDir = join(homedir(), ".omp", "agent", "ext");
+			for (const extFile of ["crest-auth.ts", "crest-reroute.ts"]) {
+				const extPath = join(extDir, extFile);
+				if (existsSync(extPath)) args.push("-e", extPath);
+			}
+			args.push("--no-skills", "--no-rules", "--no-lsp", "--tools=read,grep,glob");
+		}
+		args.push("-p", "--", prompt);
+		return args;
+	};
+
+	const ompBin = process.env.OMP_HELPER_BIN || "omp";
+	const goldfishBin = process.env.OMP_GOLDFISH_AUDIT_BIN || "goldfish-audit";
+	let ompPass = 0;
+
+	const runOmpPass = async (prompt: string, label: string) => {
+		ompPass += 1;
+		const append = ompPass > 1;
+		if (append) {
+			appendFileSync(join(h, "out"), `\n=== pass ${ompPass} (${label}) ===\n`);
+		}
+		return await runDetached(ompBin, buildOmpArgs(prompt), {
+			cwd: job.cwd,
+			env: childCleanEnv(),
+			timeoutMs: remainingMs(),
+			stdoutPath: join(h, "out"),
+			stderrPath: join(h, "err"),
+			append,
+		});
+	};
+
+	const runCheckLoop = async (): Promise<
+		| { status: "passed"; checkFile: string }
+		| { status: "killed" }
+		| { status: "timeout" }
+		| { status: "omp_failed"; code: number }
+		| { status: "check_failed"; summary: string }
+	> => {
+		while (true) {
+			if (stopping) return { status: "killed" };
+			const rem = remainingMs();
+			if (rem <= 0) return { status: "timeout" };
+			const checkOutPath = join(h, "check.out");
+			const cappedByMaxTime = rem <= job.check_timeout * 1000;
+			const checkTimeoutMs = cappedByMaxTime ? rem : job.check_timeout * 1000;
+			const res = await runDetached("sh", ["-c", job.check], {
+				cwd: job.cwd,
+				env: childCleanEnv(),
+				timeoutMs: checkTimeoutMs,
+				stdoutPath: checkOutPath,
+				stderrPath: checkOutPath,
+				append: false,
+				immediateKillOnTimeout: true,
+			});
+			const checkOutput = readRaw(checkOutPath).trim();
+			if (stopping) return { status: "killed" };
+			if (res.code === 0 && !res.timedOut) {
+				const checkFile = join(h, "check-last.txt");
+				writeAtomic(
+					checkFile,
+					`command: ${job.check}\nexit_code: 0\n\n${tailText(checkOutput, 40000)}\n`,
+				);
+				return { status: "passed", checkFile };
+			}
+			if ((res.timedOut && cappedByMaxTime) || remainingMs() <= 0) return { status: "timeout" };
+			const reason = res.timedOut ? `timed out after ${job.check_timeout}s` : `exit code ${res.code}`;
+			if (st.check_rounds >= job.check_rounds) {
+				const summary = `Check failed (${reason}): ${job.check}`;
+				appendFileSync(join(h, "out"), `\n=== ${summary} ===\n${tailText(checkOutput, 4000) || "(no output)"}\n`);
+				return { status: "check_failed", summary };
+			}
+			saveStatus({ check_rounds: st.check_rounds + 1 });
+			if (stopping) return { status: "killed" };
+			if (remainingMs() <= 0) return { status: "timeout" };
+			const fixPrompt = [
+				"Original task:",
+				job.task,
+				"",
+				`The verification command failed (check retry ${st.check_rounds} of ${job.check_rounds}):`,
+				`Command: ${job.check}`,
+				`Result: ${reason}`,
+				"",
+				"Output (tail):",
+				tailText(checkOutput, 6000) || "(no output)",
+				"",
+				"Fix the root cause so the verification command passes, then stop.",
+			].join("\n");
+			const fixRes = await runOmpPass(fixPrompt, `check-fix ${st.check_rounds}`);
+			if (stopping) return { status: "killed" };
+			if (fixRes.timedOut || remainingMs() <= 0) return { status: "timeout" };
+			if (fixRes.code !== 0) return { status: "omp_failed", code: fixRes.code || 1 };
+		}
+	};
+
+	const main = async () => {
+		if (stopping) {
+			finalize("killed", "killed");
+			process.exit(0);
+		}
+		if (remainingMs() <= 0) {
+			finalize("timeout", "124", { summary: `Exceeded --max-time ${job.max_time}s` });
+			process.exit(0);
+		}
+
+		const initRes = await runOmpPass(job.task, "initial");
+		if (stopping) {
+			finalize("killed", "killed");
+			process.exit(0);
+		}
+		if (initRes.timedOut || remainingMs() <= 0) {
+			finalize("timeout", "124", { summary: `Exceeded --max-time ${job.max_time}s` });
+			process.exit(0);
+		}
+		if (initRes.code !== 0) {
+			const rcStr = String(initRes.code || 1);
+			finalize("failed", rcStr, { summary: initRes.error ? `omp error: ${initRes.error}` : `omp exited ${rcStr}` });
+			process.exit(0);
+		}
+
+		let lastCheckFile = "";
+		if (job.check) {
+			const cr = await runCheckLoop();
+			if (cr.status === "killed") {
+				finalize("killed", "killed");
+				process.exit(0);
+			}
+			if (cr.status === "timeout") {
+				finalize("timeout", "124", { summary: `Exceeded --max-time ${job.max_time}s` });
+				process.exit(0);
+			}
+			if (cr.status === "omp_failed") {
+				const rcStr = String(cr.code || 1);
+				finalize("failed", rcStr, { summary: `omp fix pass exited ${rcStr}` });
+				process.exit(0);
+			}
+			if (cr.status === "check_failed") {
+				finalize("check_failed", "1", { summary: cr.summary });
+				process.exit(0);
+			}
+			lastCheckFile = cr.checkFile;
+		}
+
+		if (!job.goldfish) {
+			finalize("done", "0");
+			process.exit(0);
+		}
+
+		const gf = job.goldfish;
+		while (true) {
+			if (stopping) {
+				finalize("killed", "killed");
+				process.exit(0);
+			}
+			const rem = remainingMs();
+			if (rem <= 0) {
+				finalize("timeout", "124", { summary: `Exceeded --max-time ${job.max_time}s` });
+				process.exit(0);
+			}
+
+			const auditArgs: string[] = ["--kind", gf.kind];
+			for (const target of gf.targets) auditArgs.push("--target", target);
+			if (gf.base) auditArgs.push("--base", gf.base);
+			if (lastCheckFile && existsSync(lastCheckFile)) auditArgs.push("--check-file", lastCheckFile);
+			auditArgs.push("--cwd", job.cwd);
+
+			const auditOutPath = join(h, "audit.out");
+			const auditErrPath = join(h, "audit.err");
+			const auditRes = await runDetached(goldfishBin, auditArgs, {
+				cwd: job.cwd,
+				env: childCleanEnv(),
+				timeoutMs: rem,
+				stdoutPath: auditOutPath,
+				stderrPath: auditErrPath,
+				append: false,
+			});
+
+			if (stopping) {
+				finalize("killed", "killed");
+				process.exit(0);
+			}
+			if (auditRes.timedOut || remainingMs() <= 0) {
+				finalize("timeout", "124", { summary: `Exceeded --max-time ${job.max_time}s` });
+				process.exit(0);
+			}
+
+			const rawAudit = readRaw(auditOutPath).trim();
+			const rawAuditErr = readRaw(auditErrPath).trim();
+			let parsed: GoldfishOutput | undefined;
+			if (auditRes.code === 0 && rawAudit) {
+				try {
+					const obj = JSON.parse(rawAudit) as GoldfishOutput;
+					if (obj && (obj.verdict === "SHIP" || obj.verdict === "FIX_FIRST" || obj.verdict === "RETHINK")) {
+						parsed = obj;
+					}
+				} catch {}
+			}
+			if (!parsed) {
+				const detail = auditRes.error || tailText(rawAuditErr || rawAudit, 500) || `exit ${auditRes.code}`;
+				const summary = `goldfish-audit failed: ${detail}`;
+				appendFileSync(join(h, "out"), `\n=== ${summary} ===\n`);
+				finalize("audit_failed", "1", { summary });
+				process.exit(0);
+			}
+
+			saveStatus({ verdict: parsed.verdict, summary: parsed.summary || "" });
+
+			if (parsed.verdict === "SHIP") {
+				appendFileSync(join(h, "out"), `\n=== Goldfish: SHIP ===\n${parsed.summary || ""}\n`);
+				finalize("done", "0", { verdict: "SHIP", summary: parsed.summary || "SHIP" });
+				process.exit(0);
+			}
+
+			if (parsed.verdict === "RETHINK") {
+				appendFileSync(join(h, "out"), `\n=== Goldfish: RETHINK ===\n${formatFindings(parsed)}\n`);
+				finalize("audit_rethink", "1", { verdict: "RETHINK", summary: parsed.summary || "RETHINK" });
+				process.exit(0);
+			}
+
+			if (st.audit_rounds >= gf.rounds) {
+				appendFileSync(join(h, "out"), `\n=== Goldfish: FIX_FIRST (rounds exhausted) ===\n${formatFindings(parsed)}\n`);
+				finalize("audit_failed", "1", { verdict: "FIX_FIRST", summary: parsed.summary || "Goldfish FIX_FIRST rounds exhausted" });
+				process.exit(0);
+			}
+
+			saveStatus({ audit_rounds: st.audit_rounds + 1 });
+			if (stopping) {
+				finalize("killed", "killed");
+				process.exit(0);
+			}
+			if (remainingMs() <= 0) {
+				finalize("timeout", "124", { summary: `Exceeded --max-time ${job.max_time}s` });
+				process.exit(0);
+			}
+
+			const findings = Array.isArray(parsed.findings) ? parsed.findings : [];
+			const blocking = findings
+				.filter(f => f && f.severity === "blocking")
+				.map(f => `- ${f.file}:${f.line} — ${f.issue}\n  Scenario: ${f.scenario}\n  Fix: ${f.fix}`)
+				.join("\n");
+			const fixPrompt = [
+				"Original task:",
+				job.task,
+				"",
+				`Goldfish blind audit returned FIX_FIRST (round ${st.audit_rounds} of ${gf.rounds}).`,
+				`Summary: ${parsed.summary || "(none)"}`,
+				"",
+				"Fix these concrete blocking defects:",
+				blocking || formatFindings(parsed),
+				"",
+				"Apply minimal, complete fixes for every blocking finding, then stop.",
+			].join("\n");
+
+			const fixRes = await runOmpPass(fixPrompt, `audit-fix ${st.audit_rounds}`);
+			if (stopping) {
+				finalize("killed", "killed");
+				process.exit(0);
+			}
+			if (fixRes.timedOut || remainingMs() <= 0) {
+				finalize("timeout", "124", { summary: `Exceeded --max-time ${job.max_time}s` });
+				process.exit(0);
+			}
+			if (fixRes.code !== 0) {
+				const rcStr = String(fixRes.code || 1);
+				finalize("failed", rcStr, { summary: `omp audit-fix pass exited ${rcStr}` });
+				process.exit(0);
+			}
+
+			if (job.check) {
+				const cr = await runCheckLoop();
+				if (cr.status === "killed") {
+					finalize("killed", "killed");
+					process.exit(0);
+				}
+				if (cr.status === "timeout") {
+					finalize("timeout", "124", { summary: `Exceeded --max-time ${job.max_time}s` });
+					process.exit(0);
+				}
+				if (cr.status === "omp_failed") {
+					const rcStr = String(cr.code || 1);
+					finalize("failed", rcStr, { summary: `omp fix pass exited ${rcStr}` });
+					process.exit(0);
+				}
+				if (cr.status === "check_failed") {
+					finalize("check_failed", "1", { summary: cr.summary });
+					process.exit(0);
+				}
+				lastCheckFile = cr.checkFile;
+			}
+		}
+	};
+
+	try {
+		await main();
+	} catch (err) {
+		if (activeChildPgid > 0) killSafe(-activeChildPgid, "SIGKILL");
+		const msg = err instanceof Error ? err.message : String(err);
+		try {
+			appendFileSync(join(h, "err"), `\nsupervisor error: ${msg}\n`);
+		} catch {}
+		finalize("failed", "1", { summary: `supervisor error: ${msg}` });
+		process.exit(1);
+	}
 } else if (cmd === "report") {
+	const [name] = cmdArgs;
+	if (!name) fail(usage);
 	report(at(name));
 } else if (cmd === "reap") {
 	for (const n of jobs()) {
 		const h = join(home, n);
-		if (!read(join(h, "rc")) && read(join(h, "pid")) && !live(h)) {
+		const pidStr = read(join(h, "pid"));
+		if (!pidStr || liveId(pidStr)) continue;
+		const st = readStatus(h);
+		if (read(join(h, "pid")) !== pidStr) continue;
+		if (st) {
+			if (!isTerminal(st.state)) {
+				const cpid = liveId(st.child_pid || "");
+				if (cpid > 0) killGroupSafe(cpid, "SIGKILL");
+				writeStatus(h, {
+					...st,
+					state: "lost",
+					child_pid: "",
+					finished_at: new Date().toISOString(),
+					rc: "lost",
+				});
+				writeFileSync(join(h, "rc"), "lost");
+				report(h);
+			}
+		} else if (!read(join(h, "rc"))) {
+			if (read(join(h, "pid")) !== pidStr) continue;
 			writeFileSync(join(h, "rc"), "lost");
 			report(h);
 		}
 	}
 } else if (cmd === "list") {
+	let jsonMode = false;
+	for (const a of cmdArgs) {
+		if (a === "--json") jsonMode = true;
+		else fail(`unknown option "${a}"`);
+	}
 	const names = jobs();
-	if (!names.length) console.log("no helpers");
-	for (const n of names) console.log(`${n}\t${state(join(home, n))}\t${read(join(home, n, "task")).split("\n")[0].slice(0, 80)}`);
+	if (jsonMode) {
+		const rows = names.map(n => {
+			const h = join(home, n);
+			const st = readStatus(h);
+			return st ? { ...st, name: st.name || n } : legacyStatus(h, n);
+		});
+		console.log(JSON.stringify(rows, null, 2));
+	} else {
+		if (!names.length) console.log("no helpers");
+		for (const n of names) {
+			const h = join(home, n);
+			const taskLine = read(join(h, "task")).split("\n")[0].slice(0, 80);
+			console.log(`${n}\t${stateLabel(h)}\t${taskLine}`);
+		}
+	}
 } else if (cmd === "tail") {
+	const [name] = cmdArgs;
 	if (!name) fail(usage);
 	console.log(read(join(at(name), "out")).slice(-4000) || read(join(at(name), "err")).slice(-4000) || "(no output yet)");
 } else if (cmd === "kill") {
+	const [name] = cmdArgs;
 	if (!name) fail(usage);
 	const h = at(name);
-	const pid = live(h) || fail(`${name} is not running`);
-	process.kill(-pid, "SIGTERM");
-	for (let i = 0; i < 50 && live(h); i++) await Bun.sleep(100);
-	if (live(h)) process.kill(-pid, "SIGKILL");
-	if (!read(join(h, "rc"))) {
-		writeFileSync(join(h, "rc"), "killed");
-		report(h);
+	const pid = live(h);
+	const st = readStatus(h);
+	const orphanChildId = !pid && st ? st.child_pid || "" : "";
+	const orphanChildPid = orphanChildId ? liveId(orphanChildId) : 0;
+	if (!pid && !orphanChildPid) fail(`${name} is not running`);
+	if (pid && st) {
+		killSafe(pid, "SIGTERM");
+		for (let i = 0; i < 50 && live(h); i++) await Bun.sleep(100);
+		if (live(h)) {
+			const latest = readStatus(h) || st;
+			const cpid = liveId(latest.child_pid || "");
+			if (cpid > 0) killGroupSafe(cpid, "SIGKILL");
+			killSafe(-pid, "SIGKILL");
+			killSafe(pid, "SIGKILL");
+			for (let i = 0; i < 20 && live(h); i++) await Bun.sleep(50);
+		}
+		const after = readStatus(h);
+		if (after && after.run_id === st.run_id && !isTerminal(after.state)) {
+			const cpid = liveId(after.child_pid || "");
+			if (cpid > 0) {
+				killGroupSafe(cpid, "SIGKILL");
+				for (let i = 0; i < 20 && liveId(after.child_pid || ""); i++) await Bun.sleep(50);
+			}
+			writeStatus(h, {
+				...after,
+				state: "killed",
+				child_pid: "",
+				finished_at: new Date().toISOString(),
+				rc: "killed",
+			});
+			writeFileSync(join(h, "rc"), "killed");
+			report(h);
+		}
+	} else if (orphanChildPid > 0 && st) {
+		killGroupSafe(orphanChildPid, "SIGTERM");
+		for (let i = 0; i < 50 && liveId(orphanChildId); i++) await Bun.sleep(100);
+		if (liveId(orphanChildId)) {
+			killGroupSafe(orphanChildPid, "SIGKILL");
+			for (let i = 0; i < 20 && liveId(orphanChildId); i++) await Bun.sleep(50);
+		}
+		const after = readStatus(h);
+		if (after && after.run_id === st.run_id) {
+			if (!isTerminal(after.state)) {
+				writeStatus(h, {
+					...after,
+					state: "killed",
+					child_pid: "",
+					finished_at: new Date().toISOString(),
+					rc: "killed",
+				});
+				writeFileSync(join(h, "rc"), "killed");
+				report(h);
+			} else if (after.child_pid) {
+				writeStatus(h, { ...after, child_pid: "" });
+			}
+		}
+	} else {
+		killSafe(-pid, "SIGTERM");
+		for (let i = 0; i < 50 && live(h); i++) await Bun.sleep(100);
+		if (live(h)) {
+			killSafe(-pid, "SIGKILL");
+			for (let i = 0; i < 20 && live(h); i++) await Bun.sleep(50);
+		}
+		if (!read(join(h, "rc"))) {
+			writeFileSync(join(h, "rc"), "killed");
+			report(h);
+		}
 	}
 	console.log(`Stopped ${name}; a note with its partial output follows.`);
+} else if (cmd === "clean") {
+	let name = "";
+	let force = false;
+	for (const a of cmdArgs) {
+		if (a === "--force") force = true;
+		else if (a.startsWith("-")) fail(`unknown option "${a}"`);
+		else if (!name) name = a;
+		else fail(usage);
+	}
+	if (!name) fail(usage);
+	const h = at(name);
+	if (!existsSync(h)) fail(`${name} does not exist`);
+	if (live(h) || liveChild(h)) fail(`${name} is still running`);
+	const st = readStatus(h);
+	if (!st || !st.worktree) {
+		console.log(`Nothing to clean for ${name} (no worktree recorded).`);
+		process.exit(0);
+	}
+	if (!st.repo || !existsSync(st.repo)) fail(`cannot clean worktree ${st.worktree}: repo "${st.repo}" not found`);
+	if (pathExists(st.worktree)) {
+		const rm = git(st.repo, ["worktree", "remove", ...(force ? ["--force"] : []), "--", st.worktree]);
+		if (rm.status !== 0) {
+			if (force && lstatSync(st.worktree).isSymbolicLink()) {
+				rmSync(st.worktree, { recursive: true, force: true });
+			} else {
+				fail(`git worktree remove failed: ${(rm.stderr || rm.stdout || "").trim()}`);
+			}
+		}
+	}
+	git(st.repo, ["worktree", "prune"]);
+	writeStatus(h, { ...st, worktree: "" });
+	console.log(`Cleaned worktree for ${name}.`);
 } else fail(usage);
