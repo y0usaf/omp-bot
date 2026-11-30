@@ -1,24 +1,24 @@
-import { AssistantMessageComponent } from "@oh-my-pi/pi-tui/chat/assistant-message";
-import { ToolExecutionComponent } from "@oh-my-pi/pi-tui/chat/tool-execution";
-import { UserMessageComponent } from "@oh-my-pi/pi-tui/chat/user-message";
-import { TranscriptContainer } from "@oh-my-pi/pi-tui/chrome";
-import { Loader } from "@oh-my-pi/pi-tui/components/loader";
-import { col, elapsed, node, row, text } from "@oh-my-pi/pi-tui/native/describe";
-import { isNativeSettled, settleNative } from "@oh-my-pi/pi-tui/native/settle";
-import { replaceTabs, truncateToWidth } from "@oh-my-pi/pi-tui";
 import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import {
+	createRoot,
+	effect,
+	isSettled,
+	jsx,
+	settle,
+	signal,
+	type UiNode,
+} from "@oh-my-pi/pi-tui";
 import { avatarOf, drawAvatar } from "./avatar.ts";
 import { Mark } from "./marks.ts";
 
-const PATCHED = Symbol.for("omp-bot.transcript");
-const HUD_PATCHED = Symbol.for("omp-bot.hud");
-const NONE = col([], { role: "omp.bot.none" });
+const HOOKS = Symbol.for("finix.omp.nativeSurfaceHooks");
+const VOICE_MODE = Symbol.for("finix.omp-work-fold.voiceMode");
 const NAP_MS = Number(process.env.OMP_BOT_NAP_MS) || 45000;
-const HISTORY_CHUNK = 40;
 const IDLE = ["Ready when you are.", "What are we building?", "Standing by.", "Ask me anything."];
 const THINKING = ["Thinking it through", "Mulling it over", "Putting it together"];
 const WORKING = ["Getting it done", "Making progress", "Working on it", "Handling it", "Chipping away"];
-const DOING = {
+const DOING: Record<string, string> = {
 	bash: "Running a few commands",
 	eval: "Running a few commands",
 	ssh: "Running a few commands",
@@ -40,7 +40,7 @@ const DOING = {
 	wait: "Waiting on results",
 	ask: "Needs your input",
 };
-const TOOL_MOOD = {
+const TOOL_MOOD: Record<string, string> = {
 	ask: "blocked",
 	web_search: "searching",
 	edit: "writing",
@@ -50,7 +50,7 @@ const TOOL_MOOD = {
 	message_helper: "sending",
 	mail: "sending",
 };
-const MARK_STATE = {
+const MARK_STATE: Record<string, string> = {
 	thinking: "thinking",
 	talking: "streaming",
 	working: "working",
@@ -62,114 +62,62 @@ const MARK_STATE = {
 	error: "thinking",
 };
 const SETTLE_MS = 8000;
-const KEYS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-const TIMERS = { setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimer: timer => clearTimeout(timer) };
-const GAP_MS = 15 * 60 * 1000;
+const TIMERS = { setTimeout: (fn: () => void, ms: number) => setTimeout(fn, ms), clearTimer: (timer: unknown) => clearTimeout(timer as ReturnType<typeof setTimeout>) };
 const MAX_STEP = 60;
-let lastCx;
+const ASSISTANT_ROLES = new Set(["omp.assistant", "omp.assistant.rewound"]);
 
-function when(ts, hour12, now = new Date()) {
-	const at = new Date(ts);
-	const time = at.toLocaleTimeString([], { hour: "numeric", minute: "2-digit", hour12 });
-	if (at.toDateString() === now.toDateString()) return `Today ${time}`;
-	const yesterday = new Date(now);
-	yesterday.setDate(now.getDate() - 1);
-	if (at.toDateString() === yesterday.toDateString()) return `Yesterday ${time}`;
-	const day = at.getFullYear() === now.getFullYear() ? { weekday: "short", month: "short", day: "numeric" } : { month: "short", day: "numeric", year: "numeric" };
-	return `${at.toLocaleDateString([], day)} ${time}`;
+type NativeNodesTransform = (nodes: readonly UiNode[]) => readonly UiNode[];
+interface NativeSurfaceHook {
+	readonly key: string;
+	readonly order?: number;
+	readonly main?: NativeNodesTransform;
+	readonly dock?: NativeNodesTransform;
+}
+interface NativeSurfaceHookRegistry {
+	list: readonly NativeSurfaceHook[];
+	readonly listeners: Set<() => void>;
+	register(hook: NativeSurfaceHook): () => void;
 }
 
-function apart(ts, previous) {
-	return previous === undefined || ts - previous >= GAP_MS || new Date(ts).toDateString() !== new Date(previous).toDateString();
+function registry(): NativeSurfaceHookRegistry {
+	const g = globalThis as Record<symbol, NativeSurfaceHookRegistry | undefined>;
+	return (g[HOOKS] ??= {
+		list: [],
+		listeners: new Set(),
+		register(hook: NativeSurfaceHook) {
+			this.list = [...this.list.filter(h => h.key !== hook.key), hook].sort(
+				(a, b) => (a.order ?? 0) - (b.order ?? 0),
+			);
+			for (const fn of this.listeners) fn();
+			return () => {
+				this.list = this.list.filter(h => h !== hook);
+				for (const fn of this.listeners) fn();
+			};
+		},
+	});
 }
 
-function textKey(value) {
-	return String(value ?? "").trim().slice(0, 200);
-}
-
-function firstText(content) {
-	if (typeof content === "string") return content;
-	return (Array.isArray(content) ? content : []).find(part => part?.type === "text")?.text ?? "";
-}
-
-function entryText(entry) {
-	return entry?.type === "message" && (entry.message?.role === "user" || entry.message?.role === "assistant") ? firstText(entry.message.content) : "";
-}
-
-class Clock {
-	constructor(session) {
-		this.session = session;
-		this.read = 0;
-		this.texts = new Map();
-		this.calls = new Map();
-	}
-
-	sync() {
-		const entries = this.session?.getEntries?.() ?? [];
-		for (; this.read < entries.length; this.read++) {
-			const entry = entries[this.read];
-			const ts = Date.parse(entry?.timestamp ?? "");
-			if (!Number.isFinite(ts)) continue;
-			if (entry.message?.role === "assistant") {
-				for (const part of entry.message.content ?? []) if (part?.type === "toolCall" && part.id) this.calls.set(part.id, ts);
-			}
-			const key = textKey(entryText(entry));
-			if (!key) continue;
-			const list = this.texts.get(key);
-			if (list) list.push(ts);
-			else this.texts.set(key, [ts]);
-		}
-	}
-
-	find(described) {
-		const call = described?.p?.key;
-		if (typeof call === "string" && this.calls.has(call)) return this.calls.get(call);
-		return this.texts.get(textKey(bodyText(described)))?.pop();
-	}
-}
-
-class BotTime {
-	constructor(ts, user) {
-		this.ts = ts;
-		this.user = user;
-	}
-
-	invalidate() {}
-
-	render(width) {
-		const label = when(this.ts);
-		return [truncateToWidth(`${" ".repeat(Math.max(0, Math.floor((width - label.length) / 2)))}${label}`, width)];
-	}
-
-	describe(cx) {
-		return text(when(this.ts, cx?.hour12), { role: this.user ? "omp.bot.time.you" : "omp.bot.time.reply", wrap: "none" });
-	}
-}
-
-function pick(list, seed) {
+function pick<T>(list: readonly T[], seed: number): T {
 	return list[Math.abs(seed) % list.length];
 }
 
-function same(a, b) {
-	return a.length === b.length && a.every((item, i) => item === b[i]);
-}
-
-function cleanStep(value) {
+function cleanStep(value: unknown): string {
 	if (typeof value !== "string") return "";
 	const step = value.replace(/\s+/g, " ").trim();
 	if (!step) return "";
 	return step.length > MAX_STEP ? `${step.slice(0, MAX_STEP - 1).trimEnd()}…` : step;
 }
 
-function taskStep(args) {
+function taskStep(args: Record<string, unknown> | undefined): string {
 	if (!Array.isArray(args?.tasks)) return "";
-	const names = args.tasks.map(t => (typeof t?.name === "string" ? t.name.trim() : "")).filter(Boolean);
+	const names = args.tasks.map((t: Record<string, unknown>) => (typeof t?.name === "string" ? t.name.trim() : "")).filter(Boolean);
 	if (names.length > 0) return names.join(", ");
-	return typeof args.tasks[0]?.task === "string" ? args.tasks[0].task : "";
+	const first = args.tasks[0] as Record<string, unknown> | undefined;
+	return typeof first?.task === "string" ? first.task : "";
 }
 
-function stepOf(event, captured) {
-	const args = event.args && typeof event.args === "object" ? event.args : undefined;
+function stepOf(event: { intent?: unknown; args?: unknown; toolName?: string }, captured?: string): string {
+	const args = event.args && typeof event.args === "object" ? (event.args as Record<string, unknown>) : undefined;
 	for (const value of [event.intent, captured, args?.i, args?.toolSummary, args?.title, event.toolName === "task" ? taskStep(args) : undefined]) {
 		const step = cleanStep(value);
 		if (step) return step;
@@ -178,6 +126,29 @@ function stepOf(event, captured) {
 }
 
 class Bot {
+	name: string;
+	look: ReturnType<typeof avatarOf>;
+	tint: string;
+	mark: Mark | undefined;
+	markGen: number;
+	mood: string;
+	line: string;
+	hero: boolean;
+	turnStart: number;
+	submitted: number;
+	active: boolean;
+	stopped: boolean;
+	running: Map<string, { mood: string; label: string }>;
+	intents: Map<string, string>;
+	tui: { requestRender?: () => void } | undefined;
+	clock: { setTimeout: (fn: () => void, ms: number) => unknown; clearTimer: (timer: unknown) => void } | undefined;
+	published: string | undefined;
+	live: boolean;
+	moodAt: number;
+	awake: [string, string, number?];
+	timers: Record<string, unknown>;
+	tick = signal(0);
+
 	constructor() {
 		this.name = process.env.OMP_BOT_NAME || "Pip";
 		this.look = avatarOf(this.name, process.env.OMP_BOT_TINT);
@@ -202,12 +173,12 @@ class Bot {
 		this.timers = {};
 	}
 
-	rename(name) {
+	rename(name: string) {
 		this.name = name;
 	}
 
-	set(mood, line) {
-		if (this.mood === mood && this.line === line) return;
+	set(mood: string, line?: string) {
+		if (this.mood === mood && (line === undefined || this.line === line)) return;
 		if (this.mood !== mood || mood === "error" || mood === "happy") this.moodAt = Date.now();
 		this.mood = mood;
 		if (line !== undefined) this.line = line;
@@ -216,6 +187,7 @@ class Bot {
 
 	render() {
 		this.publish();
+		this.tick.set(this.tick.peek() + 1);
 		this.tui?.requestRender?.();
 	}
 
@@ -273,13 +245,13 @@ class Bot {
 		} catch {}
 	}
 
-	after(key, ms, fn) {
+	after(key: string, ms: number, fn: () => void) {
 		if (!this.clock) return;
 		this.cancel(key);
 		this.timers[key] = this.clock.setTimeout(fn, ms);
 	}
 
-	cancel(key) {
+	cancel(key: string) {
 		if (this.timers[key] !== undefined) this.clock?.clearTimer(this.timers[key]);
 		this.timers[key] = undefined;
 	}
@@ -321,567 +293,209 @@ class Bot {
 	}
 }
 
-class BotHero {
-	constructor(bot) {
-		this.bot = bot;
-	}
-
-	invalidate() {}
-
-	render(width) {
-		const b = this.bot;
-		return [truncateToWidth(replaceTabs(` ◉ ${b.name} · ${b.line}`), width)];
-	}
-
-	describe() {
-		const b = this.bot;
-		if (!b.hero) return col([], { role: `omp.bot.dock/${b.id()}` });
-		return col(
-			[
-				drawAvatar("hero", b.id(), false),
-				col(
-					[
-						text(`Hi, I'm ${b.name}.`, { role: "omp.bot.hello", wrap: "none" }),
-						text(b.line, { role: "omp.bot.say", wrap: "none" }),
-					],
-					{ role: "omp.bot.words", align: "center", gap: "xs" },
-				),
-			],
-			{ role: `omp.bot.hero.${b.tint}`, align: "center", gap: "sm" },
-		);
-	}
-}
-
-class BotTop {
-	constructor(bot, stop) {
-		this.bot = bot;
-		this.stop = stop;
-	}
-
-	handleNativeEvent(event) {
-		if (event?.type !== "action") return;
-		if (event.act === "interrupt") this.stop();
-	}
-
-	invalidate() {}
-
-	render() {
-		return [];
-	}
-
-	describe() {
-		const b = this.bot;
-		return row(
-			[
-				drawAvatar("still", b.id(), false),
-				text(b.name, { role: "omp.bot.name", wrap: "none" }),
-				b.active
-					? row([text("Stop", { wrap: "none" }), node("kbd", { keys: ["escape"] })], {
+function buildTopNode(bot: Bot, stop: () => void): UiNode {
+	return createRoot(() =>
+		jsx("row", {
+			role: `omp.bot.top.${bot.tint}`,
+			align: "center",
+			gap: "sm",
+			onAction: (act: string) => {
+				if (act === "interrupt") stop();
+			},
+			children: () => {
+				bot.tick();
+				const items: UiNode[] = [
+					drawAvatar("still", bot.id(), false) as UiNode,
+					jsx("text", { role: "omp.bot.name", wrap: "none", children: bot.name }) as UiNode,
+				];
+				if (bot.active) {
+					items.push(
+						jsx("row", {
 							role: "omp.bot.stop",
 							gap: "xs",
 							align: "center",
 							title: "Stop  esc",
 							actions: { click: "interrupt" },
-						})
-					: undefined,
-			].filter(Boolean),
-			{ role: `omp.bot.top.${b.tint}`, align: "center", gap: "sm" },
-		);
-	}
+							children: [
+								jsx("text", { wrap: "none", children: "Stop" }),
+								jsx("kbd", { keys: ["escape"] }),
+							],
+						}) as UiNode,
+					);
+				}
+				return items;
+			},
+		}) as UiNode,
+	);
 }
 
-class BotStatus {
-	constructor(bot) {
-		this.bot = bot;
-	}
+function buildHeroNode(bot: Bot): UiNode {
+	return createRoot(() =>
+		jsx("col", {
+			role: `omp.bot.hero.${bot.tint}`,
+			align: "center",
+			gap: "sm",
+			children: () => {
+				bot.tick();
+				return [
+					drawAvatar("hero", bot.id(), false) as UiNode,
+					jsx("col", {
+						role: "omp.bot.words",
+						align: "center",
+						gap: "xs",
+						children: [
+							jsx("text", { role: "omp.bot.hello", wrap: "none", children: `Hi, I'm ${bot.name}.` }),
+							jsx("text", { role: "omp.bot.say", wrap: "none", children: bot.line }),
+						],
+					}) as UiNode,
+				];
+			},
+		}) as UiNode,
+	);
+}
 
-	handleNativeEvent(event) {
-		if (event?.type === "action" && event.act === "boop") this.bot.poke();
-	}
-
-	invalidate() {}
-
-	render() {
-		return [];
-	}
-
-	describe() {
-		const b = this.bot;
-		const failed = !b.active && b.mood === "error";
-		const asking = b.active && b.mood === "blocked" && b.running.size > 0;
-		const busy = b.active && !asking && !failed;
-		const status = b.line;
-		return row(
-			[
-				drawAvatar("live", b.id()),
-				busy
-					? node("shimmer", {
-							spans: [{ t: status, s: "muted" }],
+function buildStatusNode(bot: Bot): UiNode {
+	return createRoot(() =>
+		jsx("row", {
+			role: `omp.bot.chat.${bot.tint}`,
+			align: "center",
+			gap: "sm",
+			onAction: (act: string) => {
+				if (act === "boop") bot.poke();
+			},
+			children: () => {
+				bot.tick();
+				const failed = !bot.active && bot.mood === "error";
+				const asking = bot.active && bot.mood === "blocked" && bot.running.size > 0;
+				const busy = bot.active && !asking && !failed;
+				const items: UiNode[] = [drawAvatar("live", bot.id()) as UiNode];
+				if (busy) {
+					items.push(
+						jsx("shimmer", {
+							spans: [{ t: bot.line, s: "muted" }],
 							mode: "classic",
 							palette: { low: "dim", mid: "muted", high: "accent" },
 							role: "omp.bot.say",
-						})
-					: text(status, { role: "omp.bot.say", wrap: "none", tone: asking ? "accent" : failed ? "error" : undefined }),
-				b.active ? node("row", { role: "omp.bot.took" }, [elapsed(Date.now() - b.turnStart)]) : undefined,
-			].filter(Boolean),
-			{ role: `omp.bot.chat.${b.tint}`, align: "center", gap: "sm" },
-		);
-	}
+						}) as UiNode,
+					);
+				} else {
+					items.push(
+						jsx("text", {
+							role: "omp.bot.say",
+							wrap: "none",
+							tone: asking ? "accent" : failed ? "error" : undefined,
+							children: bot.line,
+						}) as UiNode,
+					);
+				}
+				return items;
+			},
+		}) as UiNode,
+	);
 }
 
-function unsaid(child) {
-	if (typeof child?.render === "function") return false;
-	return String(child?.p?.role ?? "").startsWith("omp.thinking") || child?.p?.stream === true;
-}
-
-function says(child) {
-	return typeof child?.render !== "function" && (child?.k === "md" || child?.k === "image" || child?.key === "error");
-}
-
-class BotReply {
-	constructor(block) {
-		this.block = block;
-		this.whole = undefined;
-		this.node = NONE;
-	}
-
-	invalidate() {
-		this.block.invalidate?.();
-	}
-
-	render(width) {
-		return this.block.render(width);
-	}
-
-	handleNativeEvent(event) {
-		this.block.handleNativeEvent?.(event);
-	}
-
-	shows() {
-		this.describe(lastCx);
-		return this.node !== NONE;
-	}
-
-	describe(cx) {
-		if (cx) lastCx = cx;
-		const whole = this.block.describe(cx);
-		if (whole === this.whole) return this.node;
-		this.whole = whole;
-		const children = (whole?.c ?? []).filter(child => !unsaid(child));
-		this.node = children.some(says) ? col([{ ...whole, c: children }], { role: "omp.bot.reply" }) : NONE;
-		return this.node;
-	}
-}
-
-class Marked {
-	constructor(items, role) {
-		this.items = items;
-		this.node = col(items, { role });
-	}
-
-	invalidate() {
-		for (const item of this.items) item.invalidate?.();
-	}
-
-	render(width) {
-		return this.items.flatMap(item => item.render(width));
-	}
-
-	describe() {
-		return this.node;
-	}
-}
-
-function hidden(item) {
-	if (item instanceof BotReply) return !item.shows();
-	const node = item.describe?.(lastCx);
-	return !!node && (node.p?.hidden === true || (node.k === "col" && (node.c?.length ?? 0) === 0));
-}
-
-function headText(block) {
-	return (block?.p?.head ?? []).map(part => part?.t ?? "").join("").trim();
-}
-
-function bodyText(block) {
-	if (block?.k === "md" && typeof block?.p?.text === "string") return block.p.text;
-	for (const child of block?.c ?? []) {
-		if (typeof child === "object") {
-			const body = bodyText(child);
-			if (body) return body;
-		}
-	}
-	return "";
-}
-
-function eventInfo(block) {
-	const mail = block?.c?.find?.(child => child?.mail)?.mail;
-	if (mail) return { action: mail.action, name: mail.from };
-	const role = String(block?.p?.role ?? "");
-	if (role !== "omp.user.collab") return undefined;
-	const name = headText(block).match(/^«(.+?)»/)?.[1]?.trim();
-	if (name) return { action: "Message from", name };
+function wrapRoleFor(block: UiNode): string | undefined {
+	if ((block as unknown as Record<symbol, unknown>)[VOICE_MODE] === "thinking") return "skip";
+	const role = String((block.props() as { role?: unknown }).role ?? "");
+	if (role === "omp.advisor") return "skip";
+	if (ASSISTANT_ROLES.has(role)) return "omp.bot.reply";
+	if (role === "omp.user") return "omp.bot.you";
+	if (role === "omp.custom") return "omp.bot.notice";
 	return undefined;
 }
 
-class BotEvent {
-	constructor(block, info, state) {
-		this.block = block;
-		this.info = info;
-		this.bot = state.bot;
-		this.look = avatarOf(info.name);
-		this.open = false;
-		this.node = undefined;
-		this.drawn = undefined;
-	}
-
-	invalidate() {
-		this.block.invalidate?.();
-	}
-
-	setExpanded(expanded) {
-		this.open = expanded;
-		this.bot.render();
-	}
-	handleNativeEvent(event) {
-		if (event?.type === "action" && event.act === "toggle-event") {
-			this.setExpanded(!this.open);
-			return;
-		}
-		this.block.handleNativeEvent?.(event);
-	}
-
-	render(width) {
-		const summary = truncateToWidth(` ${this.label()} ◉ ${this.info.name} ${this.open ? "−" : "+"}`, width);
-		return this.open ? [summary, ...this.block.render(width)] : [summary];
-	}
-
-	label() {
-		return this.info.action;
-	}
-
-	describe(cx) {
-		if (cx) lastCx = cx;
-		const label = this.label();
-		const whole = this.open ? this.block.describe(cx) : undefined;
-		const drawn = this.drawn;
-		if (this.node && drawn.label === label && drawn.open === this.open && drawn.whole === whole) return this.node;
-		const title = this.open ? "Hide full message" : "Show full message";
-		let detail;
-		if (whole) {
-			detail = col([whole.k === "card" ? { ...whole, p: { ...whole.p, collapsible: false, collapsed: false, preview: undefined } } : whole], {
-				role: "omp.bot.event.detail",
-			});
-		}
-		this.node = col(
-			[
-				row(
-					[
-						text(label, { role: "omp.bot.event.action", wrap: "none" }),
-						col([drawAvatar("event", this.info.name, false)], { role: "omp.bot.event.avatar" }),
-						text(this.info.name, { role: "omp.bot.event.name", truncate: "end", shrink: 1 }),
-						text(this.open ? "⌃" : "›", { role: "omp.bot.event.more", wrap: "none" }),
-					],
-					{
-						role: "omp.bot.event.row",
-						align: "center",
-						justify: "center",
-						gap: "xs",
-						actions: { click: "toggle-event" },
-						title,
-						aria: title,
-					},
-				),
-				detail,
-			].filter(Boolean),
-			{ role: `omp.bot.eventbox.${this.look.tint}`, align: "center", gap: "xs" },
-		);
-		this.drawn = { label, open: this.open, whole };
-		return this.node;
-	}
-}
-
-class BotHistory {
-	constructor(bot, load) {
+class FallbackHero {
+	bot: Bot;
+	constructor(bot: Bot) {
 		this.bot = bot;
-		this.load = load;
-		this.node = row([text("Show earlier messages", { tone: "muted" })], {
-			role: "omp.bot.history",
-			justify: "center",
-			actions: { click: "earlier" },
-			aria: "Show earlier messages",
-		});
 	}
-
 	invalidate() {}
-
-	render() {
-		return [];
-	}
-
-	describe() {
-		return this.node;
-	}
-
-	handleNativeEvent(event) {
-		if (event?.type !== "action" || event.act !== "earlier") return;
-		this.load();
-		this.bot.render();
-	}
-}
-function asked(details) {
-	if (!details || typeof details !== "object") return undefined;
-	if (details.chatRedirect === true) return (details.questions ?? []).map(question => ({ question, redirect: true }));
-	if (Array.isArray(details.results)) return details.results.every(q => typeof q?.question === "string" && Array.isArray(q.selectedOptions)) ? details.results : undefined;
-	return typeof details.question === "string" && Array.isArray(details.selectedOptions) ? [details] : undefined;
-}
-
-function answered(questions, tint) {
-	const parts = questions.flatMap(q => {
-		const options = Array.isArray(q.options) ? q.options : [];
-		const chosen = q.selectedOptions ?? [];
-		const picks = options.flatMap((label, i) => (chosen.includes(label) ? [[KEYS[i] ?? "•", label]] : []));
-		for (const label of chosen) if (!options.includes(label)) picks.push(["•", label]);
-		if (typeof q.customInput === "string") picks.push([KEYS[options.length] ?? "•", q.customInput]);
-		const rows = picks.map(([key, label]) =>
-			row([node("badge", { text: key, tone: "accent" }), text(label, { wrap: "word", shrink: 1 })], { role: "omp.bot.asked.pick", align: "center", gap: "sm" }),
-		);
-		const notes = [
-			q.redirect ? "Talked it over in chat instead" : undefined,
-			!q.redirect && rows.length === 0 ? "Nothing picked" : undefined,
-			q.timedOut ? "Picked automatically when the question timed out" : undefined,
-			typeof q.note === "string" && q.note ? q.note : undefined,
-		].filter(Boolean);
-		return [text(q.question, { role: "omp.bot.asked.q", wrap: "word" }), ...rows, ...notes.map(note => text(note, { role: "omp.bot.asked.note", wrap: "word", tone: "muted" }))];
-	});
-	return col([node("card", { role: "omp.bot.asked" }, parts)], { role: `omp.bot.answer.${tint}` });
-}
-
-class BotAnswer {
-	constructor(block, questions, tint) {
-		this.block = block;
-		this.questions = questions;
-		this.node = answered(questions, tint);
-	}
-
-	invalidate() {
-		this.block.invalidate?.();
-	}
-
-	render(width) {
-		return this.block.render(width);
-	}
-
-	describe() {
-		return this.node;
+	render(width: number) {
+		return [` ◉ ${this.bot.name} · ${this.bot.line}`.replace(/\t/g, "  ").slice(0, width)];
 	}
 }
 
-function patchTranscript(state) {
-	const proto = TranscriptContainer.prototype;
-	if (proto[PATCHED]) {
-		proto[PATCHED].state = state;
-		return;
-	}
-	const inner = proto.nativeBlocks;
-	const clear = proto.clear;
-	const shownBy = new WeakMap();
-	const wrapped = new WeakMap();
-	const events = new WeakMap();
-	const advice = new WeakMap();
-	const stamps = new WeakMap();
-	const times = new WeakMap();
-	const mores = new WeakMap();
-	const answers = new WeakMap();
-	const pages = new WeakMap();
-	proto[PATCHED] = { state };
-
-	const updateResult = ToolExecutionComponent.prototype.updateResult;
-	ToolExecutionComponent.prototype.updateResult = function (result, isPartial, toolCallId) {
-		const questions = isPartial || result?.isError ? undefined : asked(result?.details);
-		if (questions) answers.set(this, questions);
-		return updateResult.call(this, result, isPartial, toolCallId);
-	};
-
-	proto.clear = function () {
-		pages.delete(this);
-		const s = proto[PATCHED].state;
-		if (s.clock) {
-			s.clock = new Clock(s.clock.session);
-		}
-		return clear.call(this);
-	};
-
-	function advises(block) {
-		let is = advice.get(block);
-		if (is === undefined) {
-			is = block.describe?.()?.p?.role === "omp.advisor";
-			advice.set(block, is);
-		}
-		return is;
-	}
-
-	function shown(block) {
-		if (block?.mode === "thinking" || advises(block)) return undefined;
-		const questions = answers.get(block);
-		if (questions) {
-			let kept = wrapped.get(block);
-			if (kept?.questions !== questions) {
-				kept = new BotAnswer(block, questions, proto[PATCHED].state.bot.tint);
-				wrapped.set(block, kept);
-			}
-			if (isNativeSettled(block) && !isNativeSettled(kept)) settleNative(kept);
-			return kept;
-		}
-		const source = block?.source ?? block;
-		const reply = source instanceof AssistantMessageComponent;
-		let event = reply ? null : events.get(block);
-		if (!reply && event === undefined) {
-			event = eventInfo(block.describe?.(lastCx)) ?? null;
-			events.set(block, event);
-		}
-		const notice = !reply && !event && !(block instanceof UserMessageComponent) && block.describe?.(lastCx)?.p?.role === "omp.custom";
-		if (!reply && !(block instanceof UserMessageComponent) && !event && !notice) return block;
-		let wrapper = wrapped.get(block);
-		if (!wrapper) {
-			wrapper = reply
-				? new BotReply(block)
-				: event
-					? new BotEvent(block, event, proto[PATCHED].state)
-					: new Marked([block], notice ? "omp.bot.notice" : "omp.bot.you");
-			wrapped.set(block, wrapper);
-		}
-		if (isNativeSettled(block) && !isNativeSettled(wrapper)) settleNative(wrapper);
-		return wrapper;
-	}
-
-	function stamp(item, restoring) {
-		const block = item.block ?? item.items?.[0];
-		if (!block) return undefined;
-		if (stamps.has(block)) return stamps.get(block) ?? undefined;
-		const s = proto[PATCHED].state;
-		const ts = item.info?.ts ?? (restoring ? (s.clock?.find(block.describe?.(lastCx)) ?? (s.bot.hero ? Date.now() : null)) : Date.now());
-		stamps.set(block, ts);
-		return ts ?? undefined;
-	}
-
-	function moreOf(item) {
-		let more = mores.get(item);
-		if (!more) {
-			more = new Marked([], "omp.bot.more");
-			mores.set(item, more);
-		}
-		return more;
-	}
-
-	function timeOf(item, ts) {
-		let time = times.get(item);
-		if (time?.ts !== ts) {
-			time = new BotTime(ts, item instanceof Marked && item.node.p.role === "omp.bot.you");
-			times.set(item, time);
-		}
-		return time;
-	}
-
-	proto.nativeBlocks = function () {
-		const blocks = inner.call(this);
-		const s = proto[PATCHED].state;
-		if (!s.on || !s.top) return blocks;
-		let page = pages.get(this);
-		if (!page && blocks.length > 0) {
-			s.clock?.sync();
-			page = { start: Math.max(0, blocks.length - HISTORY_CHUNK), restored: blocks.length };
-			page.control = new BotHistory(s.bot, () => {
-				page.start = Math.max(0, page.start - HISTORY_CHUNK);
-			});
-			pages.set(this, page);
-		}
-		const start = page?.start ?? 0;
-		for (let i = blocks.length - 1; i >= start; i--) {
-			const item = shown(blocks[i]);
-			if (item instanceof BotReply ? item.shows() : item instanceof Marked || item instanceof BotEvent || item instanceof BotAnswer) {
-				stamp(item, i < page.restored);
-			}
-		}
-		const shownBlocks = [s.top];
-		if (start > 0) shownBlocks.push(page.control);
-		let last;
-		let previous;
-		for (let i = start; i < blocks.length; i++) {
-			const item = shown(blocks[i]);
-			if (!item) continue;
-			const visible = item instanceof BotReply ? item.shows() : item instanceof Marked || item instanceof BotEvent || item instanceof BotAnswer;
-			if (!visible) {
-				if (hidden(item)) continue;
-				shownBlocks.push(item);
-				previous = item;
-				continue;
-			}
-			const ts = stamp(item);
-			const separated = ts !== undefined && apart(ts, last);
-			if (separated) shownBlocks.push(timeOf(item, ts));
-			if (ts !== undefined) last = ts;
-			if (item instanceof BotReply && previous instanceof BotReply && !separated) shownBlocks.push(moreOf(item));
-			previous = item;
-			shownBlocks.push(item);
-		}
-		if (!s.bot.hero) shownBlocks.push(s.status);
-		const before = shownBy.get(this);
-		if (before && same(before, shownBlocks)) return before;
-		shownBy.set(this, shownBlocks);
-		return shownBlocks;
-	};
-}
-
-function patchWorkingRow(state) {
-	const proto = Loader.prototype;
-	if (proto[HUD_PATCHED]) {
-		proto[HUD_PATCHED].state = state;
-		return;
-	}
-	const innerRender = proto.render;
-	const innerDescribe = proto.describe;
-	proto[HUD_PATCHED] = { state };
-	proto.render = function (width) {
-		return proto[HUD_PATCHED].state.on ? [] : innerRender.call(this, width);
-	};
-	proto.describe = function (cx) {
-		return proto[HUD_PATCHED].state.on ? row([]) : innerDescribe.call(this, cx);
-	};
-}
-
-export default function ompBot(pi) {
+export default function ompBot(pi: ExtensionAPI) {
 	const bot = new Bot();
 	const state = {
 		on: process.env.OMP_BOT !== "0",
-		bot,
-		top: undefined,
-		status: new BotStatus(bot),
-		clock: undefined,
 	};
-	let ui;
-	let abort;
-	let unlisten;
+	let ui: ExtensionAPI["ui"] | undefined;
+	let abort: (() => void) | undefined;
+	let unlisten: (() => void) | undefined;
+	let unregisterHook: (() => void) | undefined;
 
 	pi.setLabel("Bot mode");
 
+	const wrapped = new WeakMap<UiNode, UiNode>();
+	const topNode = buildTopNode(bot, () => abort?.());
+	const heroNode = buildHeroNode(bot);
+	const statusNode = buildStatusNode(bot);
+
+	function wrapBlock(block: UiNode): UiNode | undefined {
+		const role = wrapRoleFor(block);
+		if (role === "skip") return undefined;
+		if (!role) return block;
+		let node = wrapped.get(block);
+		if (!node) {
+			node = createRoot(dispose => {
+				const el = jsx("col", { role, children: [block] }) as UiNode;
+				effect(() => {
+					if (isSettled(block)) settle(el);
+				});
+				block.onDispose(dispose);
+				return el;
+			});
+			wrapped.set(block, node);
+		}
+		return node;
+	}
+
+	function installSurfaceHook() {
+		unregisterHook?.();
+		unregisterHook = registry().register({
+			key: "omp-bot",
+			order: 30,
+			main(nodes) {
+				bot.tick();
+				if (!state.on) return nodes;
+				if (bot.hero) return [topNode, heroNode];
+				const out: UiNode[] = [topNode];
+				for (const block of nodes) {
+					const item = wrapBlock(block);
+					if (item) out.push(item);
+				}
+				out.push(statusNode);
+				return out;
+			},
+			dock(nodes) {
+				if (!state.on) return nodes;
+				return nodes.filter(node => {
+					const role = String((node.props() as { role?: unknown }).role ?? "");
+					return role !== "omp.working" && role !== "omp.loader";
+				});
+			},
+		});
+	}
+
 	function mount() {
 		if (!ui) return;
-		state.top = new BotTop(bot, () => abort?.());
+		installSurfaceHook();
 		ui.setWidget(
 			"omp-bot",
 			state.on
-				? tui => {
+				? (tui: { requestRender?: () => void }) => {
 						bot.tui = tui;
-						return new BotHero(bot);
+						return new FallbackHero(bot);
 					}
 				: undefined,
 		);
-		ui.setWidget("omp-bot-floor", state.on && bot.hero ? () => new BotFloor() : undefined, { placement: "belowEditor" });
 	}
 
-	function attach(ctx) {
+	function attach(ctx: Parameters<Parameters<ExtensionAPI["on"]>[1]>[1]) {
 		ui = ctx.ui;
-		bot.clock = typeof ctx.setTimeout === "function" && typeof ctx.clearTimer === "function" ? ctx : TIMERS;
+		const c = ctx as unknown as { setTimeout?: (fn: () => void, ms: number) => unknown; clearTimer?: (t: unknown) => void };
+		bot.clock = typeof c.setTimeout === "function" && typeof c.clearTimer === "function" ? (c as typeof TIMERS) : TIMERS;
 		abort = () => {
 			bot.stopped = true;
 			ctx.abort();
@@ -890,18 +504,16 @@ export default function ompBot(pi) {
 
 	function listen() {
 		unlisten?.();
-		unlisten = ui.onTerminalInput(data => {
+		unlisten = ui?.onTerminalInput(data => {
 			if (state.on && typeof data === "string" && data.length > 0 && data[0] !== "\x1b") bot.type();
 		});
 	}
 
-	function begin(_event, ctx) {
-		if (ctx.agent?.kind === "sub" || ctx.mode !== "tui") return;
+	function begin(_event: unknown, ctx: Parameters<Parameters<ExtensionAPI["on"]>[1]>[1]) {
+		const c = ctx as unknown as { agent?: { kind?: string }; mode?: string; sessionManager?: { getEntries?: () => { type?: string }[] } };
+		if (c.agent?.kind === "sub" || c.mode !== "tui") return;
 		attach(ctx);
-		bot.hero = !ctx.sessionManager?.getEntries?.().some(entry => entry.type === "message");
-		state.clock = new Clock(ctx.sessionManager);
-		patchTranscript(state);
-		patchWorkingRow(state);
+		bot.hero = !c.sessionManager?.getEntries?.().some(entry => entry.type === "message");
 		listen();
 		mount();
 		bot.live = true;
@@ -916,6 +528,8 @@ export default function ompBot(pi) {
 		bot.stopTimers();
 		unlisten?.();
 		unlisten = undefined;
+		unregisterHook?.();
+		unregisterHook = undefined;
 		bot.unpublish();
 	});
 
@@ -936,11 +550,11 @@ export default function ompBot(pi) {
 	});
 
 	pi.on("before_agent_start", async (_event, ctx) => {
-		if (ctx.agent?.kind !== "sub") bot.submitted = Date.now();
+		if ((ctx as unknown as { agent?: { kind?: string } }).agent?.kind !== "sub") bot.submitted = Date.now();
 	});
 
 	pi.on("agent_start", async (_event, ctx) => {
-		if (ctx.agent?.kind === "sub") return;
+		if ((ctx as unknown as { agent?: { kind?: string } }).agent?.kind === "sub") return;
 		bot.cancel("settle");
 		bot.cancel("nap");
 		bot.turnStart = bot.submitted || Date.now();
@@ -957,8 +571,8 @@ export default function ompBot(pi) {
 	});
 
 	pi.on("message_update", async (event, ctx) => {
-		if (ctx.agent?.kind === "sub") return;
-		const ae = event.assistantMessageEvent;
+		if ((ctx as unknown as { agent?: { kind?: string } }).agent?.kind === "sub") return;
+		const ae = (event as { assistantMessageEvent?: { type?: string; toolCall?: { id?: string; arguments?: Record<string, unknown> } } }).assistantMessageEvent;
 		if (ae?.type === "toolcall_end" && ae.toolCall?.id) {
 			const args = ae.toolCall.arguments;
 			const step = cleanStep(args && typeof args === "object" ? (args.i ?? args.toolSummary) : undefined);
@@ -971,20 +585,22 @@ export default function ompBot(pi) {
 	});
 
 	pi.on("tool_execution_start", async (event, ctx) => {
-		if (ctx.agent?.kind === "sub") return;
-		const captured = bot.intents.get(event.toolCallId);
-		bot.intents.delete(event.toolCallId);
-		const label = stepOf(event, captured) || (DOING[event.toolName] ?? pick(WORKING, bot.turnStart + bot.running.size));
-		const mood = TOOL_MOOD[event.toolName] ?? "working";
-		bot.running.set(event.toolCallId, { mood, label });
+		if ((ctx as unknown as { agent?: { kind?: string } }).agent?.kind === "sub") return;
+		const ev = event as { toolCallId: string; toolName: string; intent?: unknown; args?: unknown };
+		const captured = bot.intents.get(ev.toolCallId);
+		bot.intents.delete(ev.toolCallId);
+		const label = stepOf(ev, captured) || (DOING[ev.toolName] ?? pick(WORKING, bot.turnStart + bot.running.size));
+		const mood = TOOL_MOOD[ev.toolName] ?? "working";
+		bot.running.set(ev.toolCallId, { mood, label });
 		bot.set(mood, label);
 	});
 
 	pi.on("tool_execution_end", async (event, ctx) => {
-		if (ctx.agent?.kind === "sub") return;
-		bot.running.delete(event.toolCallId);
-		bot.intents.delete(event.toolCallId);
-		if (event.isError) {
+		if ((ctx as unknown as { agent?: { kind?: string } }).agent?.kind === "sub") return;
+		const ev = event as { toolCallId: string; isError?: boolean };
+		bot.running.delete(ev.toolCallId);
+		bot.intents.delete(ev.toolCallId);
+		if (ev.isError) {
 			bot.set("error", "A step failed");
 			return;
 		}
@@ -993,8 +609,9 @@ export default function ompBot(pi) {
 	});
 
 	pi.on("agent_end", async (event, ctx) => {
-		if (ctx.agent?.kind === "sub") return;
-		if (event.willContinue) {
+		if ((ctx as unknown as { agent?: { kind?: string } }).agent?.kind === "sub") return;
+		const ev = event as { willContinue?: boolean; messages?: { role?: string; stopReason?: string; errorMessage?: string }[] };
+		if (ev.willContinue) {
 			bot.set("thinking", pick(THINKING, Date.now()));
 			return;
 		}
@@ -1002,7 +619,7 @@ export default function ompBot(pi) {
 		bot.running.clear();
 		bot.intents.clear();
 		bot.nap();
-		const final = event.messages?.findLast(message => message.role === "assistant");
+		const final = ev.messages?.findLast(message => message.role === "assistant");
 		const reason = final?.stopReason;
 		if (reason === "aborted" && !bot.stopped && ctx.hasPendingMessages()) return;
 		if (bot.stopped || reason === "aborted") {
@@ -1010,22 +627,12 @@ export default function ompBot(pi) {
 			return;
 		}
 		if (reason === "error" || reason === "length") {
-			bot.set("error", final.errorMessage || "The reply ended early — check the transcript");
+			bot.set("error", final?.errorMessage || "The reply ended early — check the transcript");
 			return;
 		}
-		bot.set("happy", "Done");
-		bot.after("settle", SETTLE_MS, () => bot.mood === "happy" && bot.set("idle", "Ready"));
+		bot.set("happy", pick(IDLE, Date.now()));
+		bot.after("settle", SETTLE_MS, () => {
+			if (!bot.active && bot.mood === "happy") bot.set("idle", bot.line);
+		});
 	});
-}
-
-class BotFloor {
-	invalidate() {}
-
-	render() {
-		return [];
-	}
-
-	describe() {
-		return text("\u00a0", { role: "omp.bot.floor" });
-	}
 }

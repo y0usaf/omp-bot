@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { col } from "@oh-my-pi/pi-tui/native/describe";
+import { jsx } from "@oh-my-pi/pi-tui";
 
 const AVATARS = JSON.parse(readFileSync(fileURLToPath(new URL("../tern/avatars.json", import.meta.url)), "utf8"));
 const TINTS = ["red", "orange", "yellow", "green", "teal", "blue", "purple", "pink"];
@@ -62,5 +62,5 @@ export function avatarOf(name: string, tint?: string): Look {
 export type Kind = "live" | "still" | "hero" | "event";
 
 export function drawAvatar(kind: Kind, name: string, poke = true) {
-	return col([], { role: `omp.bot.mark.${kind}/${name}`, gap: "none", align: "center", ...(poke ? { actions: { click: "boop" } } : {}) });
+	return jsx("col", { role: `omp.bot.mark.${kind}/${name}`, gap: "none", align: "center", ...(poke ? { actions: { click: "boop" } } : {}) });
 }
