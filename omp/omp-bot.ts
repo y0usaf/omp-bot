@@ -83,6 +83,7 @@ interface NativeSurfaceHook {
 	readonly order?: number;
 	readonly main?: NativeNodesTransform;
 	readonly dock?: NativeNodesTransform;
+	readonly layer?: NativeNodesTransform;
 }
 interface NativeSurfaceHookRegistry {
 	list: readonly NativeSurfaceHook[];
@@ -969,7 +970,7 @@ export default function ompBot(pi: ExtensionAPI) {
 						initialStart = 0;
 						if (extraHistory.peek() !== 0) queueMicrotask(() => extraHistory.set(0));
 					}
-					return [topNode];
+					return rawNodes;
 				}
 				state.clock?.sync();
 				const blocks = expandBlocks(rawNodes, answers);
@@ -985,7 +986,7 @@ export default function ompBot(pi: ExtensionAPI) {
 						stampOf(item, i < pageRestored);
 					}
 				}
-				const shownBlocks: UiNode[] = [topNode];
+				const shownBlocks: UiNode[] = [];
 				if (start > 0) shownBlocks.push(historyNode);
 				let last: number | undefined;
 				let previous: ShownEntry | undefined;
@@ -1022,6 +1023,9 @@ export default function ompBot(pi: ExtensionAPI) {
 					}
 					return filtered;
 				});
+			},
+			layer(nodes) {
+				return state.on ? [topNode, ...nodes] : nodes;
 			},
 		});
 	}
