@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { jsx } from "@oh-my-pi/pi-tui";
 import { STATE } from "./paths.ts";
 
 const ASK = 60;
@@ -28,51 +29,17 @@ function headText(details) {
 	return `${brief(details?.ask) || "helper"} · ${HEAD}`;
 }
 
-class QuietDone {
-	constructor(message, expanded) {
-		this.message = message;
-		this.expanded = expanded === true;
-		this.node = undefined;
-	}
-
-	invalidate() {
-		this.node = undefined;
-	}
-
-	describe() {
-		const expanded = this.expanded;
-		if (this.node?.expanded === expanded) return this.node.value;
-		const details = this.message.details;
-		const card = {
-			k: "card",
-			p: {
-				role: "omp.custom",
-				variant: "bare",
-				head: headOf(details),
-				collapsible: true,
-				collapsed: !expanded,
-				preview: "none",
-			},
-			c: [{ k: "md", p: { text: String(this.message.content ?? "") } }],
-		};
-		this.node = { expanded, value: card };
-		return card;
-	}
-
-	handleNativeEvent(event) {
-		if (event?.type !== "toggle" || event.key !== "") return;
-		this.expanded = !event.collapsed;
-		this.node = undefined;
-	}
-
-	render(width) {
-		const lines = [clip(headText(this.message.details), width)];
-		if (!this.expanded) return lines;
-		for (const line of String(this.message.content ?? "").split("\n")) lines.push(clip(line, width));
-		return lines;
-	}
+function renderQuietDone(message, expanded) {
+	return jsx("card", {
+		role: "omp.custom",
+		variant: "bare",
+		head: headOf(message.details),
+		collapsible: true,
+		collapsed: expanded !== true,
+		preview: "none",
+		children: [jsx("md", { text: String(message.content ?? "") })],
+	});
 }
-
 function noticeDir() {
 	return join(STATE, "bots", process.env.OMP_BOT_NAME ?? "-", "quiet");
 }
@@ -116,7 +83,7 @@ function replayNotices(pi, ctx) {
 export function installQuietDone(pi) {
 	for (const type of ["done-check", "work"]) {
 		pi.registerMessageRenderer(type, (message, options) =>
-			message?.details?.passed === true ? new QuietDone(message, options?.expanded) : undefined,
+			message?.details?.passed === true ? renderQuietDone(message, options?.expanded) : undefined,
 		);
 	}
 	pi.on("session_start", async (_event, ctx) => {

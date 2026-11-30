@@ -1,7 +1,10 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { jsx, type UiNode } from "@oh-my-pi/pi-tui";
 import { ROOT, ROSTER, STATE } from "./paths";
+
+const MAIL_META = Symbol.for("omp-bot.mail");
 
 export const HOPS = 4;
 
@@ -21,26 +24,18 @@ export function team() {
 	return Array.isArray(bots) ? bots.map(bot => bot?.name).filter(Boolean) : [];
 }
 
-class Mail {
-	constructor(message) {
-		const d = message.details ?? {};
-		this.mail = d.from && d.from === process.env.OMP_BOT_NAME ? { action: "Note to", from: "self" } : { action: d.re ? "Reply from" : "Message from", from: String(d.from ?? "a bot") };
-		this.text = String(d.text ?? "");
-	}
-
-	invalidate() {}
-
-	describe() {
-		return {
-			k: "card",
-			p: { role: "omp.custom", variant: "bare", head: [{ t: `${this.mail.action} ${this.mail.from}`, s: "muted" }] },
-			c: [{ k: "md", p: { text: this.text } }],
-		};
-	}
-
-	render() {
-		return [`${this.mail.action} ${this.mail.from}`, ...this.text.split("\n")];
-	}
+function renderMail(message) {
+	const d = message.details ?? {};
+	const info = d.from && d.from === process.env.OMP_BOT_NAME ? { action: "Note to", from: "self" } : { action: d.re ? "Reply from" : "Message from", from: String(d.from ?? "a bot") };
+	const text = String(d.text ?? "");
+	const node = jsx("card", {
+		role: "omp.custom",
+		variant: "bare",
+		head: [{ t: `${info.action} ${info.from}`, s: "muted" }],
+		children: [jsx("md", { text })],
+	}) as UiNode;
+	(node as unknown as Record<symbol, unknown>)[MAIL_META] = info;
+	return node;
 }
 
 function words(mail, self) {
@@ -81,7 +76,7 @@ export default function mail(pi) {
 	let ended = false;
 	let last = "";
 
-	pi.registerMessageRenderer("bot-message", message => new Mail(message));
+	pi.registerMessageRenderer("bot-message", message => renderMail(message));
 
 	const post = (to, text, hop, re) => send(dir, to, text, hop, re);
 

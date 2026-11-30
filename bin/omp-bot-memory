@@ -49,7 +49,7 @@ work() {
 while :; do
 	if work; then
 		started=$(date +%s)
-		"${OMP_BIN:-omp}" --mode rpc --no-ui --no-session --no-extensions --no-tools --no-lsp --no-skills --no-rules --no-title \
+		"${OMP_BIN:-omp}" --mode rpc --no-ui --no-session --no-extensions --tools "" --no-lsp --no-skills --no-rules --no-title \
 			-e "$OMP_BOT_OPTCHAT/service.ts" <>"$dir/optchatd.ctl" &
 		child=$!
 		wait "$child" || true
