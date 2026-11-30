@@ -8,6 +8,9 @@ local TABS = tern.plugin.data .. "/../agent-tabs/kv.json"
 local AVATAR = tern.json.decode(tern.fs.read(tern.plugin.dir .. "/avatars.json"))
 local PARTS = { "shape", "color" }
 local MARK_MS = 100
+local LOOKS_PATH = (tern.getenv("XDG_CONFIG_HOME") or ((tern.getenv("HOME") or "") .. "/.config")) .. "/omp-bot/looks.json"
+local LOOK_ZOOM = "200.124%"
+local DECK = tern.fs.read(tern.plugin.dir .. "/deck.css")
 
 local function mul32(a: number, b: number): number
 	return ((a % 65536) * b + (((a // 65536) * (b % 65536)) % 65536) * 65536) % 4294967296
@@ -80,6 +83,68 @@ local function url(svg: string): string
 	esc = esc:gsub(">", "%%3E")
 	esc = esc:gsub("#", "%%23")
 	return "url(\"data:image/svg+xml," .. esc .. "\")"
+end
+
+local function read_looks(): { default: string?, bots: { [string]: string } }?
+	if not tern.fs.exists(LOOKS_PATH) then
+		return nil
+	end
+	local ok, looks = pcall(function()
+		return tern.json.decode(tern.fs.read(LOOKS_PATH))
+	end)
+	if not ok or type(looks) ~= "table" then
+		print("omp bots: " .. LOOKS_PATH .. " is not a JSON object")
+		return nil
+	end
+	return {
+		default = type(looks.default) == "string" and looks.default or nil,
+		bots = type(looks.bots) == "table" and looks.bots or {},
+	}
+end
+
+local LOOKS = read_looks()
+local images: { [string]: number | false } = {}
+local image_urls: { string } = {}
+
+local function image(path: any): string?
+	if type(path) ~= "string" then
+		return nil
+	end
+	if images[path] == nil then
+		local ok, svg = pcall(tern.fs.read, path)
+		if ok then
+			image_urls[#image_urls + 1] = "url(\"data:image/svg+xml;base64," .. tern.base64.encode(svg) .. "\")"
+			images[path] = #image_urls
+		else
+			print("omp bots: cannot read look " .. path)
+			images[path] = false
+		end
+	end
+	local n = images[path]
+	return n and ("var(--omp-look-" .. n .. ")") or nil
+end
+
+local function look_image(name: string): string?
+	if not LOOKS then
+		return nil
+	end
+	return image(LOOKS.bots[name]) or image(LOOKS.default)
+end
+
+local function default_image(): string?
+	return LOOKS and image(LOOKS.default)
+end
+
+if LOOKS then
+	image(LOOKS.default)
+	for _, path in LOOKS.bots do
+		image(path)
+	end
+	local vars = {}
+	for n, u in ipairs(image_urls) do
+		vars[#vars + 1] = "--omp-look-" .. n .. ": " .. u .. ";"
+	end
+	tern.css("looks", ":root { " .. table.concat(vars, " ") .. " }")
 end
 
 local function placed(frame: string, ink: string, units: number, q: number, size: number): string
@@ -169,68 +234,68 @@ local banners: { [string]: { number } } = {}
 local installed: { [string]: string } = {}
 local faces = ""
 
-local function tab_of(bot: Bot): string
-	local tab = "#tabbar .tt" .. (bot.tint and ("[data-tc='" .. bot.tint .. "']") or "[data-tc]") .. ":is([title*='" .. bot.name .. "  '], [title*='" .. bot.name .. "\\A '])"
-	for _, other in ipairs(current) do
-		if other.name ~= bot.name and (other.name:sub(-#bot.name) == bot.name or other.name:find(bot.name .. "  ", 1, true)) then
-			tab ..= ":not([title*='" .. other.name .. "  ']):not([title*='" .. other.name .. "\\A '])"
-		end
-	end
-	return tab
-end
-
 local function live_targets(bot: Bot): string
-	local tab = tab_of(bot)
-	local parts = {
-		tab .. " .tn-dk-c",
-		"[data-role='omp.bot.mark.live/" .. bot.name .. "']",
-	}
+	local parts = { "[data-role='omp.bot.mark.live/" .. bot.name .. "']" }
 	for _, pane in ipairs(banners[bot.name] or {}) do
-		parts[#parts + 1] = "#banners .tn-dk-c[data-pane='" .. pane .. "']"
+		parts[#parts + 1] = ":is(#tabbar, #banners) .tn-dk-c[data-pane='" .. pane .. "']"
 	end
 	return ":is(" .. table.concat(parts, ", ") .. ")"
 end
 
 local keyframes: { [string]: boolean } = {}
+local LOOKED = ":root:not(#bot):not(#mk):not(#mk3) "
+
+local function looked_marks(img: string, still_sel: string, hero_sel: string, live_sel: string): { string }
+	return {
+		LOOKED .. still_sel .. ", " .. LOOKED .. hero_sel .. "::before, " .. LOOKED .. live_sel .. "::before { background-image: " .. img .. "; }",
+		LOOKED .. still_sel .. ", " .. LOOKED .. hero_sel .. "::before { background-size: " .. LOOK_ZOOM .. " " .. LOOK_ZOOM .. "; background-position: 50% 50%; }",
+		LOOKED .. hero_sel .. "::before { left: 0; top: 0; width: 100%; height: 100%; }",
+		LOOKED .. live_sel .. "::before { left: 0 !important; filter: none !important; }",
+	}
+end
 
 local function show_avatars(bots: { Bot })
 	local shapes: { [string]: boolean } = {}
 	local fallback = AVATAR.inks[AVATAR.fallback.color]
-	local rules = {
-		":root:not(#bot) #tabbar .tt[data-tc] :is(.tn-ib-pip, .tn-dk-pip) { --sand-accent: light-dark(#1680f3, #4d9bff); --accent: light-dark(#1680f3, #4d9bff); --accent-fill: light-dark(#1680f3, #4d9bff); }",
-		":root:not(#bot) #tabbar .tt[data-tc] .tn-dk-c { --mk-ink: " .. fallback.light .. "; }",
-		":root[data-theme='dark']:not(#bot) #tabbar .tt[data-tc] .tn-dk-c { --mk-ink: " .. fallback.dark .. "; }",
-		":root:not(#bot) #tabbar .tt[data-tc] .tn-dk-c::before { background-image: url(\"marks/" .. AVATAR.fallback.shape .. "/rest.svgz\"); }",
-		":root:not(#bot):not(#mk) [data-role^='omp.bot.mark.live/']::before { background-image: url(\"marks/" .. AVATAR.fallback.shape .. "/rest.svgz\"); }",
-	}
-	local nobody = { name = "", avatar = AVATAR.fallback } :: any
-	for _, theme in ipairs({ "light", "dark" }) do
-		local root = theme == "dark" and ":root[data-theme='dark']:not(#bot):not(#mk) " or ":root:not(#bot):not(#mk) "
-		rules[#rules + 1] = root .. "[data-role^='omp.bot.mark.live/'] { --mk-ink: " .. (fallback :: any)[theme] .. "; }"
-		rules[#rules + 1] = root .. ":is([data-role^='omp.bot.mark.still/'], [data-role^='omp.bot.mark.event/']) { background-image: " .. face(nobody, theme) .. "; }"
-		rules[#rules + 1] = root .. "[data-role^='omp.bot.mark.hero/']::before { background-image: " .. hero(nobody, theme) .. "; }"
+	local rules = {}
+	local default = default_image()
+	if default then
+		table.move(looked_marks(default, ":is([data-role^='omp.bot.mark.still/'], [data-role^='omp.bot.mark.event/'])", "[data-role^='omp.bot.mark.hero/']", "[data-role^='omp.bot.mark.live/']"), 1, 4, #rules + 1, rules)
+	else
+		rules[#rules + 1] = ":root:not(#bot):not(#mk) [data-role^='omp.bot.mark.live/']::before { background-image: url(\"marks/" .. AVATAR.fallback.shape .. "/rest.svgz\"); }"
+		local nobody = { name = "", avatar = AVATAR.fallback } :: any
+		for _, theme in ipairs({ "light", "dark" }) do
+			local root = theme == "dark" and ":root[data-theme='dark']:not(#bot):not(#mk) " or ":root:not(#bot):not(#mk) "
+			rules[#rules + 1] = root .. "[data-role^='omp.bot.mark.live/'] { --mk-ink: " .. (fallback :: any)[theme] .. "; }"
+			rules[#rules + 1] = root .. ":is([data-role^='omp.bot.mark.still/'], [data-role^='omp.bot.mark.event/']) { background-image: " .. face(nobody, theme) .. "; }"
+			rules[#rules + 1] = root .. "[data-role^='omp.bot.mark.hero/']::before { background-image: " .. hero(nobody, theme) .. "; }"
+		end
 	end
 	for _, bot in ipairs(bots) do
-		local vars = accent_vars(look(bot).color)
+		local vars = not LOOKS and accent_vars(look(bot).color)
 		if vars then
 			local own = "[data-role='omp.bot.mark.still/" .. bot.name .. "'], [data-role='omp.bot.mark.hero/" .. bot.name .. "'], [data-role='omp.bot.mark.live/" .. bot.name .. "'], [data-role='omp.bot.dock/" .. bot.name .. "']"
-			rules[#rules + 1] = ":root:not(#bot):where(:has(" .. tab_of(bot) .. ".on)) .tn-pane { " .. vars .. " }"
-			rules[#rules + 1] = ":root:not(#bot) :is(.sf-chat-reader:has(" .. own .. "), .tn-pane:has(" .. own .. "), " .. tab_of(bot) .. ") { " .. vars .. " }"
+			rules[#rules + 1] = ":root:not(#bot) :is(.sf-chat-reader:has(" .. own .. "), .tn-pane:has(" .. own .. ")) { " .. vars .. " }"
 		end
 	end
 	for _, bot in ipairs(bots) do
 		local still_sel = ":is([data-role='omp.bot.mark.still/" .. bot.name .. "'], [data-role='omp.bot.mark.event/" .. bot.name .. "'])"
-		local hero_sel = "[data-role='omp.bot.mark.hero/" .. bot.name .. "']::before"
-		local live_sel = live_targets(bot)
-		local got = look(bot)
-		shapes[got.shape] = true
-		rules[#rules + 1] = ":root:not(#bot):not(#mk) " .. live_sel .. "::before { background-image: url(\"marks/" .. got.shape .. "/rest.svgz\"); }"
-		for _, theme in ipairs({ "light", "dark" }) do
-			local root = theme == "dark" and ":root[data-theme='dark']:not(#bot):not(#mk) " or ":root:not(#bot):not(#mk) "
-			local own = theme == "dark" and ":root[data-theme='dark']:not(#bot):not(#mk):not(#mk3) " or ":root:not(#bot):not(#mk):not(#mk3) "
-			rules[#rules + 1] = own .. still_sel .. " { background-image: " .. face(bot, theme) .. "; }"
-			rules[#rules + 1] = own .. hero_sel .. " { background-image: " .. hero(bot, theme) .. "; }"
-			rules[#rules + 1] = root .. live_sel .. " { --mk-ink: " .. (inks(got.color) :: any)[theme] .. "; }"
+		local hero_sel = "[data-role='omp.bot.mark.hero/" .. bot.name .. "']"
+		local live_sel = "[data-role='omp.bot.mark.live/" .. bot.name .. "']"
+		local img = look_image(bot.name)
+		if img then
+			table.move(looked_marks(img, still_sel, hero_sel, live_sel), 1, 4, #rules + 1, rules)
+		else
+			local got = look(bot)
+			shapes[got.shape] = true
+			rules[#rules + 1] = ":root:not(#bot):not(#mk) " .. live_sel .. "::before { background-image: url(\"marks/" .. got.shape .. "/rest.svgz\"); }"
+			for _, theme in ipairs({ "light", "dark" }) do
+				local root = theme == "dark" and ":root[data-theme='dark']:not(#bot):not(#mk) " or ":root:not(#bot):not(#mk) "
+				local own = theme == "dark" and ":root[data-theme='dark']:not(#bot):not(#mk):not(#mk3) " or ":root:not(#bot):not(#mk):not(#mk3) "
+				rules[#rules + 1] = own .. still_sel .. " { background-image: " .. face(bot, theme) .. "; }"
+				rules[#rules + 1] = own .. hero_sel .. "::before { background-image: " .. hero(bot, theme) .. "; }"
+				rules[#rules + 1] = root .. live_sel .. " { --mk-ink: " .. (inks(got.color) :: any)[theme] .. "; }"
+			end
 		end
 	end
 	for shape in shapes do
@@ -247,7 +312,7 @@ local function show_marks()
 	for _, bot in ipairs(current) do
 		seen[bot.name] = true
 		local dir = STATE .. "/bots/" .. bot.name
-		local mood = tern.fs.exists(dir .. "/mood") and tern.fs.read(dir .. "/mood") or nil
+		local mood = not look_image(bot.name) and tern.fs.exists(dir .. "/mood") and tern.fs.read(dir .. "/mood") or nil
 		if mood and mood:match("^%S+%s+%S+%s+(%S+)") ~= look(bot).shape then
 			mood = nil
 		end
@@ -273,15 +338,15 @@ local function watch_marks()
 	pcall(show_marks)
 end
 
-local function ensure_colors(cx: WindowCx)
+local function clear_tints(cx: WindowCx)
 	local by_name: { [string]: Bot } = {}
 	for _, bot in ipairs(current) do
 		by_name[bot.name] = bot
 	end
 	for _, tab in ipairs(cx.session:tabs()) do
 		local bot = tab.name and by_name[tab.name]
-		if bot and bot.tint and not tab.color then
-			cx.layout:color_tab(tab.id, bot.tint :: any)
+		if bot and bot.tint and tab.color == bot.tint then
+			cx.layout:color_tab(tab.id, nil)
 		end
 	end
 end
@@ -290,49 +355,53 @@ local function show_faces(cx: WindowCx?)
 	if not cx then
 		return
 	end
-	ensure_colors(cx)
-	local by_tint: { [string]: Bot } = {}
+	clear_tints(cx)
 	local by_name: { [string]: Bot } = {}
-	local shared: { [string]: boolean } = {}
 	for _, bot in ipairs(current) do
 		by_name[bot.name] = bot
-		if bot.tint then
-			shared[bot.tint] = by_tint[bot.tint] ~= nil
-			by_tint[bot.tint] = bot
-		end
 	end
 	local owner: { [number]: Bot } = {}
 	for _, tab in ipairs(cx.session:tabs()) do
 		local bot = tab.name and by_name[tab.name]
-		if not bot and tab.color and by_tint[tab.color] and not shared[tab.color] then
-			bot = by_tint[tab.color]
-		end
 		if bot then
 			owner[tab.id] = bot
 		end
 	end
 	local panes: { [string]: { number } } = {}
+	local cards = {}
 	local rules = {}
+	local default = default_image()
+	if default then
+		cards[#cards + 1] = "[data-program='omp']"
+		rules[#rules + 1] = LOOKED .. ":is(#tabbar, #banners) .tn-dk-c[data-program='omp']::before { background-image: " .. default .. "; left: 0 !important; filter: none !important; }"
+	end
 	for _, pane in ipairs(cx.session:panes()) do
 		local bot = pane.tab and owner[pane.tab]
 		if bot then
 			panes[bot.name] = panes[bot.name] or {}
 			table.insert(panes[bot.name], pane.pane)
-			local selector = "#banners .tn-dk-c[data-pane='" .. pane.pane .. "']"
-			rules[#rules + 1] = ":root:not(#bot):not(#mk) " .. selector .. " { left: calc(50% - 36px) !important; top: calc(50% - 36px) !important; width: 72px !important; height: 72px !important; overflow: hidden !important; border-radius: 0 !important; background: none !important; box-shadow: none !important; }"
-			local got = look(bot)
-			rules[#rules + 1] = ":root:not(#bot) " .. selector .. " { --mk-ink: " .. inks(got.color).light .. "; }"
-			rules[#rules + 1] = ":root[data-theme='dark']:not(#bot) " .. selector .. " { --mk-ink: " .. inks(got.color).dark .. "; }"
-			rules[#rules + 1] = ":root:not(#bot) " .. selector .. " > * { display: none; }"
-			rules[#rules + 1] = ":root:not(#bot):not(#mk) " .. selector .. "::before { background-image: url(\"marks/" .. got.shape .. "/rest.svgz\"); }"
-			rules[#rules + 1] = ":root:not(#bot):not(#mk) " .. selector .. "::before, :root:not(#bot):not(#mk) " .. selector .. "::after { content: ''; position: absolute; left: -1000px; top: 0; width: 1em; height: 1em; font-size: 72px; background-repeat: no-repeat; background-size: 1em 1em; background-position: 0 0; filter: drop-shadow(1000px 0 0 var(--mk-ink, transparent)); pointer-events: none; }"
-			rules[#rules + 1] = ":root:not(#bot):not(#mk) " .. selector .. "::before { display: block; }"
-			rules[#rules + 1] = ":root:not(#bot):not(#mk) " .. selector .. "::after { display: none; }"
-			local vars = accent_vars(got.color)
-			if vars then
-				rules[#rules + 1] = ":root:not(#bot) .tn-pane[data-pane='" .. pane.pane .. "'] { " .. vars .. " }"
+			local card = "[data-pane='" .. pane.pane .. "']"
+			cards[#cards + 1] = card
+			local selector = ":is(#tabbar, #banners) .tn-dk-c" .. card
+			local img = look_image(bot.name)
+			if img then
+				rules[#rules + 1] = LOOKED .. selector .. "::before { background-image: " .. img .. "; left: 0 !important; filter: none !important; }"
+			else
+				local got = look(bot)
+				rules[#rules + 1] = ":root:not(#bot) " .. selector .. " { --mk-ink: " .. inks(got.color).light .. "; }"
+				rules[#rules + 1] = ":root[data-theme='dark']:not(#bot) " .. selector .. " { --mk-ink: " .. inks(got.color).dark .. "; }"
+				rules[#rules + 1] = LOOKED .. selector .. "::before { background-image: url(\"marks/" .. got.shape .. "/rest.svgz\"); left: -1000px !important; filter: drop-shadow(1000px 0 0 var(--mk-ink, transparent)) !important; }"
+				local vars = accent_vars(got.color)
+				if vars and not LOOKS then
+					rules[#rules + 1] = ":root:not(#bot) .tn-pane[data-pane='" .. pane.pane .. "'] { " .. vars .. " }"
+				end
 			end
 		end
+	end
+	if #cards > 0 then
+		local list = ":is(" .. table.concat(cards, ", ") .. ")"
+		local deck = DECK:gsub("%%DECK%%", ":is(#tabbar, #banners) .tn-dk-c" .. list):gsub("%%TAB%%", "#tabbar .tt:has(.tn-dk-c" .. list .. ")")
+		table.insert(rules, 1, deck)
 	end
 	local text = table.concat(rules, "\n")
 	local function sig(map: { [string]: { number } }): string
@@ -352,7 +421,6 @@ local function show_faces(cx: WindowCx?)
 		tern.css("faces", text)
 	end
 	if moved then
-		show_avatars(current)
 		pcall(show_marks)
 	end
 end
@@ -406,7 +474,7 @@ end
 local function register(bots: { Bot })
 	local tabs = {}
 	for _, bot in ipairs(bots) do
-		tabs[bot.name] = { command = command(bot.name), tint = bot.tint, owner = owner_file(bot.name) }
+		tabs[bot.name] = { command = command(bot.name), owner = owner_file(bot.name) }
 	end
 	local text = tern.json.encode(tabs)
 	if text ~= registered then
@@ -442,9 +510,6 @@ local function open(cx: WindowCx, bot: Bot, new: boolean?)
 		tab = cx.session:tab_of(id) or id
 	end
 	cx.layout:name_tab(tab, bot.name)
-	if bot.tint then
-		cx.layout:color_tab(tab, bot.tint :: any)
-	end
 end
 
 local function replace_exited(cx: WindowCx, pane: number, bot: Bot): boolean
@@ -458,9 +523,6 @@ local function replace_exited(cx: WindowCx, pane: number, bot: Bot): boolean
 		local moved = cx.layout:move_to_tab(parked, tab, { focus = true })
 		if moved then
 			cx.layout:close(pane)
-			if bot.tint then
-				cx.layout:color_tab(tab, bot.tint :: any)
-			end
 			return true
 		end
 	end
@@ -469,10 +531,6 @@ local function replace_exited(cx: WindowCx, pane: number, bot: Bot): boolean
 		return false
 	end
 	cx.layout:close(pane)
-	local rtab = cx.session:tab_of(repl)
-	if rtab and bot.tint then
-		cx.layout:color_tab(rtab, bot.tint :: any)
-	end
 	return true
 end
 
@@ -745,10 +803,17 @@ local function pick_part(cx: WindowCx, bot: Bot, own: { [string]: string }, step
 end
 
 local function change_avatar(cx: WindowCx)
-	local bots = roster()
+	local bots = {}
 	local items = {}
-	for _, bot in ipairs(bots) do
-		items[#items + 1] = { label = bot.name, icon = "sparkle", bot = bot }
+	for _, bot in ipairs(roster()) do
+		if not look_image(bot.name) then
+			bots[#bots + 1] = bot
+			items[#items + 1] = { label = bot.name, icon = "sparkle", bot = bot }
+		end
+	end
+	if #bots == 0 then
+		cx:toast("info", "Every bot's avatar is set in " .. LOOKS_PATH)
+		return
 	end
 	pick_faces(cx, { items = items, placeholder = "Change whose avatar?", icon = "sparkle", action = "next" }, bots):next(function(item, _, cx2)
 		tern.css("pick", "")
@@ -760,7 +825,9 @@ end
 
 tern.command({ id = "new", title = "Bots: Open bot", icon = "sparkle", run = new_bot })
 tern.command({ id = "remove", title = "Bots: Remove bot", icon = "trash", run = remove_bot })
-tern.command({ id = "avatar", title = "Bots: Change avatar", icon = "sparkle", run = change_avatar })
+tern.command({ id = "avatar", title = "Bots: Change avatar", icon = "sparkle", available = function()
+	return default_image() == nil
+end, run = change_avatar })
 tern.command({ id = "open_all", title = "Bots: Open all", icon = "sparkle", run = open_all })
 tern.command({ id = "stage", title = "Bots: Stage demo", available = function()
 	return false

@@ -10,8 +10,8 @@
 	border-radius: 0;
 	box-shadow: none;
 }
-:root:not(#bot):not(#mk) :is([data-role^='omp.bot.mark.live/'], #tabbar .tt[data-tc] .tn-dk-c)::before,
-:root:not(#bot):not(#mk) :is([data-role^='omp.bot.mark.live/'], #tabbar .tt[data-tc] .tn-dk-c)::after {
+:root:not(#bot):not(#mk) [data-role^='omp.bot.mark.live/']::before,
+:root:not(#bot):not(#mk) [data-role^='omp.bot.mark.live/']::after {
 	content: '' !important;
 	display: block;
 	position: absolute !important;
@@ -38,12 +38,8 @@
 	scale: none !important;
 	z-index: auto !important;
 }
-:root:not(#bot):not(#mk) :is([data-role^='omp.bot.mark.live/'], #tabbar .tt[data-tc] .tn-dk-c)::after {
+:root:not(#bot):not(#mk) [data-role^='omp.bot.mark.live/']::after {
 	display: none;
-}
-:root:not(#bot):not(#mk) #tabbar .tt[data-tc] .tn-dk-c::before,
-:root:not(#bot):not(#mk) #tabbar .tt[data-tc] .tn-dk-c::after {
-	font-size: 72px;
 }
 :root:not(#bot):not(#mk) [data-role^='omp.bot.mark.hero/']::before {
 	content: '';
@@ -101,38 +97,4 @@
 	background-size: 16px 16px;
 	background-position: 0 0;
 	cursor: default;
-}
-:root:not(#bot) #tabbar .tt[data-tc] > .tn-dk {
-	--dk: 40px;
-	overflow: visible;
-}
-:root:not(#bot) #tabbar .tt[data-tc] .tn-dk-c.out {
-	display: none;
-}
-:root:not(#bot) #tabbar .tt[data-tc] .tn-dk-c:not(.out) + .tn-dk-c:not(.out) {
-	display: none;
-}
-:root:not(#bot) #tabbar .tt[data-tc] .tn-dk-g,
-:root:not(#bot) #tabbar .tt[data-tc] .tn-dk-c > .ico {
-	display: none;
-}
-:root:not(#bot):not(#mk) #tabbar .tt[data-tc] .tn-dk-c {
-	position: absolute !important;
-	left: calc(50% - 36px) !important;
-	top: calc(50% - 36px) !important;
-	width: 72px !important;
-	height: 72px !important;
-	min-width: 0 !important;
-	min-height: 0 !important;
-	margin: 0 !important;
-	padding: 0 !important;
-	overflow: hidden !important;
-	border: 0 !important;
-	border-radius: 0 !important;
-	background: none !important;
-	box-shadow: none !important;
-	filter: none !important;
-	transform: none !important;
-	animation: none !important;
-	color: transparent;
 }

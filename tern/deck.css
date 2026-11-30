@@ -1,0 +1,67 @@
+:root:not(#bot) %TAB% > .tn-dk {
+	--dk: 40px;
+	overflow: visible;
+}
+:root:not(#bot) %TAB% .tn-dk-c.out {
+	display: none;
+}
+:root:not(#bot) %TAB% .tn-dk-c:not(.out) + .tn-dk-c:not(.out) {
+	display: none;
+}
+:root:not(#bot) %TAB% :is(.tn-dk-g, .tn-dk-c > .ico) {
+	display: none;
+}
+:root:not(#bot):not(#mk) %DECK% {
+	position: absolute !important;
+	left: calc(50% - 36px) !important;
+	top: calc(50% - 36px) !important;
+	width: 72px !important;
+	height: 72px !important;
+	min-width: 0 !important;
+	min-height: 0 !important;
+	margin: 0 !important;
+	padding: 0 !important;
+	overflow: hidden !important;
+	border: 0 !important;
+	border-radius: 0 !important;
+	background: none !important;
+	box-shadow: none !important;
+	filter: none !important;
+	transform: none !important;
+	animation: none !important;
+	color: transparent;
+}
+:root:not(#bot):not(#mk) %DECK% > * {
+	display: none;
+}
+:root:not(#bot):not(#mk) %DECK%::before,
+:root:not(#bot):not(#mk) %DECK%::after {
+	content: '' !important;
+	display: block;
+	position: absolute !important;
+	left: -1000px !important;
+	top: 0 !important;
+	right: auto !important;
+	bottom: auto !important;
+	width: 1em !important;
+	height: 1em !important;
+	margin: 0 !important;
+	font-size: 72px;
+	border-radius: 0 !important;
+	background-color: transparent !important;
+	background-repeat: no-repeat;
+	background-size: 1em 1em;
+	background-position: 0 0;
+	border: 0 !important;
+	outline: none !important;
+	box-shadow: none !important;
+	filter: drop-shadow(1000px 0 0 var(--mk-ink, transparent)) !important;
+	opacity: 1 !important;
+	pointer-events: none;
+	transform: none !important;
+	scale: none !important;
+	z-index: auto !important;
+}
+:root:not(#bot):not(#mk) %DECK%::after {
+	display: none;
+}
