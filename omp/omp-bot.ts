@@ -565,7 +565,7 @@ function unsaid(child: UiNode): boolean {
 }
 
 function says(child: UiNode): boolean {
-	return child.kind === "md" || child.kind === "image" || propsOf(child).key === "error";
+	return child.kind === "md" || child.kind === "image" || child.key() === "error" || roleOf(child) === "omp.error";
 }
 
 function isHiddenNode(node: UiNode): boolean {
@@ -785,7 +785,7 @@ function expandBlocks(nodes: readonly UiNode[], answers: Map<string, AskedQuesti
 			const inner = (getter as () => readonly UiNode[])();
 			if (propsOf(block).hidden === true) {
 				for (const child of inner) {
-					const key = propsOf(child).key;
+					const key = child.key();
 					if ((typeof key === "string" && answers.has(key)) || roleOf(child) === "omp.custom" || eventInfo(child)) {
 						out.push(child);
 					}
@@ -852,7 +852,7 @@ export default function ompBot(pi: ExtensionAPI) {
 		if ((block as unknown as Record<symbol, unknown>)[VOICE_MODE] === "thinking") return undefined;
 		const role = roleOf(block);
 		if (role === "omp.advisor") return undefined;
-		const callKey = propsOf(block).key;
+		const callKey = block.key();
 		if (typeof callKey === "string") {
 			const q = answers.get(callKey);
 			if (q) {
