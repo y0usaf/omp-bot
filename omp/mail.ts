@@ -26,7 +26,7 @@ export function team() {
 
 function renderMail(message) {
 	const d = message.details ?? {};
-	const info = d.from && d.from === process.env.OMP_BOT_NAME ? { action: "Note to", from: "self" } : { action: d.re ? "Reply from" : "Message from", from: String(d.from ?? "a bot") };
+	const info = d.from && d.from === process.env.OMP_BOT_NAME ? { action: "Note to", from: "self", bot: d.from } : { action: d.re ? "Reply from" : "Message from", from: String(d.from ?? "a bot"), bot: String(d.from ?? "") };
 	const text = String(d.text ?? "");
 	const node = jsx("card", {
 		role: "omp.custom",

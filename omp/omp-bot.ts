@@ -103,6 +103,7 @@ interface AskedQuestion {
 interface EventInfo {
 	action: string;
 	name: string;
+	bot?: string;
 	ts?: number;
 }
 
@@ -576,19 +577,19 @@ function isHiddenNode(node: UiNode): boolean {
 	return false;
 }
 
-function findMailMeta(node: UiNode): { action: string; from: string } | undefined {
+function findMailMeta(node: UiNode): { action: string; from: string; bot?: string } | undefined {
 	const direct = (node as unknown as Record<symbol, unknown>)[MAIL_META];
 	if (direct && typeof direct === "object") return direct as { action: string; from: string };
 	for (const child of node.children()) {
 		const found = (child as unknown as Record<symbol, unknown>)[MAIL_META];
-		if (found && typeof found === "object") return found as { action: string; from: string };
+		if (found && typeof found === "object") return found as { action: string; from: string; bot?: string };
 	}
 	return undefined;
 }
 
 function eventInfo(block: UiNode): EventInfo | undefined {
 	const mail = findMailMeta(block);
-	if (mail) return { action: mail.action, name: mail.from };
+	if (mail) return { action: mail.action, name: mail.from, bot: mail.bot };
 	if (roleOf(block) !== "omp.user.collab") return undefined;
 	const name = headText(block).match(/^«(.+?)»/)?.[1]?.trim();
 	if (name) return { action: "Message from", name };
@@ -637,7 +638,7 @@ function createBotEvent(block: UiNode, info: EventInfo): UiNode {
 					},
 					children: [
 						jsx("text", { role: "omp.bot.event.action", wrap: "none", text: info.action }),
-						jsx("col", { role: "omp.bot.event.avatar", children: [drawAvatar("event", info.name, false)] }),
+						jsx("col", { role: "omp.bot.event.avatar", children: [drawAvatar("event", info.bot || info.name, false)] }),
 						jsx("text", { role: "omp.bot.event.name", truncate: "end", shrink: 1, text: info.name }),
 						jsx("text", { role: "omp.bot.event.more", wrap: "none", text: isOpen ? "⌃" : "›" }),
 					],
