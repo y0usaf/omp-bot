@@ -10,6 +10,7 @@ local PARTS = { "shape", "color" }
 local MARK_MS = 100
 local LOOKS_PATH = (tern.getenv("XDG_CONFIG_HOME") or ((tern.getenv("HOME") or "") .. "/.config")) .. "/omp-bot/looks.json"
 local LOOK_ZOOM = "200.124%"
+local LOOK_EDGE = "drop-shadow(0.75px 0 0 rgba(30, 34, 43, 0.85)) drop-shadow(-0.75px 0 0 rgba(30, 34, 43, 0.85)) drop-shadow(0 0.75px 0 rgba(30, 34, 43, 0.85)) drop-shadow(0 -0.75px 0 rgba(30, 34, 43, 0.85))"
 local DECK = tern.fs.read(tern.plugin.dir .. "/deck.css")
 
 local function mul32(a: number, b: number): number
@@ -144,7 +145,7 @@ if LOOKS then
 	for n, u in ipairs(image_urls) do
 		vars[#vars + 1] = "--omp-look-" .. n .. ": " .. u .. ";"
 	end
-	tern.css("looks", ":root { " .. table.concat(vars, " ") .. " }")
+	tern.css("looks", ":root { " .. table.concat(vars, " ") .. " }\n:root:not([data-theme='dark']) { --omp-look-edge: " .. LOOK_EDGE .. "; }")
 end
 
 local function placed(frame: string, ink: string, units: number, q: number, size: number): string
@@ -248,9 +249,9 @@ local LOOKED = ":root:not(#bot):not(#mk):not(#mk3) "
 local function looked_marks(img: string, still_sel: string, hero_sel: string, live_sel: string): { string }
 	return {
 		LOOKED .. still_sel .. ", " .. LOOKED .. hero_sel .. "::before, " .. LOOKED .. live_sel .. "::before { background-image: " .. img .. "; }",
-		LOOKED .. still_sel .. ", " .. LOOKED .. hero_sel .. "::before { background-size: " .. LOOK_ZOOM .. " " .. LOOK_ZOOM .. "; background-position: 50% 50%; }",
+		LOOKED .. still_sel .. ", " .. LOOKED .. hero_sel .. "::before { background-size: " .. LOOK_ZOOM .. " " .. LOOK_ZOOM .. "; background-position: 50% 50%; filter: var(--omp-look-edge, none); }",
 		LOOKED .. hero_sel .. "::before { left: 0; top: 0; width: 100%; height: 100%; }",
-		LOOKED .. live_sel .. "::before { left: 0 !important; filter: none !important; }",
+		LOOKED .. live_sel .. "::before { left: 0 !important; filter: var(--omp-look-edge, none) !important; }",
 	}
 end
 
@@ -373,7 +374,7 @@ local function show_faces(cx: WindowCx?)
 	local default = default_image()
 	if default then
 		cards[#cards + 1] = "[data-program='omp']"
-		rules[#rules + 1] = LOOKED .. ":is(#tabbar, #banners) .tn-dk-c[data-program='omp']::before { background-image: " .. default .. "; left: 0 !important; filter: none !important; }"
+		rules[#rules + 1] = LOOKED .. ":is(#tabbar, #banners) .tn-dk-c[data-program='omp']::before { background-image: " .. default .. "; left: 0 !important; filter: var(--omp-look-edge, none) !important; }"
 	end
 	for _, pane in ipairs(cx.session:panes()) do
 		local bot = pane.tab and owner[pane.tab]
@@ -385,7 +386,7 @@ local function show_faces(cx: WindowCx?)
 			local selector = ":is(#tabbar, #banners) .tn-dk-c" .. card
 			local img = look_image(bot.name)
 			if img then
-				rules[#rules + 1] = LOOKED .. selector .. "::before { background-image: " .. img .. "; left: 0 !important; filter: none !important; }"
+				rules[#rules + 1] = LOOKED .. selector .. "::before { background-image: " .. img .. "; left: 0 !important; filter: var(--omp-look-edge, none) !important; }"
 			else
 				local got = look(bot)
 				rules[#rules + 1] = ":root:not(#bot) " .. selector .. " { --mk-ink: " .. inks(got.color).light .. "; }"
