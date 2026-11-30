@@ -824,9 +824,10 @@ export default function ompBot(pi: ExtensionAPI) {
 	const topNode = buildTopNode(bot, () => abort?.());
 	const statusNode = buildStatusNode(bot);
 
-	let pageStart = signal(0);
+	const extraHistory = signal(0);
 	let pageInitialized = false;
 	let pageRestored = 0;
+	let initialStart = 0;
 	const historyNode = createRoot(() =>
 		jsx("row", {
 			role: "omp.bot.history",
@@ -835,7 +836,7 @@ export default function ompBot(pi: ExtensionAPI) {
 			aria: "Show earlier messages",
 			onAction: (act: string) => {
 				if (act === "earlier") {
-					pageStart.set(Math.max(0, pageStart.peek() - HISTORY_CHUNK));
+					extraHistory.set(extraHistory.peek() + HISTORY_CHUNK);
 				}
 			},
 			children: [jsx("text", { text: "Show earlier messages", tone: "muted" })],
@@ -845,7 +846,8 @@ export default function ompBot(pi: ExtensionAPI) {
 	function resetPaging() {
 		pageInitialized = false;
 		pageRestored = 0;
-		pageStart.set(0);
+		initialStart = 0;
+		extraHistory.set(0);
 	}
 
 	function shownFor(block: UiNode): ShownEntry | undefined {
@@ -960,7 +962,12 @@ export default function ompBot(pi: ExtensionAPI) {
 				answersTick();
 				if (!state.on) return rawNodes;
 				if (rawNodes.length === 0) {
-					if (pageInitialized) untrack(resetPaging);
+					if (pageInitialized) {
+						pageInitialized = false;
+						pageRestored = 0;
+						initialStart = 0;
+						if (extraHistory.peek() !== 0) queueMicrotask(() => extraHistory.set(0));
+					}
 					return [topNode];
 				}
 				state.clock?.sync();
@@ -968,9 +975,9 @@ export default function ompBot(pi: ExtensionAPI) {
 				if (!pageInitialized && blocks.length > 0) {
 					pageInitialized = true;
 					pageRestored = blocks.length;
-					untrack(() => pageStart.set(Math.max(0, blocks.length - HISTORY_CHUNK)));
+					initialStart = Math.max(0, blocks.length - HISTORY_CHUNK);
 				}
-				const start = pageStart();
+				const start = Math.max(0, initialStart - extraHistory());
 				for (let i = blocks.length - 1; i >= start; i--) {
 					const item = shownFor(blocks[i]!);
 					if (item && item.kind !== "raw" && isVisible(item)) {
