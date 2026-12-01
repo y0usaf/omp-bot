@@ -12,6 +12,7 @@ local LOOKS_PATH = (tern.getenv("XDG_CONFIG_HOME") or ((tern.getenv("HOME") or "
 local LOOK_ZOOM = "200.124%"
 local LOOK_EDGE = "drop-shadow(0.75px 0 0 rgba(30, 34, 43, 0.85)) drop-shadow(-0.75px 0 0 rgba(30, 34, 43, 0.85)) drop-shadow(0 0.75px 0 rgba(30, 34, 43, 0.85)) drop-shadow(0 -0.75px 0 rgba(30, 34, 43, 0.85))"
 local DECK = tern.fs.read(tern.plugin.dir .. "/deck.css")
+local inbox = require("./inbox")
 
 local function mul32(a: number, b: number): number
 	return ((a % 65536) * b + (((a // 65536) * (b % 65536)) % 65536) * 65536) % 4294967296
@@ -276,7 +277,7 @@ local function show_avatars(bots: { Bot })
 		local vars = not LOOKS and accent_vars(look(bot).color)
 		if vars then
 			local own = "[data-role='omp.bot.mark.still/" .. bot.name .. "'], [data-role='omp.bot.mark.hero/" .. bot.name .. "'], [data-role='omp.bot.mark.live/" .. bot.name .. "'], [data-role='omp.bot.dock/" .. bot.name .. "']"
-			rules[#rules + 1] = ":root:not(#bot) :is(.sf-chat-reader:has(" .. own .. "), .tn-pane:has(" .. own .. ")) { " .. vars .. " }"
+			rules[#rules + 1] = ":root:not(#bot) :is(.sf-chat-reader:has(" .. own .. "), .tn-pane:not(:has([data-role='omp.inbox.root'])):has(" .. own .. ")) { " .. vars .. " }"
 		end
 	end
 	for _, bot in ipairs(bots) do
@@ -644,6 +645,28 @@ local function create(cx: WindowCx, bots: { Bot })
 	end)
 end
 
+local function focus_bot(cx: WindowCx, name: string)
+	local bot: Bot? = nil
+	for _, entry in ipairs(roster()) do
+		if entry.name == name then
+			bot = entry
+			break
+		end
+	end
+	local pane = open_names(cx)[name]
+	if pane then
+		if not (bot and replace_exited(cx, pane, bot)) then
+			cx.layout:focus(pane)
+		end
+		return
+	end
+	if bot then
+		open(cx, bot)
+		return
+	end
+	cx:toast("info", name .. " is not in the bot roster")
+end
+
 local function new_bot(cx: WindowCx)
 	local bots = roster()
 	local items = {}
@@ -656,14 +679,7 @@ local function new_bot(cx: WindowCx)
 			return
 		end
 		if item.bot then
-			local pane = open_names(cx2)[item.bot.name]
-			if pane then
-				if not replace_exited(cx2, pane, item.bot) then
-					cx2.layout:focus(pane)
-				end
-			else
-				open(cx2, item.bot)
-			end
+			focus_bot(cx2, item.bot.name)
 		else
 			create(cx2, bots)
 		end
@@ -833,6 +849,7 @@ tern.command({ id = "open_all", title = "Bots: Open all", icon = "sparkle", run 
 tern.command({ id = "stage", title = "Bots: Stage demo", available = function()
 	return false
 end, run = stage })
+inbox.init({ state = STATE, focus_bot = focus_bot })
 
 local legacy = tern.kv.get("open")
 if legacy then
