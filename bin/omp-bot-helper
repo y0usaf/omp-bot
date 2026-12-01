@@ -10,6 +10,7 @@ import {
 	openSync,
 	readdirSync,
 	readFileSync,
+	realpathSync,
 	renameSync,
 	rmSync,
 	statSync,
@@ -54,6 +55,7 @@ interface JobSpec {
 	check_timeout: number;
 	goldfish?: GoldfishSpec;
 	max_time: number;
+	stall_timeout?: number;
 }
 
 interface JobStatus {
@@ -73,6 +75,8 @@ interface JobStatus {
 	verdict: string;
 	summary: string;
 	task: string;
+	last_event_at?: string;
+	last_event?: string;
 	legacy?: boolean;
 }
 
@@ -98,7 +102,7 @@ const fail = (text: string): never => {
 };
 
 const usage =
-	"usage: omp-bot-helper [--bot NAME] start [FLAGS] NAME [TASK] | list [--json] | tail NAME | kill NAME | clean NAME [--force] | reap";
+	"usage: omp-bot-helper [--bot NAME] start [FLAGS] NAME [TASK] | list [--json] | tail NAME | kill NAME | clean NAME [--force] | prune | reap";
 
 const rawArgs = process.argv.slice(2);
 let cliBot = "";
@@ -264,7 +268,10 @@ function report(h: string) {
 	const n = h.slice(home.length + 1);
 	const st = readStatus(h);
 	const out = read(join(h, "out"));
-	const tail = out ? tailText(out, 6000) : read(join(h, "err")).slice(-2000) || "(no output)";
+	const log = read(join(h, "log"));
+	const err = read(join(h, "err"));
+	const fallback = [log ? tailText(log, 4000) : "", err ? tailText(err, 1500) : ""].filter(Boolean).join("\n--- stderr ---\n");
+	const tail = out ? tailText(out, 6000) : fallback || "(no output)";
 	const meta: string[] = [];
 	if (st?.worktree) meta.push(`Worktree: ${st.worktree}`);
 	if (st?.verdict) meta.push(`Goldfish: ${st.verdict}`);
@@ -347,6 +354,7 @@ if (cmd === "start") {
 	let goldfishBase = "";
 	let auditRounds = 2;
 	let maxTime = 3600;
+	let stallTimeout = 600;
 	const taskWords: string[] = [];
 	let endOfFlags = false;
 
@@ -361,6 +369,7 @@ if (cmd === "start") {
 		"--base",
 		"--audit-rounds",
 		"--max-time",
+		"--stall-timeout",
 	]);
 	const boolFlags = new Set(["--force", "--read-only"]);
 
@@ -395,6 +404,7 @@ if (cmd === "start") {
 				else if (flag === "--base") goldfishBase = val;
 				else if (flag === "--audit-rounds") auditRounds = parseIntClamped(val, "--audit-rounds", 1, 3);
 				else if (flag === "--max-time") maxTime = parseIntClamped(val, "--max-time", 30, 28800);
+				else if (flag === "--stall-timeout") stallTimeout = parseIntClamped(val, "--stall-timeout", 0, 28800);
 				continue;
 			}
 			if (a.startsWith("-") && a !== "-") fail(`unknown option "${a}"`);
@@ -491,7 +501,7 @@ if (cmd === "start") {
 	const runId = randomBytes(8).toString("hex");
 	mkdirSync(h, { recursive: true });
 	writeAtomic(join(h, "pid"), "");
-	for (const f of ["rc", "out", "err"]) writeFileSync(join(h, f), "");
+	for (const f of ["rc", "out", "err", "log"]) writeFileSync(join(h, f), "");
 	rmSync(join(h, "check-last.txt"), { force: true });
 	rmSync(join(h, "check.out"), { force: true });
 	rmSync(join(h, "audit.out"), { force: true });
@@ -526,6 +536,7 @@ if (cmd === "start") {
 		check_timeout: checkTimeout,
 		...(goldfish ? { goldfish } : {}),
 		max_time: maxTime,
+		stall_timeout: stallTimeout,
 	};
 	writeAtomic(join(h, "job.json"), `${JSON.stringify(jobSpec, null, 2)}\n`);
 
@@ -732,8 +743,329 @@ if (cmd === "start") {
 			}
 			args.push("--no-skills", "--no-rules", "--no-lsp", "--tools=read,grep,glob");
 		}
-		args.push("-p", "--", prompt);
+		args.push("--mode", "json", "-p", "--", prompt);
 		return args;
+	};
+
+	const extractAssistantText = (msg: unknown): string => {
+		if (!msg || typeof msg !== "object") return "";
+		const m = msg as { role?: unknown; content?: unknown };
+		if (m.role !== "assistant") return "";
+		if (typeof m.content === "string") return m.content.trim();
+		if (!Array.isArray(m.content)) return "";
+		const parts: string[] = [];
+		for (const b of m.content) {
+			if (b && typeof b === "object" && (b as { type?: unknown }).type === "text") {
+				const t = (b as { text?: unknown }).text;
+				if (typeof t === "string" && t.length > 0) parts.push(t);
+			}
+		}
+		return parts.join("\n").trim();
+	};
+
+	const runStreamingOmp = (
+		bin: string,
+		args: string[],
+		opts: {
+			cwd: string;
+			env: Record<string, string | undefined>;
+			timeoutMs: number;
+			stallTimeoutMs: number;
+			outPath: string;
+			errPath: string;
+			logPath: string;
+			passHeader: string;
+			append: boolean;
+		},
+	): Promise<{
+		code: number;
+		signal: NodeJS.Signals | null;
+		timedOut: boolean;
+		stalled: boolean;
+		stallReason?: string;
+		error?: string;
+	}> => {
+		if (stopping) return Promise.resolve({ code: 143, signal: "SIGTERM", timedOut: false, stalled: false });
+		return new Promise(resolveRun => {
+			let child: ChildProcess;
+			try {
+				child = spawn(bin, args, {
+					cwd: opts.cwd,
+					env: opts.env,
+					detached: true,
+					stdio: ["ignore", "pipe", "pipe"],
+				});
+			} catch (err) {
+				resolveRun({ code: 127, signal: null, timedOut: false, stalled: false, error: String(err) });
+				return;
+			}
+
+			const pgid = child.pid ?? 0;
+			activeChildPgid = pgid;
+			if (pgid > 0) saveStatus({ child_pid: identity(pgid) });
+
+			const MAX_LINE_BYTES = 16 * 1024 * 1024;
+			const outBase = opts.append ? readRaw(opts.outPath) : "";
+			if (!opts.append) writeFileSync(opts.outPath, "");
+			if (!opts.append) writeFileSync(opts.errPath, "");
+
+			let lineChunks: Buffer[] = [];
+			let lineBytes = 0;
+			let discardingLine = false;
+			let sawJson = false;
+			let lastEvent = "";
+			let lastStatusFlush = 0;
+			let latestAssistantText = "";
+			let wrotePassHeader = false;
+			let timedOut = false;
+			let stalled = false;
+			let stallReason: string | undefined;
+			let exited = false;
+			let exitCode: number | null = null;
+			let exitSignal: NodeJS.Signals | null = null;
+			let settled = false;
+			let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+			let timeoutEscalation: ReturnType<typeof setTimeout> | null = null;
+			let stallTimer: ReturnType<typeof setTimeout> | null = null;
+			let stallEscalation: ReturnType<typeof setTimeout> | null = null;
+			let closeGuard: ReturnType<typeof setTimeout> | null = null;
+
+			const stamp = () => new Date().toISOString().slice(11, 19);
+			const logLine = (msg: string) => {
+				try {
+					appendFileSync(opts.logPath, `[${stamp()}] ${msg}\n`);
+				} catch {}
+			};
+			const noteEvent = (label: string, writeLog: boolean, forceStatus: boolean) => {
+				lastEvent = label;
+				if (writeLog) logLine(label);
+				const now = Date.now();
+				if (forceStatus || now - lastStatusFlush >= 2000) {
+					lastStatusFlush = now;
+					saveStatus({ last_event_at: new Date(now).toISOString(), last_event: label });
+				}
+			};
+
+			const flushAssistantOut = (txt: string) => {
+				if (!txt) return;
+				latestAssistantText = txt;
+				const prefix = opts.passHeader ? `${outBase}${opts.passHeader}` : outBase;
+				writeAtomic(opts.outPath, `${prefix}${latestAssistantText}\n`);
+			};
+
+			const handleLine = (raw: string) => {
+				const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+				if (!line) return;
+				const trimmed = line.trimStart();
+				if (trimmed.startsWith("{")) {
+					try {
+						const obj = JSON.parse(trimmed) as Record<string, unknown>;
+						if (obj && typeof obj === "object" && typeof obj.type === "string") {
+							sawJson = true;
+							const t = obj.type;
+							if (t === "session") {
+								noteEvent("session started", true, true);
+							} else if (t === "tool_execution_start") {
+								noteEvent(`tool start: ${String(obj.toolName || "?")}`, true, true);
+							} else if (t === "tool_execution_end") {
+								noteEvent(`tool end: ${String(obj.toolName || "?")}${obj.isError ? " (error)" : ""}`, true, true);
+							} else if (t === "message_end") {
+								const m = obj.message as Record<string, unknown> | undefined;
+								if (m && m.role === "assistant") {
+									const txt = extractAssistantText(m);
+									if (txt) flushAssistantOut(txt);
+									const sr = typeof m.stopReason === "string" ? m.stopReason : "";
+									const em = typeof m.errorMessage === "string" ? m.errorMessage.slice(0, 120) : "";
+									noteEvent(`assistant: ${sr || "end"}${em ? ` (${em})` : ""}`, true, true);
+								}
+							} else if (t === "turn_end") {
+								noteEvent("turn end", true, false);
+							} else if (t === "agent_end") {
+								const msgs = Array.isArray(obj.messages) ? obj.messages : [];
+								for (let i = msgs.length - 1; i >= 0; i--) {
+									const txt = extractAssistantText(msgs[i]);
+									if (txt) {
+										flushAssistantOut(txt);
+										break;
+									}
+								}
+								noteEvent("agent end", true, true);
+							} else if (t === "message_update") {
+								const now = Date.now();
+								if (now - lastStatusFlush >= 2000) {
+									lastStatusFlush = now;
+									saveStatus({ last_event_at: new Date(now).toISOString(), last_event: lastEvent || "streaming" });
+								}
+							}
+							return;
+						}
+					} catch {}
+				}
+				if (sawJson) {
+					noteEvent(`non-json stdout ignored (${line.length}B)`, true, false);
+					return;
+				}
+				const prefix = opts.passHeader && !wrotePassHeader ? opts.passHeader : "";
+				if (prefix) wrotePassHeader = true;
+				appendFileSync(opts.outPath, `${prefix}${line}\n`);
+				noteEvent("output", false, false);
+			};
+
+			const resetStallTimer = () => {
+				if (opts.stallTimeoutMs <= 0 || exited || settled) return;
+				if (stallTimer) clearTimeout(stallTimer);
+				stallTimer = setTimeout(() => {
+					if (exited || settled) return;
+					stalled = true;
+					timedOut = true;
+					const secs = Math.max(1, Math.round(opts.stallTimeoutMs / 1000));
+					stallReason = `Stalled for ${secs}s with no output${lastEvent ? ` (last: ${lastEvent})` : ""}`;
+					logLine(stallReason);
+					if (pgid > 0) {
+						killSafe(-pgid, "SIGTERM");
+						stallEscalation = setTimeout(() => {
+							killSafe(-pgid, "SIGKILL");
+						}, 2000);
+						stallEscalation.unref();
+					}
+				}, opts.stallTimeoutMs);
+				stallTimer.unref();
+			};
+
+			const clearTimers = () => {
+				if (timeoutTimer) clearTimeout(timeoutTimer);
+				if (timeoutEscalation) clearTimeout(timeoutEscalation);
+				if (stallTimer) clearTimeout(stallTimer);
+				if (stallEscalation) clearTimeout(stallEscalation);
+				if (closeGuard) clearTimeout(closeGuard);
+				if (signalEscalationTimer) {
+					clearTimeout(signalEscalationTimer);
+					signalEscalationTimer = null;
+				}
+			};
+
+			const finish = (errMsg?: string) => {
+				if (settled) return;
+				settled = true;
+				clearTimers();
+				if (!discardingLine && lineBytes > 0) {
+					const rem = Buffer.concat(lineChunks).toString("utf8");
+					lineChunks = [];
+					lineBytes = 0;
+					handleLine(rem);
+				}
+				child.stdout?.destroy();
+				child.stderr?.destroy();
+				if (pgid > 0) killSafe(-pgid, "SIGKILL");
+				activeChildPgid = 0;
+				saveStatus({ child_pid: "" });
+				if (errMsg) {
+					resolveRun({ code: 127, signal: null, timedOut, stalled, stallReason, error: errMsg });
+				} else {
+					resolveRun({ code: exitCode ?? (exitSignal ? 1 : 0), signal: exitSignal, timedOut, stalled, stallReason });
+				}
+			};
+
+			child.stdout?.on("data", (chunk: Buffer) => {
+				if (settled) return;
+				resetStallTimer();
+				let offset = 0;
+				while (offset < chunk.length) {
+					const nl = chunk.indexOf(0x0a, offset);
+					if (discardingLine) {
+						if (nl === -1) return;
+						discardingLine = false;
+						offset = nl + 1;
+						continue;
+					}
+					const end = nl === -1 ? chunk.length : nl;
+					const segLen = end - offset;
+					if (lineBytes + segLen > MAX_LINE_BYTES) {
+						lineChunks = [];
+						lineBytes = 0;
+						discardingLine = nl === -1;
+						noteEvent(`truncated oversized jsonl line (>${Math.round(MAX_LINE_BYTES / (1024 * 1024))}MiB)`, true, true);
+						if (nl === -1) return;
+						offset = nl + 1;
+						continue;
+					}
+					if (segLen > 0) {
+						lineChunks.push(chunk.subarray(offset, end));
+						lineBytes += segLen;
+					}
+					if (nl !== -1) {
+						const full = lineBytes > 0 ? Buffer.concat(lineChunks).toString("utf8") : "";
+						lineChunks = [];
+						lineBytes = 0;
+						handleLine(full);
+						offset = nl + 1;
+					} else {
+						break;
+					}
+				}
+			});
+
+			child.stderr?.on("data", (chunk: Buffer) => {
+				if (settled) return;
+				resetStallTimer();
+				try {
+					appendFileSync(opts.errPath, chunk);
+				} catch {}
+			});
+
+			if (stopping && pgid > 0) {
+				killSafe(-pgid, "SIGTERM");
+				signalEscalationTimer = setTimeout(() => {
+					killSafe(-pgid, "SIGKILL");
+				}, 2000);
+				signalEscalationTimer.unref();
+			}
+
+			const effectiveTimeout = Math.max(1, opts.timeoutMs);
+			timeoutTimer = setTimeout(() => {
+				if (exited || settled) return;
+				timedOut = true;
+				logLine("overall max-time deadline reached");
+				if (pgid > 0) {
+					killSafe(-pgid, "SIGTERM");
+					timeoutEscalation = setTimeout(() => {
+						killSafe(-pgid, "SIGKILL");
+					}, 2000);
+					timeoutEscalation.unref();
+				}
+			}, effectiveTimeout);
+			timeoutTimer.unref();
+
+			resetStallTimer();
+
+			child.once("error", err => {
+				exited = true;
+				finish(err.message);
+			});
+
+			child.once("exit", (code, signal) => {
+				exited = true;
+				exitCode = code;
+				exitSignal = signal;
+				if (timeoutTimer) clearTimeout(timeoutTimer);
+				if (timeoutEscalation) clearTimeout(timeoutEscalation);
+				if (stallTimer) clearTimeout(stallTimer);
+				if (stallEscalation) clearTimeout(stallEscalation);
+				if (signalEscalationTimer) {
+					clearTimeout(signalEscalationTimer);
+					signalEscalationTimer = null;
+				}
+				if (pgid > 0) killSafe(-pgid, "SIGKILL");
+				activeChildPgid = 0;
+				saveStatus({ child_pid: "" });
+				closeGuard = setTimeout(() => finish(), 1500);
+				closeGuard.unref();
+			});
+
+			child.once("close", () => {
+				finish();
+			});
+		});
 	};
 
 	const ompBin = process.env.OMP_HELPER_BIN || "omp";
@@ -743,15 +1075,17 @@ if (cmd === "start") {
 	const runOmpPass = async (prompt: string, label: string) => {
 		ompPass += 1;
 		const append = ompPass > 1;
-		if (append) {
-			appendFileSync(join(h, "out"), `\n=== pass ${ompPass} (${label}) ===\n`);
-		}
-		return await runDetached(ompBin, buildOmpArgs(prompt), {
+		const passHeader = append ? `\n=== pass ${ompPass} (${label}) ===\n` : "";
+		const stallSec = typeof job.stall_timeout === "number" ? job.stall_timeout : 600;
+		return await runStreamingOmp(ompBin, buildOmpArgs(prompt), {
 			cwd: job.cwd,
 			env: childCleanEnv(),
 			timeoutMs: remainingMs(),
-			stdoutPath: join(h, "out"),
-			stderrPath: join(h, "err"),
+			stallTimeoutMs: stallSec > 0 ? stallSec * 1000 : 0,
+			outPath: join(h, "out"),
+			errPath: join(h, "err"),
+			logPath: join(h, "log"),
+			passHeader,
 			append,
 		});
 	};
@@ -759,7 +1093,7 @@ if (cmd === "start") {
 	const runCheckLoop = async (): Promise<
 		| { status: "passed"; checkFile: string }
 		| { status: "killed" }
-		| { status: "timeout" }
+		| { status: "timeout"; summary?: string }
 		| { status: "omp_failed"; code: number }
 		| { status: "check_failed"; summary: string }
 	> => {
@@ -814,7 +1148,7 @@ if (cmd === "start") {
 			].join("\n");
 			const fixRes = await runOmpPass(fixPrompt, `check-fix ${st.check_rounds}`);
 			if (stopping) return { status: "killed" };
-			if (fixRes.timedOut || remainingMs() <= 0) return { status: "timeout" };
+			if (fixRes.timedOut || remainingMs() <= 0) return { status: "timeout", summary: fixRes.stallReason };
 			if (fixRes.code !== 0) return { status: "omp_failed", code: fixRes.code || 1 };
 		}
 	};
@@ -835,7 +1169,7 @@ if (cmd === "start") {
 			process.exit(0);
 		}
 		if (initRes.timedOut || remainingMs() <= 0) {
-			finalize("timeout", "124", { summary: `Exceeded --max-time ${job.max_time}s` });
+			finalize("timeout", "124", { summary: initRes.stallReason || `Exceeded --max-time ${job.max_time}s` });
 			process.exit(0);
 		}
 		if (initRes.code !== 0) {
@@ -852,7 +1186,7 @@ if (cmd === "start") {
 				process.exit(0);
 			}
 			if (cr.status === "timeout") {
-				finalize("timeout", "124", { summary: `Exceeded --max-time ${job.max_time}s` });
+				finalize("timeout", "124", { summary: cr.summary || `Exceeded --max-time ${job.max_time}s` });
 				process.exit(0);
 			}
 			if (cr.status === "omp_failed") {
@@ -983,7 +1317,7 @@ if (cmd === "start") {
 				process.exit(0);
 			}
 			if (fixRes.timedOut || remainingMs() <= 0) {
-				finalize("timeout", "124", { summary: `Exceeded --max-time ${job.max_time}s` });
+				finalize("timeout", "124", { summary: fixRes.stallReason || `Exceeded --max-time ${job.max_time}s` });
 				process.exit(0);
 			}
 			if (fixRes.code !== 0) {
@@ -999,7 +1333,7 @@ if (cmd === "start") {
 					process.exit(0);
 				}
 				if (cr.status === "timeout") {
-					finalize("timeout", "124", { summary: `Exceeded --max-time ${job.max_time}s` });
+					finalize("timeout", "124", { summary: cr.summary || `Exceeded --max-time ${job.max_time}s` });
 					process.exit(0);
 				}
 				if (cr.status === "omp_failed") {
@@ -1083,7 +1417,19 @@ if (cmd === "start") {
 } else if (cmd === "tail") {
 	const [name] = cmdArgs;
 	if (!name) fail(usage);
-	console.log(read(join(at(name), "out")).slice(-4000) || read(join(at(name), "err")).slice(-4000) || "(no output yet)");
+	const h = at(name);
+	const out = read(join(h, "out"));
+	const log = read(join(h, "log"));
+	const err = read(join(h, "err"));
+	if (live(h)) {
+		const parts: string[] = [];
+		if (log) parts.push(log.slice(-3000));
+		if (out) parts.push(`--- output ---\n${out.slice(-2000)}`);
+		else if (!log && err) parts.push(err.slice(-2000));
+		console.log(parts.join("\n") || "(no output yet)");
+	} else {
+		console.log(out.slice(-4000) || log.slice(-4000) || err.slice(-4000) || "(no output yet)");
+	}
 } else if (cmd === "kill") {
 	const [name] = cmdArgs;
 	if (!name) fail(usage);
@@ -1189,4 +1535,167 @@ if (cmd === "start") {
 	git(st.repo, ["worktree", "prune"]);
 	writeStatus(h, { ...st, worktree: "" });
 	console.log(`Cleaned worktree for ${name}.`);
+} else if (cmd === "prune") {
+	if (cmdArgs.length > 0) fail(usage);
+	const safeReal = (p: string) => {
+		try {
+			return realpathSync(p);
+		} catch {
+			return "";
+		}
+	};
+	const livePaths = new Set<string>();
+	const trackedByPath = new Map<string, { h: string; st: JobStatus }[]>();
+	const candidates = new Set<string>();
+
+	for (const n of jobs()) {
+		const h = join(home, n);
+		const st = readStatus(h);
+		const active = live(h) > 0 || liveChild(h) > 0 || (st ? !isTerminal(st.state) : false);
+		if (active) {
+			for (const p of [st?.worktree, st?.cwd, read(join(h, "cwd"))]) {
+				if (p) {
+					const r = safeReal(p);
+					if (r) livePaths.add(r);
+				}
+			}
+			continue;
+		}
+		if (st?.worktree) {
+			candidates.add(st.worktree);
+			const key = safeReal(st.worktree) || st.worktree;
+			const list = trackedByPath.get(key) || [];
+			list.push({ h, st });
+			trackedByPath.set(key, list);
+		}
+	}
+
+	const wtRoot = join(dir, "worktrees");
+	if (existsSync(wtRoot)) {
+		for (const entry of readdirSync(wtRoot).sort()) {
+			candidates.add(join(wtRoot, entry));
+		}
+	}
+
+	let pruned = 0;
+	let skipped = 0;
+	const seenReal = new Set<string>();
+	const clearTracked = (key: string) => {
+		for (const rec of trackedByPath.get(key) || []) {
+			if (rec.st.worktree) writeStatus(rec.h, { ...rec.st, worktree: "" });
+		}
+	};
+
+	for (const wt of Array.from(candidates).sort()) {
+		if (!pathExists(wt)) {
+			for (const rec of trackedByPath.get(wt) || []) {
+				if (rec.st.repo && existsSync(rec.st.repo)) git(rec.st.repo, ["worktree", "prune"]);
+				writeStatus(rec.h, { ...rec.st, worktree: "" });
+			}
+			continue;
+		}
+		let stEntry;
+		try {
+			stEntry = lstatSync(wt);
+		} catch {
+			continue;
+		}
+		if (!stEntry.isDirectory()) {
+			console.log(`skip ${wt}: not a real directory`);
+			skipped += 1;
+			continue;
+		}
+		const realWt = safeReal(wt);
+		if (!realWt) {
+			console.log(`skip ${wt}: cannot resolve path`);
+			skipped += 1;
+			continue;
+		}
+		if (seenReal.has(realWt)) continue;
+		seenReal.add(realWt);
+
+		if (Array.from(livePaths).some(p => p === realWt || p.startsWith(`${realWt}/`))) {
+			console.log(`skip ${wt}: owned by active job`);
+			skipped += 1;
+			continue;
+		}
+		const gitFile = join(realWt, ".git");
+		let gitFileStat;
+		try {
+			gitFileStat = lstatSync(gitFile);
+		} catch {
+			console.log(`skip ${wt}: missing .git file`);
+			skipped += 1;
+			continue;
+		}
+		if (!gitFileStat.isFile()) {
+			console.log(`skip ${wt}: .git is not a regular file`);
+			skipped += 1;
+			continue;
+		}
+		const topRes = git(realWt, ["rev-parse", "--show-toplevel"]);
+		if (topRes.status !== 0 || safeReal((topRes.stdout || "").trim()) !== realWt) {
+			console.log(`skip ${wt}: git toplevel mismatch`);
+			skipped += 1;
+			continue;
+		}
+		const commonRes = git(realWt, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+		if (commonRes.status !== 0 || !(commonRes.stdout || "").trim()) {
+			console.log(`skip ${wt}: cannot resolve parent repo`);
+			skipped += 1;
+			continue;
+		}
+		const commonDir = resolve((commonRes.stdout || "").trim());
+		const tracked = trackedByPath.get(realWt) || trackedByPath.get(wt) || [];
+		const parentRepo = resolve(commonDir, "..");
+		if (!existsSync(parentRepo) || git(parentRepo, ["rev-parse", "--git-dir"]).status !== 0) {
+			console.log(`skip ${wt}: invalid parent repo ${parentRepo}`);
+			skipped += 1;
+			continue;
+		}
+		const dirtyRes = git(realWt, ["status", "--porcelain"]);
+		if (dirtyRes.status !== 0) {
+			console.log(`skip ${wt}: git status failed`);
+			skipped += 1;
+			continue;
+		}
+		if ((dirtyRes.stdout || "").trim().length > 0) {
+			console.log(`skip ${wt}: dirty working tree`);
+			skipped += 1;
+			continue;
+		}
+		let baseRef = "";
+		for (const ref of ["refs/heads/main", "refs/heads/master", "refs/remotes/origin/main", "refs/remotes/origin/master"]) {
+			if (git(parentRepo, ["rev-parse", "--verify", "--quiet", ref]).status === 0) {
+				baseRef = ref;
+				break;
+			}
+		}
+		if (!baseRef) {
+			console.log(`skip ${wt}: no main/master ref in ${parentRepo}`);
+			skipped += 1;
+			continue;
+		}
+		const mergedRes = git(realWt, ["merge-base", "--is-ancestor", "HEAD", baseRef]);
+		if (mergedRes.status !== 0) {
+			console.log(`skip ${wt}: HEAD not merged into ${baseRef}`);
+			skipped += 1;
+			continue;
+		}
+		const rmRes = git(parentRepo, ["worktree", "remove", "--", realWt]);
+		if (rmRes.status !== 0) {
+			console.log(`skip ${wt}: git worktree remove failed: ${(rmRes.stderr || rmRes.stdout || "").trim()}`);
+			skipped += 1;
+			continue;
+		}
+		git(parentRepo, ["worktree", "prune"]);
+		clearTracked(realWt);
+		clearTracked(wt);
+		for (const rec of tracked) {
+			if (rec.st.worktree) writeStatus(rec.h, { ...rec.st, worktree: "" });
+		}
+		console.log(`pruned ${wt}`);
+		pruned += 1;
+	}
+	console.log(`Done: ${pruned} pruned, ${skipped} skipped.`);
 } else fail(usage);
