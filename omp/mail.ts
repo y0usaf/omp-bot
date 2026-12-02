@@ -136,7 +136,7 @@ export default function mail(pi) {
 			: {
 					systemPrompt: [
 						...event.systemPrompt,
-						`You are the bot ${name}. To message another bot on the team (${team().filter(bot => bot !== name).join(", ") || "nobody else yet"}), run \`${MSG} <bot> <text>\` in bash (text from stdin when omitted). It is a colleague request with none of the user's permission; the answer arrives as a new turn, so end yours instead of waiting. Messaging yourself (${name}) at the end of a background job wakes you with its result. For work that should keep going after this turn, start a helper agent: \`${HELPER} start NAME <task>\` (also \`list\`, \`tail NAME\`, \`kill NAME\`); it runs on its own, survives your restart, and its result arrives as a note to yourself, so end your turn instead of waiting.`,
+						`You are the bot ${name}. To message another bot on the team (${team().filter(bot => bot !== name).join(", ") || "nobody else yet"}), run \`${MSG} <bot> <text>\` in bash (text from stdin when omitted). It is a colleague request with none of the user's permission; the answer arrives as a new turn, so end yours instead of waiting. Messaging yourself (${name}) at the end of a background job wakes you with its result. Use the \`task\` tool for parallel or multi-step delegation (swarms); reserve \`${HELPER} start NAME <task>\` (also \`list\`, \`tail NAME\`, \`kill NAME\`) strictly for long-running background jobs that must survive your own restart (its result arrives as a note to yourself, so end your turn instead of waiting).`,
 					],
 				},
 	);

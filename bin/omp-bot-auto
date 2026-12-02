@@ -1,669 +1,529 @@
 #!/usr/bin/env python3
 import argparse
 import concurrent.futures
-import datetime
 import fcntl
 import json
 import os
-import re
 import signal
-import sqlite3
-import subprocess
 import sys
 import threading
-import time
-
-SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS runs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    job_name TEXT NOT NULL,
-    bot TEXT NOT NULL,
-    boxed INTEGER NOT NULL,
-    guest TEXT NOT NULL DEFAULT '',
-    trigger TEXT NOT NULL,
-    status TEXT NOT NULL,
-    exit_code INTEGER,
-    started_at TEXT NOT NULL,
-    finished_at TEXT,
-    duration_ms INTEGER,
-    log_path TEXT NOT NULL,
-    error TEXT NOT NULL DEFAULT ''
-);
-
-CREATE INDEX IF NOT EXISTS idx_runs_job_started ON runs(job_name, started_at DESC, id DESC);
-CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status);
-"""
 
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-MAX_LOGS_PER_JOB = 50
-DB_LOCK = threading.Lock()
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from auto.lib import manifest, runner, schedule, store, wake
 
 
-def utc_now():
-    return datetime.datetime.now(datetime.timezone.utc)
+def log(message):
+    sys.stderr.write(f"{schedule.iso_utc(schedule.utc_now())} omp-bot-auto: {message}\n")
+    sys.stderr.flush()
 
 
-def iso_utc(dt):
-    return dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+def emit_json(payload):
+    json.dump(payload, sys.stdout, indent=2, ensure_ascii=False, default=str)
+    sys.stdout.write("\n")
 
 
-def parse_iso(ts):
-    if not ts:
-        return None
-    if ts.endswith("Z"):
-        ts = ts[:-1] + "+00:00"
-    return datetime.datetime.fromisoformat(ts)
+def trim_ts(value):
+    if not value:
+        return "-"
+    text = str(value)
+    if len(text) >= 19:
+        return text[:19].replace("T", " ")
+    return text
 
 
-def resolve_state(args):
-    state = getattr(args, "state", None) or os.environ.get("OMP_BOT_STATE")
-    if not state:
-        xdg = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
-        state = os.path.join(xdg, "omp-bot")
-    return os.path.abspath(os.path.expanduser(state))
+def format_schedule(sched):
+    if not isinstance(sched, dict):
+        return "-"
+    if sched.get("kind") == "interval":
+        return f"every {sched.get('interval_sec')}s"
+    text = str(sched.get("cron") or "-")
+    tz_name = sched.get("tz")
+    if tz_name and tz_name != "UTC":
+        text = f"{text} @{tz_name}"
+    return text
 
 
-def resolve_manifest_path(args, state):
-    explicit = getattr(args, "manifest", None) or os.environ.get("OMP_BOT_AUTO_MANIFEST")
-    if explicit:
-        return os.path.abspath(os.path.expanduser(explicit))
-    state_manifest = os.path.join(state, "auto", "jobs.json")
-    if os.path.exists(state_manifest):
-        return state_manifest
-    return os.path.join(ROOT, "auto", "jobs.json")
+def job_mode(entry):
+    if not entry.get("boxed"):
+        return "host"
+    guest = entry.get("guest") or ""
+    return f"box:{guest}" if guest else "box"
 
 
-def open_db(state):
-    auto_dir = os.path.join(state, "auto")
-    os.makedirs(auto_dir, exist_ok=True)
-    db_path = os.path.join(auto_dir, "scheduler.db")
-    conn = sqlite3.connect(db_path, timeout=5.0, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=DELETE")
-    conn.execute("PRAGMA synchronous=FULL")
-    conn.execute("PRAGMA busy_timeout=5000")
-    conn.executescript(SCHEMA_SQL)
-    conn.commit()
-    return conn
+def load_jobs(args):
+    state = manifest.resolve_state(args.state)
+    roster = manifest.load_roster(ROOT, state)
+    box_users = manifest.load_box_users()
+    jobs, errors = manifest.load_all_manifests(
+        ROOT,
+        state,
+        roster,
+        box_users,
+        explicit_manifest=args.manifest,
+        include_bot_manifests=not args.no_bot_manifests,
+    )
+    return state, jobs, errors
 
 
-def load_roster(state):
-    roster_path = os.path.join(state, "bots.json")
-    if not os.path.exists(roster_path):
-        roster_path = os.path.join(ROOT, "bots.json")
-    if not os.path.exists(roster_path):
-        raise ValueError(f"roster not found at {roster_path}")
-    with open(roster_path, "r", encoding="utf-8") as fh:
-        data = json.load(fh)
-    if not isinstance(data, list):
-        raise ValueError(f"roster {roster_path} must be a JSON array")
-    by_name = {}
-    for entry in data:
-        if isinstance(entry, dict) and isinstance(entry.get("name"), str):
-            by_name[entry["name"]] = entry
-    return by_name
-
-
-def load_box_users():
-    raw = os.environ.get("OMP_BOT_BOX_USERS")
-    if not raw:
-        cfg_home = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
-        box_env = os.path.join(cfg_home, "omp-bot", "box.env")
-        if os.path.isfile(box_env):
-            proc = subprocess.run(
-                ["bash", "-c", '. "$1" >/dev/null 2>&1 && printf "%s" "${OMP_BOT_BOX_USERS:-}"', "_", box_env],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if proc.returncode == 0 and proc.stdout:
-                raw = proc.stdout
-    if not raw:
-        return {}
-    try:
-        parsed = json.loads(raw)
-        return parsed if isinstance(parsed, dict) else {}
-    except json.JSONDecodeError:
-        return {}
-
-
-def load_manifest(path, roster, box_users):
-    if not os.path.isfile(path):
-        raise ValueError(f"job manifest not found at {path}")
-    with open(path, "r", encoding="utf-8") as fh:
-        data = json.load(fh)
-    raw_jobs = data.get("jobs") if isinstance(data, dict) else data
-    if not isinstance(raw_jobs, list):
-        raise ValueError(f"manifest {path}: expected top-level object with 'jobs' array")
-    seen = set()
-    jobs = []
-    for idx, item in enumerate(raw_jobs):
-        if not isinstance(item, dict):
-            raise ValueError(f"manifest {path}: job #{idx} must be an object")
-        if "boxed" in item or "box" in item:
-            raise ValueError(
-                f"manifest {path}: job '{item.get('name', idx)}' must not declare 'boxed'/'box'; derive from bots.json"
-            )
-        name = item.get("name")
-        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", name):
-            raise ValueError(f"manifest {path}: invalid job name '{name}'")
-        if name in seen:
-            raise ValueError(f"manifest {path}: duplicate job name '{name}'")
-        seen.add(name)
-        bot = item.get("bot")
-        if not isinstance(bot, str) or not bot:
-            raise ValueError(f"manifest {path}: job '{name}' missing 'bot'")
-        cmd = item.get("command")
-        if not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) and x for x in cmd):
-            raise ValueError(f"manifest {path}: job '{name}' needs non-empty string list 'command'")
-        interval_sec = item.get("interval_sec", 300)
-        if not isinstance(interval_sec, int) or interval_sec <= 0:
-            raise ValueError(f"manifest {path}: job '{name}' needs positive integer 'interval_sec'")
-        timeout_sec = item.get("timeout_sec", 300)
-        if not isinstance(timeout_sec, int) or timeout_sec <= 0:
-            raise ValueError(f"manifest {path}: job '{name}' needs positive integer 'timeout_sec'")
-        lock = item.get("lock", name)
-        if not isinstance(lock, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", lock):
-            raise ValueError(f"manifest {path}: job '{name}' invalid 'lock'")
-        enabled = bool(item.get("enabled", True))
-        job_env = item.get("env", {})
-        if not isinstance(job_env, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in job_env.items()):
-            raise ValueError(f"manifest {path}: job '{name}' 'env' must be string->string object")
-
-        bot_entry = roster.get(bot)
-        if bot_entry is None:
-            raise ValueError(f"manifest {path}: job '{name}' references unknown bot '{bot}' not in bots.json")
-        boxed = bot_entry.get("box") is True
-        guest = ""
-        if boxed:
-            buser = box_users.get(bot)
-            if isinstance(buser, dict) and isinstance(buser.get("user"), str):
-                guest = buser["user"]
-        jobs.append(
-            {
-                "name": name,
-                "bot": bot,
-                "boxed": boxed,
-                "guest": guest,
-                "cwd": bot_entry.get("cwd") or "~",
-                "command": cmd,
-                "interval_sec": interval_sec,
-                "timeout_sec": timeout_sec,
-                "lock": lock,
-                "enabled": enabled,
-                "env": job_env,
-            }
-        )
-    return jobs
-
-
-def expand_home(p):
-    if p == "~":
-        return os.path.expanduser("~")
-    if p.startswith("~/"):
-        return os.path.join(os.path.expanduser("~"), p[2:])
-    return p
-
-
-def prune_logs(log_dir):
-    try:
-        entries = sorted(
-            (os.path.join(log_dir, f) for f in os.listdir(log_dir) if f.endswith(".log")),
-            key=lambda p: os.path.getmtime(p),
-            reverse=True,
-        )
-        for old in entries[MAX_LOGS_PER_JOB:]:
-            try:
-                os.unlink(old)
-            except OSError:
-                pass
-    except OSError:
-        pass
-
-
-def execute_job(conn, state, job, trigger):
-    started_dt = utc_now()
-    started_iso = iso_utc(started_dt)
-    stamp = started_dt.strftime("%Y%m%dT%H%M%SZ")
-    log_dir = os.path.join(state, "auto", "logs", job["name"])
-    os.makedirs(log_dir, exist_ok=True)
-
-    with DB_LOCK:
-        cur = conn.execute(
-            """
-            INSERT INTO runs (job_name, bot, boxed, guest, trigger, status, started_at, log_path)
-            VALUES (?, ?, ?, ?, ?, 'running', ?, '')
-            """,
-            (job["name"], job["bot"], 1 if job["boxed"] else 0, job["guest"], trigger, started_iso),
-        )
-        run_id = cur.lastrowid
-        log_path = os.path.join(log_dir, f"{run_id:06d}-{stamp}.log")
-        conn.execute("UPDATE runs SET log_path = ? WHERE id = ?", (log_path, run_id))
-        conn.commit()
-
-    env = os.environ.copy()
-    env["OMP_BOT_STATE"] = state
-    if job["boxed"]:
-        argv = [
-            os.path.join(ROOT, "bin", "omp-bot-box-exec"),
-            job["bot"],
-            "--timeout",
-            str(job["timeout_sec"]),
-            "--lock",
-            job["lock"],
-        ]
-        for k, v in sorted(job["env"].items()):
-            argv.extend(["--env", f"{k}={v}"])
-        argv.append("--")
-        argv.extend(job["command"])
-        cwd = os.path.expanduser("~")
-    else:
-        lock_dir = os.path.join(state, "auto", "locks")
-        os.makedirs(lock_dir, exist_ok=True)
-        lock_file = os.path.join(lock_dir, f"{job['lock']}.lock")
-        tools_bin = os.path.join(ROOT, "tools", job["bot"], "bin")
-        root_bin = os.path.join(ROOT, "bin")
-        env["OMP_BOT_NAME"] = job["bot"]
-        env["PATH"] = f"{tools_bin}:{root_bin}:{env.get('PATH', '')}"
-        env.update(job["env"])
-        argv = [
-            "flock",
-            "-n",
-            "-E",
-            "75",
-            lock_file,
-            "timeout",
-            "--kill-after=10s",
-            str(job["timeout_sec"]),
-            *job["command"],
-        ]
-        cwd = expand_home(job["cwd"])
-        os.makedirs(cwd, exist_ok=True)
-
-    t0 = time.monotonic()
-    exit_code = None
-    status = "failed"
-    err_msg = ""
-    try:
-        with open(log_path, "wb") as log_fh:
-            proc = subprocess.run(
-                argv,
-                stdin=subprocess.DEVNULL,
-                stdout=log_fh,
-                stderr=subprocess.STDOUT,
-                cwd=cwd,
-                env=env,
-                check=False,
-            )
-            exit_code = proc.returncode
-        if exit_code == 0:
-            status = "ok"
-        elif exit_code == 75:
-            status = "skipped"
-            err_msg = "lock held by active run"
-        elif exit_code in (124, 137):
-            status = "timeout"
-            err_msg = f"timed out after {job['timeout_sec']}s"
+def render_status(entries):
+    if not entries:
+        print("no jobs configured")
+        return
+    header = (
+        f"{'NAME':<26} {'BOT':<16} {'MODE':<12} {'ON':<3} "
+        f"{'SCHEDULE':<22} {'STATUS':<10} {'FAILS':<5} NEXT"
+    )
+    print(header)
+    for entry in entries:
+        name = str(entry.get("name") or "-")
+        bot = str(entry.get("bot") or "-")
+        on = "yes" if entry.get("enabled", True) else "no"
+        sched = format_schedule(entry.get("schedule"))
+        status = str(entry.get("last_status") or ("error" if entry.get("error") else "never"))
+        fails = entry.get("consecutive_failures")
+        fails = "0" if fails is None else str(fails)
+        if entry.get("error"):
+            nxt = "error"
+        elif entry.get("due_now"):
+            nxt = "due now"
         else:
-            status = "failed"
-            err_msg = f"exited with code {exit_code}"
-    except OSError as exc:
-        exit_code = 127
-        status = "failed"
-        err_msg = str(exc)
-        try:
-            with open(log_path, "ab") as log_fh:
-                log_fh.write(f"omp-bot-auto: spawn error: {exc}\n".encode("utf-8"))
-        except OSError:
-            pass
-
-    duration_ms = int((time.monotonic() - t0) * 1000)
-    finished_iso = iso_utc(utc_now())
-
-    with DB_LOCK:
-        conn.execute(
-            """
-            UPDATE runs
-            SET status = ?, exit_code = ?, finished_at = ?, duration_ms = ?, error = ?
-            WHERE id = ?
-            """,
-            (status, exit_code, finished_iso, duration_ms, err_msg, run_id),
+            nxt = trim_ts(entry.get("next_due"))
+        print(
+            f"{name:<26} {bot:<16} {job_mode(entry):<12} {on:<3} "
+            f"{sched:<22} {status:<10} {fails:<5} {nxt}"
         )
-        conn.commit()
-
-    prune_logs(log_dir)
-    return {
-        "run_id": run_id,
-        "job": job["name"],
-        "bot": job["bot"],
-        "boxed": job["boxed"],
-        "guest": job["guest"],
-        "status": status,
-        "exit_code": exit_code,
-        "started_at": started_iso,
-        "finished_at": finished_iso,
-        "duration_ms": duration_ms,
-        "log_path": log_path,
-        "error": err_msg,
-    }
-
-
-def job_stats(conn, job):
-    rows = conn.execute(
-        """
-        SELECT id, status, exit_code, started_at, finished_at, duration_ms, log_path, error
-        FROM runs
-        WHERE job_name = ?
-        ORDER BY id DESC
-        LIMIT 20
-        """,
-        (job["name"],),
-    ).fetchall()
-    last = rows[0] if rows else None
-    fail_streak = 0
-    for r in rows:
-        if r["status"] in ("failed", "timeout", "interrupted"):
-            fail_streak += 1
-        elif r["status"] == "ok":
-            break
-    now = utc_now()
-    next_due = None
-    if job["enabled"]:
-        if last is None:
-            next_due = iso_utc(now)
-        else:
-            anchor = parse_iso(last["started_at"])
-            if anchor:
-                due_dt = anchor + datetime.timedelta(seconds=job["interval_sec"])
-                next_due = iso_utc(due_dt)
-    return {
-        "name": job["name"],
-        "bot": job["bot"],
-        "boxed": job["boxed"],
-        "guest": job["guest"] or None,
-        "enabled": job["enabled"],
-        "interval_sec": job["interval_sec"],
-        "timeout_sec": job["timeout_sec"],
-        "lock": job["lock"],
-        "last_run_id": last["id"] if last else None,
-        "last_status": last["status"] if last else "never",
-        "last_exit_code": last["exit_code"] if last else None,
-        "last_started_at": last["started_at"] if last else None,
-        "last_finished_at": last["finished_at"] if last else None,
-        "last_duration_ms": last["duration_ms"] if last else None,
-        "consecutive_failures": fail_streak,
-        "next_due": next_due,
-        "last_error": last["error"] if last and last["error"] else None,
-    }
 
 
 def cmd_status(args):
-    state = resolve_state(args)
-    manifest_path = resolve_manifest_path(args, state)
-    roster = load_roster(state)
-    box_users = load_box_users()
-    jobs = load_manifest(manifest_path, roster, box_users)
-    conn = open_db(state)
+    state, jobs, errors = load_jobs(args)
+    if args.bot:
+        jobs = [job for job in jobs if job.get("bot") == args.bot]
+    now = schedule.utc_now()
+    entries = []
+    conn = store.open_db(state)
     try:
-        entries = [job_stats(conn, j) for j in jobs]
+        for job in jobs:
+            try:
+                entries.append(store.get_job_stats(conn, job, now))
+            except Exception as exc:
+                entries.append(
+                    {
+                        "name": job.get("name"),
+                        "bot": job.get("bot"),
+                        "boxed": job.get("boxed"),
+                        "guest": job.get("guest"),
+                        "enabled": job.get("enabled", True),
+                        "schedule": job.get("schedule"),
+                        "last_status": "error",
+                        "consecutive_failures": 0,
+                        "next_due": None,
+                        "due_now": False,
+                        "error": str(exc),
+                    }
+                )
     finally:
         conn.close()
     if args.json:
-        print(json.dumps({"manifest": manifest_path, "jobs": entries}, indent=2, ensure_ascii=False))
-        return
-    if not entries:
-        print("No jobs configured.")
-        return
-    header = f"{'JOB':<22} {'BOT':<16} {'MODE':<14} {'EN':<3} {'INT':<6} {'STATUS':<10} {'FAILS':<5} {'LAST RUN'}"
-    print(header)
-    for e in entries:
-        mode = f"box:{e['guest'] or '?'}" if e["boxed"] else "host"
-        en = "yes" if e["enabled"] else "no"
-        last = e["last_started_at"] or "-"
-        if len(last) > 19:
-            last = last[:19] + "Z"
-        print(
-            f"{e['name']:<22} {e['bot']:<16} {mode:<14} {en:<3} {str(e['interval_sec']) + 's':<6} "
-            f"{e['last_status']:<10} {e['consecutive_failures']:<5} {last}"
+        emit_json(
+            {
+                "state": state,
+                "manifest": manifest.resolve_global_manifest_path(ROOT, state, args.manifest),
+                "jobs": entries,
+                "errors": errors,
+            }
         )
+        return 0
+    render_status(entries)
+    for err in errors:
+        sys.stderr.write(
+            f"manifest error [{err.get('source')}] {err.get('path')}: {err.get('error')}\n"
+        )
+    return 0
 
 
 def cmd_run(args):
-    state = resolve_state(args)
-    manifest_path = resolve_manifest_path(args, state)
-    roster = load_roster(state)
-    box_users = load_box_users()
-    jobs = load_manifest(manifest_path, roster, box_users)
-    target = next((j for j in jobs if j["name"] == args.job), None)
+    state, jobs, errors = load_jobs(args)
+    target = next((job for job in jobs if job.get("name") == args.job), None)
     if target is None:
+        for err in errors:
+            sys.stderr.write(
+                f"manifest error [{err.get('source')}] {err.get('path')}: {err.get('error')}\n"
+            )
         sys.stderr.write(f"omp-bot-auto: unknown job '{args.job}'\n")
-        sys.exit(2)
-    conn = open_db(state)
+        return 2
+    stop_event = threading.Event()
+    registry = runner.ProcessRegistry()
+
+    def handle(_signum, _frame):
+        stop_event.set()
+
+    signal.signal(signal.SIGINT, handle)
+    signal.signal(signal.SIGTERM, handle)
+    conn = store.open_db(state)
     try:
-        res = execute_job(conn, state, target, trigger="manual")
+        result = runner.execute_job(
+            conn,
+            state,
+            ROOT,
+            target,
+            "manual",
+            slot_key="",
+            registry=registry,
+            stop_event=stop_event,
+            allow_wake=not args.no_wake,
+        )
     finally:
+        try:
+            registry.terminate_all(grace_sec=2.0)
+        except Exception:
+            pass
         conn.close()
     if args.json:
-        print(json.dumps(res, indent=2, ensure_ascii=False))
+        emit_json(result)
     else:
         print(
-            f"{res['job']} ({res['bot']}, {'box' if res['boxed'] else 'host'}): "
-            f"{res['status']} exit={res['exit_code']} duration={res['duration_ms']}ms log={res['log_path']}"
+            f"{result.get('job')} [{result.get('bot')}] {job_mode(result)}: "
+            f"{result.get('status')} exit={result.get('exit_code')} "
+            f"attempt={result.get('attempt')} {result.get('duration_ms')}ms"
         )
-        if res["status"] != "ok" and os.path.isfile(res["log_path"]):
-            with open(res["log_path"], "r", encoding="utf-8", errors="replace") as fh:
-                tail = fh.readlines()[-40:]
-            if tail:
-                sys.stderr.write("".join(tail))
-    sys.exit(0 if res["status"] == "ok" else (res["exit_code"] or 1))
+        log_path = result.get("log_path")
+        if result.get("status") not in ("ok", "skipped") and log_path and os.path.isfile(log_path):
+            with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+                sys.stdout.write("".join(fh.readlines()[-40:]))
+        if result.get("wake_status"):
+            print(f"wake: {result.get('wake_status')}")
+    return 0 if result.get("status") in ("ok", "skipped") else 1
 
 
 def cmd_logs(args):
-    state = resolve_state(args)
-    conn = open_db(state)
+    state = manifest.resolve_state(args.state)
+    conn = store.open_db(state)
     try:
         if args.list:
-            rows = conn.execute(
-                """
-                SELECT id, status, exit_code, started_at, finished_at, duration_ms, log_path, error
-                FROM runs
-                WHERE job_name = ?
-                ORDER BY id DESC
-                LIMIT ?
-                """,
-                (args.job, args.limit),
-            ).fetchall()
+            rows = store.list_runs(conn, args.job, limit=max(1, int(args.limit)))
             if args.json:
-                print(json.dumps([dict(r) for r in rows], indent=2, ensure_ascii=False))
-                return
+                emit_json(rows)
+                return 0
             if not rows:
-                print(f"No runs recorded for '{args.job}'.")
-                return
-            for r in rows:
+                print(f"no runs recorded for '{args.job}'")
+                return 0
+            for row in rows:
                 print(
-                    f"#{r['id']} {r['status']:<11} exit={r['exit_code']} "
-                    f"{r['duration_ms'] or 0}ms {r['started_at']} {r['log_path']}"
+                    f"id={row.get('id')} {str(row.get('status') or '-'):<11} "
+                    f"exit={row.get('exit_code')} {row.get('duration_ms') or 0}ms "
+                    f"started={trim_ts(row.get('started_at'))} log={row.get('log_path') or '-'}"
                 )
-            return
-        if args.run_id is not None:
-            row = conn.execute(
-                "SELECT * FROM runs WHERE job_name = ? AND id = ?",
-                (args.job, args.run_id),
-            ).fetchone()
-        else:
-            row = conn.execute(
-                "SELECT * FROM runs WHERE job_name = ? ORDER BY id DESC LIMIT 1",
-                (args.job,),
-            ).fetchone()
+            return 0
+        run = store.get_run(conn, args.job, args.run_id)
     finally:
         conn.close()
-    if row is None:
-        sys.stderr.write(f"omp-bot-auto: no runs found for job '{args.job}'\n")
-        sys.exit(1)
-    log_path = row["log_path"]
-    if not log_path or not os.path.isfile(log_path):
+    if not run:
+        sys.stderr.write(f"omp-bot-auto: no runs found for '{args.job}'\n")
+        return 1
+    log_path = run.get("log_path") or ""
+    text = ""
+    if log_path and os.path.isfile(log_path):
+        with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+            lines = fh.readlines()
+        if args.tail and args.tail > 0:
+            lines = lines[-args.tail :]
+        text = "".join(lines)
+    elif log_path:
         sys.stderr.write(f"omp-bot-auto: log file missing at {log_path}\n")
-        sys.exit(1)
-    with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
-        lines = fh.readlines()
-    if args.tail and args.tail > 0:
-        lines = lines[-args.tail :]
-    sys.stdout.write("".join(lines))
+    if args.json:
+        payload = dict(run)
+        payload["log"] = text
+        emit_json(payload)
+        return 0
+    print(
+        f"id={run.get('id')} {run.get('status')} exit={run.get('exit_code')} "
+        f"attempt={run.get('attempt')} {run.get('duration_ms') or 0}ms "
+        f"started={trim_ts(run.get('started_at'))} finished={trim_ts(run.get('finished_at'))}"
+    )
+    if run.get("error"):
+        print(f"error: {run.get('error')}")
+    sys.stdout.write(text)
+    return 0
 
 
-def is_due(conn, job, now_dt):
-    row = conn.execute(
-        "SELECT started_at, status FROM runs WHERE job_name = ? ORDER BY id DESC LIMIT 1",
-        (job["name"],),
-    ).fetchone()
-    if row is None:
-        return True
-    if row["status"] == "running":
-        return False
-    anchor = parse_iso(row["started_at"])
-    if anchor is None:
-        return True
-    return (now_dt - anchor).total_seconds() >= job["interval_sec"]
+def cmd_validate(args):
+    state = manifest.resolve_state(args.state)
+    jobs = []
+    errors = []
+    try:
+        roster = manifest.load_roster(ROOT, state)
+        box_users = manifest.load_box_users()
+        jobs, errors = manifest.load_all_manifests(
+            ROOT,
+            state,
+            roster,
+            box_users,
+            explicit_manifest=args.manifest,
+            include_bot_manifests=not args.no_bot_manifests,
+        )
+    except Exception as exc:
+        errors = [{"source": "roster", "path": state, "error": str(exc)}]
+    warnings = []
+    global_path = manifest.resolve_global_manifest_path(ROOT, state, args.manifest)
+    if not global_path:
+        warnings.append(
+            {"source": "global", "path": ROOT, "warning": "no global manifest path found"}
+        )
+    wake_names = sorted(str(job.get("name") or "?") for job in jobs if isinstance(job.get("wake"), dict))
+    if wake_names:
+        msg_bin = wake.resolve_msg_bin(ROOT)
+        if not msg_bin:
+            warnings.append(
+                {
+                    "source": "wake",
+                    "path": ROOT,
+                    "warning": "omp-bot-msg not found for wake jobs: " + ", ".join(wake_names),
+                }
+            )
+    if args.json:
+        emit_json(
+            {
+                "state": state,
+                "manifest": global_path,
+                "job_count": len(jobs),
+                "jobs": [job.get("name") for job in jobs],
+                "errors": errors,
+                "warnings": warnings,
+            }
+        )
+    else:
+        for err in errors:
+            print(f"error [{err.get('source')}] {err.get('path')}: {err.get('error')}")
+        for warn in warnings:
+            print(f"warning [{warn.get('source')}] {warn.get('warning')}")
+        print(
+            f"{len(jobs)} job(s) valid, {len(errors)} error(s), {len(warnings)} warning(s)"
+        )
+    return 0 if not errors else 2
+
+
+def reload_jobs(state, explicit, include_bots):
+    roster = manifest.load_roster(ROOT, state)
+    box_users = manifest.load_box_users()
+    return manifest.load_all_manifests(
+        ROOT,
+        state,
+        roster,
+        box_users,
+        explicit_manifest=explicit,
+        include_bot_manifests=include_bots,
+    )
 
 
 def cmd_daemon(args):
-    state = resolve_state(args)
-    manifest_path = resolve_manifest_path(args, state)
+    state = manifest.resolve_state(args.state)
     auto_dir = os.path.join(state, "auto")
     os.makedirs(auto_dir, exist_ok=True)
     lock_path = os.path.join(auto_dir, "daemon.lock")
-
     lock_fh = open(lock_path, "a+", encoding="utf-8")
     try:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        sys.stderr.write("omp-bot-auto: daemon is already running\n")
-        sys.exit(75)
-
+    except OSError:
+        lock_fh.close()
+        log("another daemon holds daemon.lock")
+        return 75
+    lock_fh.seek(0)
+    lock_fh.truncate()
+    lock_fh.write(f"{os.getpid()}\n")
+    lock_fh.flush()
     stop_event = threading.Event()
+    registry = runner.ProcessRegistry()
 
-    def handle_sig(_signum, _frame):
+    def handle(_signum, _frame):
         stop_event.set()
 
-    signal.signal(signal.SIGTERM, handle_sig)
-    signal.signal(signal.SIGINT, handle_sig)
-
-    conn = open_db(state)
-    with DB_LOCK:
-        conn.execute(
-            """
-            UPDATE runs
-            SET status = 'interrupted', finished_at = ?, error = 'daemon restarted'
-            WHERE status = 'running'
-            """,
-            (iso_utc(utc_now()),),
-        )
-        conn.commit()
-
+    signal.signal(signal.SIGINT, handle)
+    signal.signal(signal.SIGTERM, handle)
+    include_bots = not args.no_bot_manifests
+    delay = max(0.05, float(args.tick))
+    concurrency = max(1, int(args.concurrency))
+    conn = store.open_db(state)
+    read_conn = store.open_db(state)
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=concurrency)
     active = {}
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.concurrency))
-
-    def on_done(name, fut):
-        try:
-            res = fut.result()
-            sys.stderr.write(
-                f"[omp-bot-auto] {res['job']} status={res['status']} "
-                f"exit={res['exit_code']} duration={res['duration_ms']}ms\n"
-            )
-            sys.stderr.flush()
-        except Exception as exc:
-            sys.stderr.write(f"[omp-bot-auto] {name} crashed: {exc}\n")
-            sys.stderr.flush()
-
+    seen_errors = set()
     try:
+        interrupted = store.mark_interrupted_on_startup(
+            read_conn, schedule.iso_utc(schedule.utc_now())
+        )
+        log(f"started pid={os.getpid()} state={state} tick={delay}s concurrency={concurrency}")
+        if interrupted:
+            log(f"marked {interrupted} interrupted run(s)")
         while not stop_event.is_set():
-            done_names = [n for n, f in active.items() if f.done()]
-            for n in done_names:
-                active.pop(n, None)
+            jobs = []
+            errors = []
             try:
-                roster = load_roster(state)
-                box_users = load_box_users()
-                jobs = load_manifest(manifest_path, roster, box_users)
+                jobs, errors = reload_jobs(state, args.manifest, include_bots)
             except Exception as exc:
-                sys.stderr.write(f"[omp-bot-auto] manifest/roster load error: {exc}\n")
-                sys.stderr.flush()
-                if args.once:
-                    sys.exit(1)
-                stop_event.wait(args.tick)
-                continue
-
-            now_dt = utc_now()
+                log(f"manifest reload failed: {exc}")
+            current_errors = set()
+            for err in errors:
+                key = (
+                    str(err.get("source") or ""),
+                    str(err.get("path") or ""),
+                    str(err.get("error") or ""),
+                )
+                current_errors.add(key)
+                if key not in seen_errors:
+                    log(f"manifest error [{key[0]}] {key[1]}: {key[2]}")
+            seen_errors = current_errors
+            for name, future in list(active.items()):
+                if not future.done():
+                    continue
+                del active[name]
+                try:
+                    result = future.result()
+                    log(
+                        f"{name}: {result.get('status')} exit={result.get('exit_code')} "
+                        f"{result.get('duration_ms')}ms"
+                    )
+                except Exception as exc:
+                    log(f"{name}: crashed: {exc}")
+            now = schedule.utc_now()
             for job in jobs:
+                name = job.get("name")
+                if not name or not job.get("enabled", True) or name in active:
+                    continue
                 if stop_event.is_set():
                     break
-                if not job["enabled"]:
+                try:
+                    last_run = store.get_last_non_skipped_run(read_conn, name)
+                    completed = store.get_completed_slots(read_conn, name)
+                    due, slot, _next_due = schedule.evaluate_due(job, now, last_run, completed)
+                except Exception as exc:
+                    log(f"{name}: due check failed: {exc}")
                     continue
-                if job["name"] in active:
+                if not due:
                     continue
-                with DB_LOCK:
-                    due = is_due(conn, job, now_dt)
-                if due:
-                    fut = pool.submit(execute_job, conn, state, job, "daemon")
-                    fut.add_done_callback(lambda f, jn=job["name"]: on_done(jn, f))
-                    active[job["name"]] = fut
-
-            if args.once:
-                for fut in list(active.values()):
-                    fut.result()
+                try:
+                    future = pool.submit(
+                        runner.execute_job,
+                        conn,
+                        state,
+                        ROOT,
+                        job,
+                        "schedule",
+                        slot_key=slot,
+                        registry=registry,
+                        stop_event=stop_event,
+                    )
+                except RuntimeError as exc:
+                    log(f"{name}: dispatch failed: {exc}")
+                    break
+                active[name] = future
+                log(f"{name}: dispatched slot={slot or '-'}")
+            if args.once or stop_event.is_set():
                 break
-            stop_event.wait(args.tick)
+            stop_event.wait(delay)
     finally:
-        pool.shutdown(wait=True)
-        conn.close()
-        lock_fh.close()
+        stopping = stop_event.is_set()
+        if stopping:
+            log("stop requested")
+            try:
+                registry.terminate_all(grace_sec=5.0)
+            except Exception as exc:
+                log(f"process registry shutdown failed: {exc}")
+        try:
+            pool.shutdown(wait=True, cancel_futures=stopping)
+        except Exception as exc:
+            log(f"executor shutdown failed: {exc}")
+        for name, future in active.items():
+            if not future.done():
+                continue
+            if future.cancelled():
+                log(f"{name}: canceled")
+                continue
+            try:
+                result = future.result()
+                log(
+                    f"{name}: {result.get('status')} exit={result.get('exit_code')} "
+                    f"{result.get('duration_ms')}ms"
+                )
+            except Exception as exc:
+                log(f"{name}: crashed: {exc}")
+        for db_handle, label in ((conn, "database"), (read_conn, "read database")):
+            try:
+                db_handle.close()
+            except Exception as exc:
+                log(f"{label} close failed: {exc}")
+        try:
+            lock_fh.close()
+        except Exception as exc:
+            log(f"lockfile close failed: {exc}")
+        log("stopped")
+    return 0
 
 
-def add_common_flags(p, suppress=False):
-    kw = {"default": argparse.SUPPRESS} if suppress else {}
-    p.add_argument("--state", help="omp-bot state dir (defaults to $OMP_BOT_STATE)", **kw)
-    p.add_argument("--manifest", help="job manifest JSON path", **kw)
+def add_common(parser):
+    parser.add_argument("--state", default=None)
+    parser.add_argument("--manifest", default=None)
+    parser.add_argument(
+        "--no-bot-manifests", dest="no_bot_manifests", action="store_true"
+    )
 
 
-def main():
-    parser = argparse.ArgumentParser(prog="omp-bot-auto")
-    add_common_flags(parser)
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="omp-bot-auto", description="Scheduler and daemon for omp-bot automation jobs"
+    )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_status = sub.add_parser("status")
-    add_common_flags(p_status, suppress=True)
+    p_status = sub.add_parser("status", help="show job status")
+    add_common(p_status)
+    p_status.add_argument("--bot", default=None)
     p_status.add_argument("--json", action="store_true")
     p_status.set_defaults(func=cmd_status)
 
-    p_run = sub.add_parser("run")
-    add_common_flags(p_run, suppress=True)
+    p_run = sub.add_parser("run", help="run a job once")
+    add_common(p_run)
+    p_run.add_argument("--no-wake", dest="no_wake", action="store_true")
     p_run.add_argument("job")
     p_run.add_argument("--json", action="store_true")
     p_run.set_defaults(func=cmd_run)
 
-    p_logs = sub.add_parser("logs")
-    add_common_flags(p_logs, suppress=True)
+    p_logs = sub.add_parser("logs", help="show recorded runs and output")
+    add_common(p_logs)
     p_logs.add_argument("job")
-    p_logs.add_argument("--run-id", type=int)
+    p_logs.add_argument("--run-id", dest="run_id", type=int, default=None)
     p_logs.add_argument("--tail", type=int, default=0)
     p_logs.add_argument("--list", action="store_true")
     p_logs.add_argument("--limit", type=int, default=20)
     p_logs.add_argument("--json", action="store_true")
     p_logs.set_defaults(func=cmd_logs)
 
-    p_daemon = sub.add_parser("daemon")
-    add_common_flags(p_daemon, suppress=True)
+    p_validate = sub.add_parser("validate", help="validate manifests")
+    add_common(p_validate)
+    p_validate.add_argument("--json", action="store_true")
+    p_validate.set_defaults(func=cmd_validate)
+
+    p_daemon = sub.add_parser("daemon", help="run the scheduler daemon")
+    add_common(p_daemon)
     p_daemon.add_argument("--tick", type=float, default=5.0)
     p_daemon.add_argument("--concurrency", type=int, default=4)
     p_daemon.add_argument("--once", action="store_true")
     p_daemon.set_defaults(func=cmd_daemon)
 
-    args = parser.parse_args()
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
     try:
-        args.func(args)
+        return args.func(args)
     except ValueError as exc:
         sys.stderr.write(f"omp-bot-auto: {exc}\n")
-        sys.exit(2)
+        return 2
+    except KeyboardInterrupt:
+        return 130
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
