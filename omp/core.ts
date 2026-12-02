@@ -1,6 +1,45 @@
-import { existsSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { STATE } from "./paths";
+
+const LOOP_ABORTS = 6;
+const LOOP_TAIL = 32768;
+
+export function abortedRun(file: string): number {
+	let text: string;
+	try {
+		const size = statSync(file).size;
+		const length = Math.min(size, LOOP_TAIL);
+		const buffer = Buffer.allocUnsafe(length);
+		const fd = openSync(file, "r");
+		try {
+			readSync(fd, buffer, 0, length, size - length);
+		} finally {
+			closeSync(fd);
+		}
+		text = buffer.toString("utf8");
+	} catch {
+		return 0;
+	}
+	let run = 0;
+	for (const line of text.split("\n").reverse()) {
+		if (!line) continue;
+		let entry;
+		try {
+			entry = JSON.parse(line);
+		} catch {
+			return run;
+		}
+		if (entry?.type !== "message") continue;
+		const message = entry.message;
+		if (message?.role !== "assistant") continue;
+		if (message.stopReason !== "aborted") return run;
+		if (Array.isArray(message.content) && message.content.length > 0) return run;
+		run += 1;
+		if (run >= LOOP_ABORTS) return run;
+	}
+	return run;
+}
 
 export default function core(pi) {
 	const name = process.env.OMP_BOT_NAME;
@@ -17,11 +56,20 @@ export default function core(pi) {
 	pi.on("session_start", async (_event, c) => {
 		if (c.agent?.kind === "sub") return;
 		ctx = c;
+		const relaunch = (why?: string) => {
+			if (why) c.ui?.notify?.(why, "warning");
+			if (process.env.OMP_BOT_RELAUNCH) writeFileSync(process.env.OMP_BOT_RELAUNCH, "");
+			c.shutdown();
+		};
 		c.setInterval(() => {
+			const file = (c as any).sessionManager?.getSessionFile?.();
+			if (file && abortedRun(file) >= LOOP_ABORTS) {
+				relaunch(`omp-bot: ${LOOP_ABORTS} aborted turns in a row, restarting`);
+				return;
+			}
 			if (!existsSync(restart) || !ctx?.isIdle()) return;
 			rmSync(restart, { force: true });
-			if (process.env.OMP_BOT_RELAUNCH) writeFileSync(process.env.OMP_BOT_RELAUNCH, "");
-			ctx.shutdown();
+			relaunch();
 		}, 1000);
 	});
 }
