@@ -21,6 +21,7 @@ const TRIES = 3;
 const value = input => (typeof input === "string" ? input : input === undefined || input === null ? "" : String(input));
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const unsure = error => error instanceof Error && /no answer|closed|unreadable|oversized|reset/i.test(error.message);
+const reason = error => value(error?.message).replace(/^board: /, "") || "unreachable";
 
 function timed(ms) {
 	const out = new Array(10);
@@ -419,6 +420,8 @@ function register(pi) {
 		loadMode: "essential",
 		approval: "write",
 		async execute(_callId, params, signal) {
+			const id = ulid();
+			let rooted = false;
 			try {
 				const topic = value(params?.topic).trim();
 				const body = value(params?.body);
@@ -427,11 +430,11 @@ function register(pi) {
 				if (Buffer.byteLength(topic) > 256) return { content: [{ type: "text", text: "topic is longer than 256 bytes" }], details: { ok: false, error: "bad_request" } };
 				if (!body.trim()) return { content: [{ type: "text", text: "board_post needs a body" }], details: { ok: false, error: "bad_request" } };
 				if (Buffer.byteLength(body) > BODY_MAX) return { content: [{ type: "text", text: `body is ${Buffer.byteLength(body)} bytes; the board caps a post at ${BODY_MAX}` }], details: { ok: false, error: "bad_request" } };
-				const id = ulid();
 				const request: Record<string, unknown> = { op: "post", id, topic, to, body };
 				const reply = value(params?.reply_to).trim() || answering;
 				if (reply) request.reply_to = reply;
-				if (takeRoot() && mayRoot) request.root = true;
+				rooted = takeRoot() && mayRoot;
+				if (rooted) request.root = true;
 				let answer = await call(request, signal);
 				let unrooted = false;
 				if (!answer.ok && answer.error === "forbidden" && request.root === true && (!answer.detail || answer.detail === "root requires may_root")) {
@@ -443,8 +446,8 @@ function register(pi) {
 				if (!answer.ok) return { content: [{ type: "text", text: `not posted: ${failure(answer)}` }], details: answer };
 				return { content: [{ type: "text", text: unrooted ? `${posted(answer)}\nthis token may not mint a chain, so the post joined the chain it was already in` : posted(answer) }], details: answer };
 			} catch (error) {
-				const message = value(error?.message) || "unreachable";
-				const landed = unsure(error) ? `; it may already be stored, so board_read id=${id} before retrying` : "";
+				const message = reason(error);
+				const landed = unsure(error) ? (rooted ? "; it may already be stored as its own chain, so read the board before posting it again" : `; it may already be stored, so board_read id=${id} before retrying`) : "";
 				return { content: [{ type: "text", text: `board: ${message}${landed}` }], details: { ok: false, error: message } };
 			}
 		},
@@ -470,7 +473,7 @@ function register(pi) {
 				if (!answer.ok) return { content: [{ type: "text", text: `board: ${failure(answer)}` }], details: answer };
 				return { content: [{ type: "text", text: request.claims ? claims(answer) : digest(answer) }], details: answer };
 			} catch (error) {
-				const message = value(error?.message) || "unreachable";
+				const message = reason(error);
 				return { content: [{ type: "text", text: `board: ${message}` }], details: { ok: false, error: message } };
 			}
 		},
@@ -509,7 +512,7 @@ function register(pi) {
 				if (note) lines.push(note);
 				return { content: [{ type: "text", text: lines.join("\n") }], details: answer };
 			} catch (error) {
-				const message = value(error?.message) || "unreachable";
+				const message = reason(error);
 				return { content: [{ type: "text", text: `board: ${message}` }], details: { ok: false, error: message } };
 			}
 		},
@@ -543,7 +546,7 @@ function register(pi) {
 				if (note) lines.push(note);
 				return { content: [{ type: "text", text: lines.join("\n") }], details: answer };
 			} catch (error) {
-				const message = value(error?.message) || "unreachable";
+				const message = reason(error);
 				return { content: [{ type: "text", text: `board: ${message}` }], details: { ok: false, error: message } };
 			}
 		},

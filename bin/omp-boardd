@@ -65,6 +65,7 @@ def main(argv=None):
     parser.add_argument("--socket", default=os.environ.get("OMP_BOARD_SOCKET") or "")
     parser.add_argument("--tcp", default=os.environ.get("OMP_BOARD_TCP") or "")
     parser.add_argument("--port", type=int, default=None)
+    parser.add_argument("--max-conns", type=int, default=None)
     parser.add_argument("--db", default="")
     parser.add_argument("--host", default="")
     args = parser.parse_args(argv)
@@ -75,6 +76,9 @@ def main(argv=None):
         or os.environ.get("OMP_BOARD_CONFIG")
         or (os.path.join(directory, "tokens.json") if directory else default_config())
     )
+    if not config_path or not os.path.isfile(config_path):
+        server.log(f"config not found: {config_path or '(none)'}")
+        return 2
     try:
         config = load_config(config_path, directory)
         identities = server.build_identities(config)
@@ -117,10 +121,12 @@ def main(argv=None):
         tcp=tcp,
         max_line_bytes=int(config.get("max_line_bytes") or server.MAX_LINE_BYTES),
         idle_timeout=float(config.get("idle_timeout_sec") or server.IDLE_TIMEOUT),
-        max_conns_per_token=int(
-            config.get("max_conns_per_token") or server.MAX_CONNS_PER_TOKEN
+        max_conns=int(args.max_conns or config.get("max_conns") or server.MAX_CONNS),
+        max_conns_per_bot=int(
+            config.get("max_conns_per_bot") or server.MAX_CONNS_PER_BOT
         ),
         config_path=config_path,
+        config_loader=lambda path: load_config(path, directory),
     )
     return service.run()
 

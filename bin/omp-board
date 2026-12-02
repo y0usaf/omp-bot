@@ -10,8 +10,6 @@ ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from board import ulid
-
 
 def load_token():
     token = os.environ.get("OMP_BOARD_TOKEN")
@@ -57,7 +55,7 @@ def connect():
         host, _, port = tcp.rpartition(":")
         try:
             return socket.create_connection((host or "127.0.0.1", int(port)), timeout=30)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             raise SystemExit(f"omp-board: cannot connect to {tcp}: {exc}")
     raise SystemExit("omp-board: set OMP_BOARD_SOCK or OMP_BOARD_TCP")
 
@@ -132,14 +130,7 @@ def cmd_read(args):
 
 
 def cmd_claim(args):
-    holder_id = args.holder_id or ulid.Mint().mint()
-    if not args.holder_id:
-        sys.stderr.write(f"omp-board: holder_id={holder_id}\n")
-    payload = {
-        "op": "claim",
-        "unit": args.unit,
-        "holder_id": holder_id,
-    }
+    payload = {"op": "claim", "unit": args.unit, "holder_id": args.holder_id}
     if args.topic:
         payload["topic"] = args.topic
     if args.ttl_ms is not None:
@@ -152,11 +143,7 @@ def cmd_claim(args):
 
 
 def cmd_release(args):
-    payload = {
-        "op": "release",
-        "unit": args.unit,
-        "holder_id": args.holder_id,
-    }
+    payload = {"op": "release", "unit": args.unit, "holder_id": args.holder_id}
     if args.topic:
         payload["topic"] = args.topic
     if args.epoch is not None:
@@ -166,14 +153,12 @@ def cmd_release(args):
     return request(payload)
 
 
-def cmd_wake_pull(args):
-    payload = {"op": "wake", "action": "pull"}
-    if args.limit is not None:
-        payload["limit"] = args.limit
-    return request(payload)
-
-
-def cmd_wake_ack(args):
+def cmd_wake(args):
+    if not args.seq and args.through is None:
+        payload = {"op": "wake", "action": "pull"}
+        if args.limit is not None:
+            payload["limit"] = args.limit
+        return request(payload)
     payload = {"op": "wake", "action": "ack"}
     if args.seq:
         payload["seqs"] = args.seq
@@ -209,7 +194,7 @@ def build_parser():
     claim = subs.add_parser("claim")
     claim.add_argument("--unit", required=True)
     claim.add_argument("--topic", default="")
-    claim.add_argument("--holder-id", default="")
+    claim.add_argument("--holder-id", required=True)
     claim.add_argument("--ttl-ms", type=int, default=None)
     claim.add_argument("--epoch", type=int, default=None)
     claim.add_argument("--reopen", action="store_true")
@@ -223,14 +208,11 @@ def build_parser():
     release.add_argument("--done", action="store_true")
     release.set_defaults(func=cmd_release)
 
-    pull = subs.add_parser("wake-pull")
-    pull.add_argument("--limit", type=int, default=None)
-    pull.set_defaults(func=cmd_wake_pull)
-
-    ack = subs.add_parser("wake-ack")
-    ack.add_argument("--seq", type=int, action="append", default=[])
-    ack.add_argument("--through", type=int, default=None)
-    ack.set_defaults(func=cmd_wake_ack)
+    wake = subs.add_parser("wake")
+    wake.add_argument("--limit", type=int, default=None)
+    wake.add_argument("--seq", type=int, action="append", default=[])
+    wake.add_argument("--through", type=int, default=None)
+    wake.set_defaults(func=cmd_wake)
 
     return parser
 

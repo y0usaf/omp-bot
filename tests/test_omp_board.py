@@ -874,22 +874,53 @@ class SpecDeltaEdgeTests(unittest.TestCase):
         self.assertEqual([mention["seq"] for mention in remaining], [seqs[1]])
 
     def test_root_wake_opens_fresh_budget_bucket(self):
+        first = None
+        for index in range(6):
+            posted = self.h.post("Alpha", topic="t/rb", to=["Hotel"], body="a%d" % index, root=index == 0)
+            self.assertEqual(posted["woken"], ["Hotel"])
+            first = first or posted
+            self.assertEqual(posted["chain"], first["chain"])
+        refused = self.h.post("Alpha", topic="t/rb", to=["Hotel"], body="over")
+        self.assertEqual(refused["skipped"], [{"bot": "Hotel", "reason": "budget"}])
+        self.assertEqual(self.h.count_mentions("Hotel", first["chain"]), 6)
+        fresh = self.h.post("Alpha", topic="t/rb", to=["Hotel"], body="fresh", root=True)
+        self.assertTrue(fresh["delivered"])
+        self.assertEqual(fresh["woken"], ["Hotel"])
+        self.assertEqual(self.h.count_mentions("Hotel", fresh["chain"]), 1)
+        self.assertGreater(fresh["chain"], first["chain"])
         for index in range(6):
             posted = self.h.post("Zulu", topic="t/rb", to=["Hotel"], body="z%d" % index)
             self.assertEqual(posted["woken"], ["Hotel"])
         self.assertEqual(
-            self.h.post("Zulu", topic="t/rb", to=["Hotel"], body="over")["skipped"],
-            [{"bot": "Hotel", "reason": "budget"}],
-        )
-        rooted = self.h.post("Alpha", topic="t/rb", to=["Hotel"], body="root", root=True)
-        self.assertTrue(rooted["delivered"])
-        self.assertEqual(rooted["woken"], ["Hotel"])
-        self.assertEqual(self.h.count_mentions("Hotel", rooted["chain"]), 1)
-        self.assertEqual(self.h.count_mentions("Hotel", "!Zulu"), 6)
-        self.assertEqual(
             self.h.post("Zulu", topic="t/rb", to=["Hotel"], body="still-over")["skipped"],
             [{"bot": "Hotel", "reason": "budget"}],
         )
+        self.assertEqual(self.h.count_mentions("Hotel", "!Zulu"), 6)
+
+    def test_mint_seed_covers_stored_posts_and_mentions(self):
+        posts_chain = encode_ulid(1 << 47, 0)
+        mentions_chain = encode_ulid((1 << 47) + 1, 0)
+        self.h.stop()
+        conn = self.h.connect_db()
+        try:
+            conn.execute(
+                "INSERT INTO posts (id, ts, host, author, topic, to_bots, reply_to, chain, hop, body) "
+                "VALUES (?, 0, 'h', 'Alpha', 't/seed', '[]', '', ?, 0, 'seed')",
+                (mint_ulid(), posts_chain),
+            )
+            conn.execute(
+                "INSERT INTO mentions (bot, seq, chain, hop, at, acked) "
+                "VALUES ('Hotel', 999999999, ?, 0, ?, 1)",
+                (mentions_chain, int(time.time() * 1000)),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        self.h.start()
+        minted = self.h.post("Alpha", topic="t/seed", body="root", root=True)
+        self.assertTrue(valid_ulid(minted["chain"]))
+        self.assertGreater(minted["chain"], mentions_chain)
+        self.assertGreater(minted["chain"], posts_chain)
 
     def test_claim_ttl_is_clamped(self):
         now = int(time.time() * 1000)
@@ -901,6 +932,35 @@ class SpecDeltaEdgeTests(unittest.TestCase):
         self.assertTrue(long_lease["acquired"])
         self.assertGreaterEqual(long_lease["lease_until"] - now, 599000)
         self.assertLessEqual(long_lease["lease_until"] - now, 601000)
+
+    def test_claim_mine_requires_holder_id_fence(self):
+        hid = mint_ulid()
+        unit = "t/fence:item"
+        first = self.h.claim("Alpha", unit=unit, holder_id=hid, ttl_ms=600000)
+        self.assertTrue(first["acquired"])
+        other_session = self.h.claim("Alpha", unit=unit, holder_id=mint_ulid(), ttl_ms=600000)
+        self.assertFalse(other_session["acquired"])
+        self.assertEqual(other_session["reason"], "held")
+        self.assertFalse(other_session["mine"])
+        self.assertEqual(other_session["epoch"], 1)
+        self.assertNotIn("holder_id", other_session)
+        own = self.h.read("Alpha", claims=True, topic="t/fence")
+        self.assertTrue(own["claims"][0]["mine"])
+        self.assertEqual(own["claims"][0]["holder"], "Alpha")
+
+    def test_done_claim_is_not_taken_over_implicitly(self):
+        hid = mint_ulid()
+        unit = "t/done:item"
+        first = self.h.claim("Alpha", unit=unit, holder_id=hid, ttl_ms=600000)
+        self.assertTrue(first["acquired"])
+        finished = self.h.release("Alpha", unit=unit, holder_id=hid, epoch=1, done=True)
+        self.assertTrue(finished["released"])
+        denied = self.h.claim("Bravo", unit=unit, holder_id=mint_ulid(), ttl_ms=600000)
+        self.assertFalse(denied["acquired"])
+        self.assertEqual(denied["reason"], "done")
+        entry = self.h.read("Bravo", claims=True, topic="t/done")["claims"][0]
+        self.assertEqual(entry["done"], 1)
+        self.assertEqual(entry["epoch"], 2)
 
     def test_release_of_unknown_unit_reports_missing(self):
         denied = self.h.release("Alpha", unit="t/none:absent", holder_id=mint_ulid(), epoch=1)

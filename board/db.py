@@ -27,6 +27,9 @@ TTL_MAX = 600000
 POST_RATE_LIMIT = 600
 POST_RATE_WINDOW_MS = 60000
 PENDING_LIMIT = 50
+MAX_ACK_SEQS = 1000
+SQLITE_INT_MAX = (1 << 63) - 1
+SQLITE_INT_MIN = -(1 << 63)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS posts (
@@ -41,7 +44,7 @@ CREATE TABLE IF NOT EXISTS posts (
     chain TEXT NOT NULL DEFAULT '',
     hop INTEGER NOT NULL DEFAULT 0,
     body TEXT NOT NULL,
-    CHECK (chain = '' OR chain LIKE '!%' OR length(chain) = 26)
+    CHECK (chain='' OR chain LIKE '!%' OR length(chain)=26)
 );
 CREATE INDEX IF NOT EXISTS idx_posts_topic_seq ON posts(topic, seq);
 CREATE TABLE IF NOT EXISTS claims (
@@ -122,6 +125,28 @@ def _clamp_bytes(value):
     if number < 0:
         return 1
     return min(number, MAX_BYTES_CAP)
+
+
+def _flag(value, name):
+    if value is None:
+        return False
+    if type(value) is not bool:
+        raise BoardError("bad_request", f"{name} must be a boolean")
+    return value
+
+
+def _epoch(value, minimum, default):
+    if value is None:
+        return default
+    if type(value) is not int:
+        raise BoardError("bad_request", "epoch must be an integer")
+    return max(minimum, min(value, 1 << 62))
+
+
+def _seq(value):
+    if type(value) is not int or value < SQLITE_INT_MIN or value > SQLITE_INT_MAX:
+        raise BoardError("bad_request", "seq must be an integer")
+    return value
 
 
 def acl_allows(acls, topic):
@@ -403,7 +428,7 @@ class Board:
             raise BoardError("bad_request", "body must be text")
         if _size(body) > self.max_body_bytes:
             raise BoardError("bad_request", "body too large")
-        root = bool(req.get("root"))
+        root = _flag(req.get("root"), "root")
         if root and not ident.get("may_root"):
             raise BoardError("forbidden", "root requires may_root")
         post_id = req.get("id") or ""
@@ -645,7 +670,7 @@ class Board:
             "pending": self._pending(conn, ident["bot"]),
         }
 
-    def _claim_state(self, conn, topic, unit, bot, hid):
+    def _claim_state(self, conn, topic, unit, bot, hid, retry):
         row = conn.execute(
             "SELECT holder, holder_id, epoch, lease_until, done FROM claims WHERE topic = ? AND unit = ?",
             (topic, unit),
@@ -664,7 +689,7 @@ class Board:
                 "pending": pending,
             }
         mine = row["holder"] == bot and row["holder_id"] == hid
-        if row["done"] == 0 and mine:
+        if retry and row["done"] == 0 and mine:
             return {
                 "ok": True,
                 "acquired": True,
@@ -677,7 +702,7 @@ class Board:
         return {
             "ok": True,
             "acquired": False,
-            "reason": "done" if row["done"] else "held",
+            "reason": "done" if row["done"] else ("stale" if mine else "held"),
             "holder": row["holder"],
             "epoch": row["epoch"],
             "lease_until": row["lease_until"],
@@ -698,19 +723,20 @@ class Board:
             raise BoardError("bad_request", "topic does not match unit")
         if not acl_allows(ident["write"], topic):
             raise BoardError("forbidden", "no write access to topic")
-        epoch = _clamp(req.get("epoch"), 0, (1 << 62), 0)
+        epoch = _epoch(req.get("epoch"), 0, 0)
+        reopen = _flag(req.get("reopen"), "reopen")
         ttl = _clamp(req.get("ttl_ms"), TTL_MIN, TTL_MAX, TTL_DEFAULT)
         now = ulid.now_ms()
         lease = now + ttl
         with self._write() as conn:
-            if req.get("reopen"):
+            if reopen:
                 row = conn.execute(
                     "UPDATE claims SET done = 0, lease_until = ?, holder = ?, holder_id = ?, epoch = epoch + 1 "
                     "WHERE topic = ? AND unit = ? AND done = 1 RETURNING epoch",
                     (lease, bot, hid, topic, unit),
                 ).fetchone()
                 if row is None:
-                    return self._claim_state(conn, topic, unit, bot, hid)
+                    return self._claim_state(conn, topic, unit, bot, hid, False)
                 self._audit(conn, bot, topic, f"claim reopen {unit} epoch={row['epoch']}", now)
                 return {
                     "ok": True,
@@ -734,7 +760,7 @@ class Board:
                     (topic, unit, bot, hid, lease, now),
                 ).fetchone()
                 if row is None:
-                    return self._claim_state(conn, topic, unit, bot, hid)
+                    return self._claim_state(conn, topic, unit, bot, hid, True)
                 return {
                     "ok": True,
                     "acquired": True,
@@ -751,7 +777,7 @@ class Board:
                 (lease, topic, unit, bot, hid, epoch),
             ).fetchone()
             if row is None:
-                return self._claim_state(conn, topic, unit, bot, hid)
+                return self._claim_state(conn, topic, unit, bot, hid, False)
             return {
                 "ok": True,
                 "acquired": True,
@@ -775,8 +801,8 @@ class Board:
             raise BoardError("bad_request", "topic does not match unit")
         if not acl_allows(ident["write"], topic):
             raise BoardError("forbidden", "no write access to topic")
-        epoch = _clamp(req.get("epoch"), 0, (1 << 62), 0)
-        done = 1 if req.get("done") else 0
+        epoch = _epoch(req.get("epoch"), 0, 0)
+        done = 1 if _flag(req.get("done"), "done") else 0
         with self._write() as conn:
             row = conn.execute(
                 "UPDATE claims SET done = ?, lease_until = 0, epoch = epoch + 1, "
@@ -867,22 +893,16 @@ class Board:
             raise BoardError("bad_request", "seqs must be a list")
         if not seqs and through is None:
             raise BoardError("bad_request", "seqs or through required")
+        if len(seqs) > MAX_ACK_SEQS:
+            raise BoardError("bad_request", "too many seqs")
         clauses = []
         params = [bot]
         if seqs:
-            numbers = []
-            for seq in seqs:
-                try:
-                    numbers.append(int(seq))
-                except (TypeError, ValueError):
-                    raise BoardError("bad_request", "seqs must be integers")
+            numbers = [_seq(seq) for seq in seqs]
             clauses.append("seq IN (" + ",".join("?" for _ in numbers) + ")")
             params.extend(numbers)
         if through is not None:
-            try:
-                params.append(int(through))
-            except (TypeError, ValueError):
-                raise BoardError("bad_request", "through must be an integer")
+            params.append(_seq(through))
             clauses.append("seq <= ?")
         sql = "UPDATE mentions SET acked = 1 WHERE bot = ? AND acked = 0 AND (" + " OR ".join(clauses) + ")"
         with self._write() as conn:
