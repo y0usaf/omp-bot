@@ -1,0 +1,648 @@
+#!/usr/bin/env python3
+import argparse
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))))
+VAULT_BIN = os.path.join(ROOT, "bin", "omp-vault")
+CRED_EXEC_BIN = os.path.join(ROOT, "bin", "omp-bot-cred-exec")
+SOURCE_KEY = "cu-calendar"
+DOC_URL_RE = re.compile(r"https?://docs\.google\.com/document/d/([A-Za-z0-9_-]+)")
+GDOC_MIME = "application/vnd.google-apps.document"
+
+
+def utc_now():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def iso_utc(dt):
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_dt(val):
+    if not val or not isinstance(val, str):
+        return None
+    s = val.strip()
+    if len(s) == 10 and re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        return datetime.datetime.fromisoformat(s + "T00:00:00+00:00")
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.astimezone(datetime.timezone.utc)
+    except ValueError:
+        return None
+
+
+def run_gws(args_list, allow_fail=False):
+    bin_path = os.environ.get("GWS_BIN", "gws")
+    proc = subprocess.run(
+        [bin_path, *args_list],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        if allow_fail:
+            return None, (proc.stderr or proc.stdout).strip(), proc.returncode
+        err = (proc.stderr or proc.stdout).strip()
+        raise RuntimeError(f"gws {' '.join(args_list[:4])} failed ({proc.returncode}): {err}")
+    return proc.stdout, proc.stderr, 0
+
+
+def parse_gws_pages(text):
+    stripped = text.strip()
+    if not stripped:
+        return []
+    try:
+        obj = json.loads(stripped)
+        return [obj] if isinstance(obj, dict) else (obj if isinstance(obj, list) else [])
+    except json.JSONDecodeError:
+        pages = []
+        for line in stripped.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            pages.append(json.loads(line))
+        return pages
+
+
+def load_config(bot):
+    state = os.environ.get("OMP_BOT_STATE")
+    if not state:
+        xdg = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+        state = os.path.join(xdg, "omp-bot")
+    cfg_path = os.path.join(state, "bots", bot, "connectors", "cu-calendar.json")
+    if not os.path.isfile(cfg_path):
+        return {}
+    with open(cfg_path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    return data if isinstance(data, dict) else {}
+
+
+def read_cursor(bot, db_path):
+    cmd = [VAULT_BIN, "cursors", "--key", SOURCE_KEY]
+    if db_path:
+        cmd.extend(["--db", db_path])
+    elif bot:
+        cmd.extend(["--bot", bot])
+    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        return {"calendars": {}, "docs": {}, "drive_last_sync": None}
+    raw = proc.stdout.strip()
+    if not raw or raw == "null":
+        return {"calendars": {}, "docs": {}, "drive_last_sync": None}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {"calendars": {}, "docs": {}, "drive_last_sync": None}
+    if not isinstance(parsed, dict):
+        return {"calendars": {}, "docs": {}, "drive_last_sync": None}
+    return {
+        "calendars": dict(parsed.get("calendars")) if isinstance(parsed.get("calendars"), dict) else {},
+        "docs": dict(parsed.get("docs")) if isinstance(parsed.get("docs"), dict) else {},
+        "drive_last_sync": parsed.get("drive_last_sync"),
+    }
+
+
+def extract_event_emails(event):
+    emails = set()
+    for field in ("organizer", "creator"):
+        person = event.get(field)
+        if isinstance(person, dict):
+            em = person.get("email")
+            if isinstance(em, str) and "@" in em:
+                emails.add(em.strip().lower())
+    for att in event.get("attendees") or []:
+        if isinstance(att, dict):
+            if att.get("resource"):
+                continue
+            em = att.get("email")
+            if isinstance(em, str) and "@" in em:
+                emails.add(em.strip().lower())
+    return emails
+
+
+def extract_doc_attachments(event):
+    found = []
+    seen = set()
+    for att in event.get("attachments") or []:
+        if not isinstance(att, dict):
+            continue
+        mime = str(att.get("mimeType") or "")
+        url = str(att.get("fileUrl") or "")
+        file_id = att.get("fileId")
+        if not file_id and url:
+            m = DOC_URL_RE.search(url)
+            if m:
+                file_id = m.group(1)
+        if not file_id or not isinstance(file_id, str):
+            continue
+        is_gdoc = mime == GDOC_MIME or bool(DOC_URL_RE.search(url))
+        if not is_gdoc:
+            continue
+        if file_id in seen:
+            continue
+        seen.add(file_id)
+        found.append(
+            {
+                "fileId": file_id,
+                "title": str(att.get("title") or ""),
+                "fileUrl": url,
+                "mimeType": mime or GDOC_MIME,
+            }
+        )
+    return found
+
+
+def extract_structural_elements(elements):
+    chunks = []
+    for elem in elements or []:
+        if not isinstance(elem, dict):
+            continue
+        para = elem.get("paragraph")
+        if isinstance(para, dict):
+            parts = []
+            for pe in para.get("elements") or []:
+                if not isinstance(pe, dict):
+                    continue
+                tr = pe.get("textRun")
+                if isinstance(tr, dict) and isinstance(tr.get("content"), str):
+                    parts.append(tr["content"])
+                else:
+                    person = pe.get("person")
+                    if isinstance(person, dict):
+                        props = person.get("personProperties") or {}
+                        name = props.get("name") or props.get("email")
+                        if name:
+                            parts.append(str(name))
+                    rl = pe.get("richLink")
+                    if isinstance(rl, dict):
+                        props = rl.get("richLinkProperties") or {}
+                        label = props.get("title") or props.get("uri")
+                        if label:
+                            parts.append(str(label))
+            line = "".join(parts)
+            if line:
+                chunks.append(line)
+            continue
+        table = elem.get("table")
+        if isinstance(table, dict):
+            for row in table.get("tableRows") or []:
+                if not isinstance(row, dict):
+                    continue
+                cells = []
+                for cell in row.get("tableCells") or []:
+                    if isinstance(cell, dict):
+                        cell_txt = extract_structural_elements(cell.get("content")).strip()
+                        cells.append(" ".join(cell_txt.splitlines()))
+                if any(cells):
+                    chunks.append(" | ".join(cells) + "\n")
+            continue
+        toc = elem.get("tableOfContents")
+        if isinstance(toc, dict):
+            sub = extract_structural_elements(toc.get("content"))
+            if sub:
+                chunks.append(sub)
+    return "".join(chunks)
+
+
+def extract_tab_tree(tabs, sections, prefix=""):
+    for tab in tabs or []:
+        if not isinstance(tab, dict):
+            continue
+        props = tab.get("tabProperties") or {}
+        tab_title = str(props.get("title") or "Untitled Tab")
+        full_title = f"{prefix}{tab_title}" if prefix else tab_title
+        doc_tab = tab.get("documentTab") or {}
+        body = doc_tab.get("body") or {}
+        text = extract_structural_elements(body.get("content")).strip()
+        sections.append((full_title, text))
+        child_tabs = tab.get("childTabs") or []
+        if child_tabs:
+            extract_tab_tree(child_tabs, sections, prefix=f"{full_title} / ")
+
+
+def extract_doc_text(doc):
+    tabs = doc.get("tabs")
+    if isinstance(tabs, list) and tabs:
+        sections = []
+        extract_tab_tree(tabs, sections)
+        rendered = []
+        for title, text in sections:
+            if text:
+                rendered.append(f"## {title}\n{text}")
+        return "\n\n".join(rendered).strip(), len(sections)
+    body = doc.get("body") or {}
+    return extract_structural_elements(body.get("content")).strip(), 0
+
+
+def is_gemini_notes(title, doc_text, alt_title=""):
+    for t in (title, alt_title):
+        tl = (t or "").lower()
+        if "notes by gemini" in tl or "gemini notes" in tl:
+            return True
+    txt = (doc_text or "").lower()
+    if "## notes" in txt and "## transcript" in txt:
+        return True
+    return False
+
+
+def format_event_body(event):
+    lines = []
+    start = (event.get("start") or {}).get("dateTime") or (event.get("start") or {}).get("date") or ""
+    end = (event.get("end") or {}).get("dateTime") or (event.get("end") or {}).get("date") or ""
+    if start or end:
+        lines.append(f"When: {start} -> {end}")
+    if event.get("status"):
+        lines.append(f"Status: {event['status']}")
+    if event.get("location"):
+        lines.append(f"Location: {event['location']}")
+    if event.get("hangoutLink"):
+        lines.append(f"Meet: {event['hangoutLink']}")
+    attendees = []
+    for att in event.get("attendees") or []:
+        if isinstance(att, dict) and att.get("email"):
+            st = att.get("responseStatus") or ""
+            attendees.append(f"{att['email']} ({st})" if st else att["email"])
+    if attendees:
+        lines.append("Attendees: " + ", ".join(attendees))
+    atts = extract_doc_attachments(event)
+    if atts:
+        lines.append("Docs: " + ", ".join(f"{a['title'] or a['fileId']} [{a['fileId']}]" for a in atts))
+    desc = (event.get("description") or "").strip()
+    if desc:
+        lines.append("")
+        lines.append(desc)
+    return "\n".join(lines)
+
+
+def fetch_calendar_events(cal_id, cal_cursor, now_dt, lookback_days, lookahead_days, full_sync):
+    sync_token = None if full_sync else cal_cursor.get("syncToken")
+    if sync_token:
+        params = {"calendarId": cal_id, "syncToken": sync_token}
+        stdout, stderr, rc = run_gws(
+            ["calendar", "events", "list", "--page-all", "--params", json.dumps(params)],
+            allow_fail=True,
+        )
+        if rc == 0 and stdout is not None:
+            pages = parse_gws_pages(stdout)
+            events = []
+            next_sync = sync_token
+            for p in pages:
+                if isinstance(p, dict):
+                    events.extend(p.get("items") or [])
+                    if p.get("nextSyncToken"):
+                        next_sync = p["nextSyncToken"]
+            return events, {"syncToken": next_sync, "lastUpdatedMin": iso_utc(now_dt)}
+        if "410" not in (stderr or "") and "sync" not in (stderr or "").lower():
+            raise RuntimeError(f"gws calendar events list failed ({rc}): {stderr}")
+
+    time_min = iso_utc(now_dt - datetime.timedelta(days=lookback_days))
+    time_max = iso_utc(now_dt + datetime.timedelta(days=lookahead_days))
+    params = {
+        "calendarId": cal_id,
+        "timeMin": time_min,
+        "timeMax": time_max,
+        "singleEvents": True,
+        "orderBy": "startTime",
+    }
+    last_updated = None if full_sync else cal_cursor.get("lastUpdatedMin")
+    if last_updated:
+        params["updatedMin"] = last_updated
+    stdout, _, _ = run_gws(["calendar", "events", "list", "--page-all", "--params", json.dumps(params)])
+    pages = parse_gws_pages(stdout)
+    events = []
+    next_sync = None
+    for p in pages:
+        if isinstance(p, dict):
+            events.extend(p.get("items") or [])
+            if p.get("nextSyncToken"):
+                next_sync = p["nextSyncToken"]
+    new_state = {"lastUpdatedMin": iso_utc(now_dt)}
+    if next_sync:
+        new_state["syncToken"] = next_sync
+    return events, new_state
+
+
+def fetch_doc(file_id):
+    params = {"documentId": file_id, "includeTabsContent": True}
+    stdout, _, _ = run_gws(["docs", "documents", "get", "--params", json.dumps(params)])
+    pages = parse_gws_pages(stdout)
+    if not pages or not isinstance(pages[0], dict):
+        raise RuntimeError(f"empty Google Docs response for {file_id}")
+    return pages[0]
+
+
+def discover_drive_gemini_notes(since_iso):
+    q_parts = [
+        f"mimeType = '{GDOC_MIME}'",
+        "name contains 'Notes by Gemini'",
+        "trashed = false",
+    ]
+    if since_iso:
+        q_parts.append(f"modifiedTime >= '{since_iso}'")
+    params = {
+        "q": " and ".join(q_parts),
+        "fields": "nextPageToken,files(id,name,createdTime,modifiedTime,owners(emailAddress),permissions(emailAddress,type))",
+        "pageSize": 100,
+    }
+    stdout, stderr, rc = run_gws(
+        ["drive", "files", "list", "--page-all", "--params", json.dumps(params)],
+        allow_fail=True,
+    )
+    if rc != 0 or stdout is None:
+        sys.stderr.write(f"cu-calendar: drive discovery skipped: {stderr}\n")
+        return []
+    files = []
+    for p in parse_gws_pages(stdout):
+        if isinstance(p, dict):
+            for f in p.get("files") or []:
+                if isinstance(f, dict) and isinstance(f.get("id"), str):
+                    files.append(f)
+    return files
+
+
+def extract_drive_emails(drive_file):
+    emails = set()
+    for owner in drive_file.get("owners") or []:
+        if isinstance(owner, dict):
+            em = owner.get("emailAddress")
+            if isinstance(em, str) and "@" in em:
+                emails.add(em.strip().lower())
+    for perm in drive_file.get("permissions") or []:
+        if isinstance(perm, dict):
+            em = perm.get("emailAddress")
+            if isinstance(em, str) and "@" in em:
+                emails.add(em.strip().lower())
+    return emails
+
+
+def match_drive_doc_by_attendees_and_time(drive_file, event_index):
+    doc_emails = extract_drive_emails(drive_file)
+    if not doc_emails:
+        return None, []
+    doc_created = parse_dt(drive_file.get("createdTime") or drive_file.get("modifiedTime"))
+    if doc_created is None:
+        return None, []
+
+    candidates = []
+    for ev in event_index:
+        ev_emails = ev["emails"]
+        if not ev_emails:
+            continue
+        overlap = sorted(doc_emails & ev_emails)
+        min_required = 2 if len(ev_emails) >= 2 else 1
+        if len(overlap) < min_required:
+            continue
+        ev_start = ev["start_dt"]
+        ev_end = ev["end_dt"] or ev_start
+        if ev_start is None:
+            continue
+        win_start = ev_start - datetime.timedelta(minutes=30)
+        win_end = ev_end + datetime.timedelta(hours=4)
+        if not (win_start <= doc_created <= win_end):
+            continue
+        in_meeting = 1 if (ev_start - datetime.timedelta(minutes=15) <= doc_created <= ev_end + datetime.timedelta(minutes=30)) else 0
+        score = len(overlap) / max(1, len(ev_emails))
+        candidates.append((in_meeting, len(overlap), score, ev, overlap))
+
+    if not candidates:
+        return None, []
+    candidates.sort(key=lambda c: (c[0], c[1], c[2]), reverse=True)
+    if len(candidates) > 1 and candidates[0][:3] == candidates[1][:3]:
+        return None, []
+    return candidates[0][3], candidates[0][4]
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="cu-calendar")
+    parser.add_argument("--bot", default=os.environ.get("OMP_BOT_NAME", "CU-Bot"))
+    parser.add_argument("--db", help="explicit vault.db path")
+    parser.add_argument("--calendars", help="comma-separated calendar IDs")
+    parser.add_argument("--lookback-days", type=int, default=14)
+    parser.add_argument("--lookahead-days", type=int, default=14)
+    parser.add_argument("--full", action="store_true")
+    parser.add_argument("--no-drive-discover", action="store_true")
+    parser.add_argument("--stdout", action="store_true")
+    parser.add_argument("--no-cred-wrap", action="store_true")
+    args = parser.parse_args()
+
+    if not args.no_cred_wrap and os.environ.get("OMP_SECRETS_DIR") and os.environ.get("OMP_CRED_ACTIVE") != "1":
+        os.execv(CRED_EXEC_BIN, [CRED_EXEC_BIN, "--need", "gws", "--bot", args.bot, "--", sys.executable, os.path.realpath(__file__), *sys.argv[1:]])
+
+    cfg = load_config(args.bot)
+    lookback_days = int(cfg.get("lookback_days", args.lookback_days))
+    lookahead_days = int(cfg.get("lookahead_days", args.lookahead_days))
+    discover_drive = (not args.no_drive_discover) and bool(cfg.get("discover_drive", True))
+
+    explicit_cals = args.calendars or os.environ.get("CU_CALENDAR_IDS")
+    if explicit_cals:
+        cal_ids = [c.strip() for c in explicit_cals.split(",") if c.strip()]
+    elif isinstance(cfg.get("calendars"), list) and cfg["calendars"]:
+        cal_ids = [str(c) for c in cfg["calendars"] if c]
+    else:
+        cal_ids = ["primary"]
+
+    now_dt = utc_now()
+    cursor = read_cursor(args.bot, args.db)
+    cal_cursors = dict(cursor["calendars"])
+    doc_cursors = dict(cursor["docs"])
+
+    ndjson_records = []
+    fetched_doc_ids = set()
+    event_index = []
+
+    for cal_id in cal_ids:
+        events, new_cal_state = fetch_calendar_events(
+            cal_id, cal_cursors.get(cal_id, {}), now_dt, lookback_days, lookahead_days, args.full
+        )
+        cal_cursors[cal_id] = new_cal_state
+
+        for ev in events:
+            if not isinstance(ev, dict) or not ev.get("id"):
+                continue
+            ev_id = str(ev["id"])
+            status = str(ev.get("status") or "confirmed")
+            start_raw = (ev.get("start") or {}).get("dateTime") or (ev.get("start") or {}).get("date")
+            end_raw = (ev.get("end") or {}).get("dateTime") or (ev.get("end") or {}).get("date")
+            start_dt = parse_dt(start_raw)
+            end_dt = parse_dt(end_raw)
+            ev_ts = iso_utc(start_dt) if start_dt else str(ev.get("updated") or iso_utc(now_dt))
+            container = f"gcal:{cal_id}:{ev_id}"
+            organizer = (ev.get("organizer") or {}).get("email") or (ev.get("creator") or {}).get("email") or ""
+            ev_emails = extract_event_emails(ev)
+
+            ndjson_records.append(
+                {
+                    "type": "item",
+                    "source": "gcal",
+                    "kind": "event_cancelled" if status == "cancelled" else "event",
+                    "external_id": f"{cal_id}:{ev_id}",
+                    "ts": ev_ts,
+                    "container": container,
+                    "author": str(organizer),
+                    "title": str(ev.get("summary") or "(no title)"),
+                    "body": format_event_body(ev),
+                    "raw_json": ev,
+                }
+            )
+
+            event_index.append(
+                {
+                    "calendar_id": cal_id,
+                    "event_id": ev_id,
+                    "container": container,
+                    "ts": ev_ts,
+                    "start_dt": start_dt,
+                    "end_dt": end_dt,
+                    "organizer": str(organizer),
+                    "emails": ev_emails,
+                }
+            )
+
+            for att in extract_doc_attachments(ev):
+                fid = att["fileId"]
+                if fid in fetched_doc_ids:
+                    continue
+                fetched_doc_ids.add(fid)
+                doc = fetch_doc(fid)
+                doc_text, tabs_count = extract_doc_text(doc)
+                doc_title = str(doc.get("title") or att["title"] or fid)
+                kind = "gemini_notes" if is_gemini_notes(doc_title, doc_text, att["title"]) else "meeting_doc"
+                rev_id = str(doc.get("revisionId") or "")
+                doc_cursors[fid] = {
+                    "revisionId": rev_id,
+                    "updated_at": iso_utc(now_dt),
+                    "matched_by": "attachment.fileId",
+                    "container": container,
+                }
+                ndjson_records.append(
+                    {
+                        "type": "item",
+                        "source": "gdoc",
+                        "kind": kind,
+                        "external_id": fid,
+                        "ts": ev_ts,
+                        "container": container,
+                        "author": str(organizer),
+                        "title": doc_title,
+                        "body": doc_text,
+                        "raw_json": {
+                            "documentId": fid,
+                            "title": doc_title,
+                            "revisionId": rev_id,
+                            "tabs_count": tabs_count,
+                            "matched_by": "attachment.fileId",
+                            "calendar_id": cal_id,
+                            "event_id": ev_id,
+                            "attendees": sorted(ev_emails),
+                            "attachment": att,
+                        },
+                    }
+                )
+
+    drive_last_sync = cursor.get("drive_last_sync")
+    if discover_drive:
+        since_iso = None if args.full else (drive_last_sync or iso_utc(now_dt - datetime.timedelta(days=lookback_days)))
+        drive_files = discover_drive_gemini_notes(since_iso)
+        for df in drive_files:
+            fid = df["id"]
+            if fid in fetched_doc_ids:
+                continue
+            mod_time = str(df.get("modifiedTime") or "")
+            prev_meta = doc_cursors.get(fid)
+            if not args.full and isinstance(prev_meta, dict) and mod_time and prev_meta.get("modifiedTime") == mod_time:
+                continue
+            matched_ev, overlap = match_drive_doc_by_attendees_and_time(df, event_index)
+            fetched_doc_ids.add(fid)
+            doc = fetch_doc(fid)
+            doc_text, tabs_count = extract_doc_text(doc)
+            doc_title = str(doc.get("title") or df.get("name") or fid)
+            rev_id = str(doc.get("revisionId") or "")
+            if matched_ev is not None:
+                container = matched_ev["container"]
+                matched_by = "attendees+time"
+                item_ts = matched_ev["ts"]
+                author = matched_ev["organizer"]
+                cal_ref = matched_ev["calendar_id"]
+                ev_ref = matched_ev["event_id"]
+            else:
+                container = f"gdoc:{fid}"
+                matched_by = "unmatched"
+                item_ts = mod_time or str(df.get("createdTime") or iso_utc(now_dt))
+                owners = [o.get("emailAddress") for o in (df.get("owners") or []) if isinstance(o, dict) and o.get("emailAddress")]
+                author = str(owners[0]) if owners else ""
+                cal_ref = None
+                ev_ref = None
+            doc_cursors[fid] = {
+                "revisionId": rev_id,
+                "modifiedTime": mod_time,
+                "updated_at": iso_utc(now_dt),
+                "matched_by": matched_by,
+                "container": container,
+            }
+            ndjson_records.append(
+                {
+                    "type": "item",
+                    "source": "gdoc",
+                    "kind": "gemini_notes",
+                    "external_id": fid,
+                    "ts": item_ts,
+                    "container": container,
+                    "author": author,
+                    "title": doc_title,
+                    "body": doc_text,
+                    "raw_json": {
+                        "documentId": fid,
+                        "title": doc_title,
+                        "revisionId": rev_id,
+                        "tabs_count": tabs_count,
+                        "matched_by": matched_by,
+                        "calendar_id": cal_ref,
+                        "event_id": ev_ref,
+                        "matched_attendees": overlap,
+                        "drive_file": df,
+                    },
+                }
+            )
+        drive_last_sync = iso_utc(now_dt)
+
+    ndjson_records.append(
+        {
+            "type": "cursor",
+            "source_key": SOURCE_KEY,
+            "cursor": {
+                "calendars": cal_cursors,
+                "docs": doc_cursors,
+                "drive_last_sync": drive_last_sync,
+            },
+        }
+    )
+
+    payload_text = "\n".join(json.dumps(rec, separators=(",", ":"), ensure_ascii=False) for rec in ndjson_records) + "\n"
+    if args.stdout:
+        sys.stdout.write(payload_text)
+        return
+
+    ingest_cmd = [VAULT_BIN, "ingest"]
+    if args.db:
+        ingest_cmd.extend(["--db", args.db])
+    else:
+        ingest_cmd.extend(["--bot", args.bot])
+    proc = subprocess.run(ingest_cmd, input=payload_text, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stderr or f"cu-calendar: omp-vault ingest failed ({proc.returncode})\n")
+        sys.exit(proc.returncode)
+    sys.stdout.write(proc.stdout)
+
+
+if __name__ == "__main__":
+    main()

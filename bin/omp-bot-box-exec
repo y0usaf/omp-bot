@@ -1,0 +1,310 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(cd -P "$(dirname "$0")/.." && pwd)
+usage="usage: omp-bot-box-exec <bot> [--timeout SEC] [--lock NAME] [--cwd DIR] [--env K=V] [--interactive] -- <cmd...>"
+[ $# -ge 1 ] || { echo "$usage" >&2; exit 2; }
+name=$1
+shift
+case $name in
+"" | .* | *[!A-Za-z0-9._\ -]*) echo "omp-bot-box-exec: invalid bot name '$name'" >&2; exit 2 ;;
+esac
+timeout_sec=
+lock_name=
+cwd_override=
+interactive=0
+extra_env=()
+while [ $# -gt 0 ]; do
+	case $1 in
+	--timeout)
+		[ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }
+		timeout_sec=$2
+		shift 2
+		;;
+	--lock)
+		[ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }
+		lock_name=$2
+		shift 2
+		;;
+	--cwd)
+		[ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }
+		cwd_override=$2
+		shift 2
+		;;
+	--env)
+		[ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }
+		extra_env+=("$2")
+		shift 2
+		;;
+	--interactive)
+		interactive=1
+		shift
+		;;
+	--)
+		shift
+		break
+		;;
+	*)
+		echo "$usage" >&2
+		exit 2
+		;;
+	esac
+done
+[ $# -ge 1 ] || { echo "$usage" >&2; exit 2; }
+if [ -n "$timeout_sec" ]; then
+	case $timeout_sec in
+	*[!0-9]* | "" | 0) echo "omp-bot-box-exec: --timeout must be a positive integer" >&2; exit 2 ;;
+	esac
+fi
+if [ -n "$lock_name" ]; then
+	case $lock_name in
+	"" | .* | *[!A-Za-z0-9._-]*) echo "omp-bot-box-exec: invalid lock name '$lock_name'" >&2; exit 2 ;;
+	esac
+fi
+for kv in "${extra_env[@]}"; do
+	case $kv in
+	*=*)
+		k=${kv%%=*}
+		case $k in
+		"" | [0-9]* | *[!A-Za-z0-9_]*) echo "omp-bot-box-exec: invalid --env key '$k'" >&2; exit 2 ;;
+		esac
+		;;
+	*) echo "omp-bot-box-exec: --env expects KEY=VALUE" >&2; exit 2 ;;
+	esac
+done
+
+cfg_dir=${XDG_CONFIG_HOME:-$HOME/.config}/omp-bot
+if [ -z "${OMP_BOT_STATE:-}" ] && [ -r "$cfg_dir/env" ]; then
+	. "$cfg_dir/env"
+fi
+if { [ -z "${OMP_BOT_BOX_SSH_CONFIG:-}" ] || [ -z "${OMP_BOT_BOX_USERS:-}" ]; } && [ -r "$cfg_dir/box.env" ]; then
+	. "$cfg_dir/box.env"
+fi
+state=${OMP_BOT_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/omp-bot}
+[ -n "${OMP_BOT_BOX_SSH_CONFIG:-}" ] || { echo "omp-bot-box-exec: OMP_BOT_BOX_SSH_CONFIG is unset (see box.env)" >&2; exit 1; }
+[ -n "${OMP_BOT_BOX_USERS:-}" ] || { echo "omp-bot-box-exec: OMP_BOT_BOX_USERS is unset (see box.env)" >&2; exit 1; }
+
+dir=$state/bots/$name
+tag=$(printf '%s' "$name" | tr -cd 'A-Za-z0-9._-')
+cache=$HOME/.cache/omp-bot/box
+ssh=(ssh -F "$OMP_BOT_BOX_SSH_CONFIG" -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3)
+
+why=$("$root/bin/omp-bot-health") || { echo "omp-bot-box-exec: $name can't run because its box is down: $why" >&2; exit 1; }
+
+entry=$(jq -ce --arg n "$name" '.[$n]' <<<"$OMP_BOT_BOX_USERS" 2>/dev/null) || {
+	echo "omp-bot-box-exec: $name is not named in OMP_BOT_BOX_USERS" >&2
+	exit 1
+}
+guest=$(jq -r '.user' <<<"$entry")
+ghome=$(jq -r '.home' <<<"$entry")
+folders=$(jq -r '.folders[]?' <<<"$entry")
+
+expand_home() {
+	case $1 in
+	"~") printf '%s' "$HOME" ;;
+	"~/"*) printf '%s/%s' "$HOME" "${1#"~/"}" ;;
+	*) printf '%s' "$1" ;;
+	esac
+}
+
+map_path() {
+	local p=$1
+	case $p in
+	"$HOME") printf '%s' "$ghome" ;;
+	"$HOME"/*) printf '%s/%s' "$ghome" "${p#"$HOME"/}" ;;
+	*) printf '%s' "$p" ;;
+	esac
+}
+
+persist_paths=${OMP_BOT_PERSIST_PATHS:-}
+persist_fresh=${OMP_BOT_PERSIST_FRESH:-}
+bot_cwd=${cwd_override:-${OMP_BOT_BOX_CWD:-}}
+if [ -r "$state/bots.json" ]; then
+	bot_entry=$(jq -ce --arg n "$name" '.[] | select(.name == $n)' "$state/bots.json" 2>/dev/null || true)
+	if [ -n "$bot_entry" ]; then
+		if [ -z "$bot_cwd" ]; then
+			raw_cwd=$(jq -r '.cwd // empty' <<<"$bot_entry")
+			[ -z "$raw_cwd" ] || bot_cwd=$(expand_home "$raw_cwd")
+		fi
+		if [ -z "$persist_paths" ]; then
+			persist_paths=$(jq -r '.persist // [] | .[]' <<<"$bot_entry" | while IFS= read -r p; do
+				[ -n "$p" ] || continue
+				expand_home "$p"
+				printf '\n'
+			done)
+			if [ -n "$persist_paths" ] && [ -n "${OMP_BOT_PERSIST:-}" ]; then
+				persist_fresh=$(printf '%s\n' "$persist_paths" | while IFS= read -r p; do
+					[ -n "$p" ] || continue
+					"$OMP_BOT_PERSIST" mount "$p" </dev/null || exit 1
+				done)
+			fi
+		fi
+	fi
+fi
+
+grants=$(omp-box list --json </dev/null)
+fresh=$'\n'${persist_fresh}$'\n'
+grant() {
+	local path=$1 want=$2 have try i=1
+	mkdir -p "$path"
+	have=$(jq -r --arg p "$path" --arg u "$guest" '[.[] | select(.path == $p and .user == $u) | .name][0] // empty' <<<"$grants")
+	if [ -n "$have" ]; then
+		case $fresh in *$'\n'"$path"$'\n'*) ;; *) return 0 ;; esac
+		omp-box rm "$have" </dev/null >/dev/null
+		omp-box add "$path" --name "$have" --as "$guest" </dev/null >/dev/null
+	else
+		try=$want
+		while jq -e --arg n "$try" 'any(.[]; .name == $n)' <<<"$grants" >/dev/null; do
+			i=$((i + 1))
+			try=$want.$i
+		done
+		omp-box add "$path" --name "$try" --as "$guest" </dev/null >/dev/null
+	fi
+	grants=$(omp-box list --json </dev/null)
+}
+grant "$dir" "omp-bot.$tag"
+required_mounts=("$(map_path "$dir")")
+i=0
+while IFS= read -r path; do
+	[ -n "$path" ] || continue
+	i=$((i + 1))
+	grant "$path" "omp-bot.$tag.$i"
+	required_mounts+=("$(map_path "$path")")
+done <<<"$persist_paths"
+while IFS= read -r folder; do
+	[ -n "$folder" ] || continue
+	grant "$HOME/$folder" "omp-bot.$tag.work.$folder"
+	required_mounts+=("$(map_path "$HOME/$folder")")
+done <<<"$folders"
+
+if command -v secret >/dev/null && ! secret sync --bot "$name" </dev/null >&2; then
+	echo "omp-bot-box-exec: could not copy $name's allowed shared secrets into its store; it reads only its own" >&2
+fi
+
+fwd=()
+if [ "$interactive" = 1 ]; then
+	for k in $(compgen -e); do
+		case $k in
+		OMP_BOT_BOX_* | OMP_BOT_PERSIST*) ;;
+		OMP_BOT_* | OPTCHAT_* | PI_* | TERM | TERM_PROGRAM | TERM_PROGRAM_VERSION | COLORTERM | LANG | LC_*) fwd+=("$k") ;;
+		esac
+	done
+else
+	for k in LANG LC_ALL LC_CTYPE; do
+		if [ -n "${!k+x}" ]; then fwd+=("$k"); fi
+	done
+fi
+
+declare -A tops=()
+real() {
+	local v=$1 r
+	if [[ $v == /* && $v != /nix/store/* && -e $v ]] && r=$(readlink -f -- "$v") && [[ $r == /nix/store/* ]]; then v=$r; fi
+	printf '%s' "$v"
+}
+scan() {
+	local v t
+	v=$(real "$1")
+	if [[ $v == /nix/store/* ]]; then t=${v#/nix/store/}; tops[${t%%/*}]=1; fi
+}
+scan "$root"
+for a in "$@"; do scan "$a"; done
+for k in "${fwd[@]}"; do scan "${!k}"; done
+
+prelude='set -euo pipefail
+state=$1 dir=$2 cache=$3 root=$4 ext=$5 n_mounts=$6
+shift 6
+mounts=()
+for ((i = 0; i < n_mounts; i++)); do
+	mounts+=("$1")
+	shift
+done
+mkdir -p "$state/bots" "$cache/store"
+for m in "${mounts[@]}"; do
+	for _ in $(seq 120); do mountpoint -q "$m" && break; sleep 0.5; done
+	mountpoint -q "$m" || { echo "omp-bot-box-exec: $m is not shared into the box yet (omp-box list)" >&2; exit 1; }
+done
+case $root in /nix/store/*) ;; *) [ -e "$root" ] || { echo "omp-bot-box-exec: $root is not in the box; share it with omp-box add" >&2; exit 1; } ;; esac
+cat >"$state/bots.json.tmp"
+mv -f "$state/bots.json.tmp" "$state/bots.json"
+declare -A named=()
+if [ -n "$ext" ]; then
+	for link in "$ext"/*; do
+		if [ -L "$link" ]; then named[$(basename "$(readlink "$link")")]=$link; fi
+	done
+fi
+for t in "$@"; do
+	if [ -n "${named[$t]:-}" ]; then echo "named $t ${named[$t]}"
+	elif [ -e "/nix/store/$t" ]; then echo "store $t"
+	elif [ ! -e "$cache/store/$t" ]; then echo "copy $t"
+	fi
+done'
+
+roster_json='[]'
+if [ -r "$state/bots.json" ]; then
+	roster_json=$(jq -c --arg n "$name" 'map(if .name == $n then . else {name, tint, avatar} end)' "$state/bots.json")
+fi
+prelude_args=("$(map_path "$state")" "$(map_path "$dir")" "$(map_path "$cache")" "$root" "${OMP_BOT_BOX_EXT:-}" "${#required_mounts[@]}" "${required_mounts[@]}" "${!tops[@]}")
+prelude_q=
+for a in "${prelude_args[@]}"; do prelude_q+=" $(printf %q "$a")"; done
+
+declare -A instore=() named=()
+missing=()
+found=$("${ssh[@]}" -T -l "$guest" box "bash -c $(printf %q "$prelude") omp-bot-box-exec$prelude_q" <<<"$roster_json")
+while read -r kind t link; do
+	case $kind in store) instore[$t]=1 ;; named) named[$t]=$link ;; copy) missing+=("$t") ;; esac
+done <<<"$found"
+if [ ${#missing[@]} -gt 0 ]; then
+	sync='set -euo pipefail
+t=$(mktemp -d "$1/.in.XXXXXX")
+tar -xf - -C "$t"
+chmod -R u+w "$t"
+for x in "$t"/*; do [ -e "$1/${x##*/}" ] || mv "$x" "$1/"; done
+rm -rf "$t"'
+	tar -C /nix/store -cf - "${missing[@]}" | "${ssh[@]}" -T -l "$guest" box "bash -c $(printf %q "$sync") omp-bot-box-exec $(printf %q "$(map_path "$cache")/store")"
+fi
+
+map() {
+	local v t top
+	v=$(real "$1")
+	if [[ $v == /nix/store/* ]]; then
+		t=${v#/nix/store/}
+		top=${t%%/*}
+		if [ -n "${named[$top]:-}" ]; then v=${named[$top]}${t#"$top"}
+		elif [ -z "${instore[$top]:-}" ]; then v=$(map_path "$cache")/store/$t
+		fi
+	fi
+	printf '%s' "$v"
+}
+
+cwd=$(map_path "${bot_cwd:-$HOME}")
+mapped_dir=$(map_path "$dir")
+mapped_state=$(map_path "$state")
+tools=$(map "$root")/tools/$name/bin
+cmd="umask 000; { cd $(printf %q "$cwd") 2>/dev/null || { mkdir -p $(printf %q "$cwd") && cd $(printf %q "$cwd"); }; } && export PATH=$(printf %q "$tools:$(map "$root")/bin${OMP_BOT_BOX_PATH:+:$OMP_BOT_BOX_PATH}"):\"\$PATH\""
+exec_prefix="exec"
+if [ -n "$lock_name" ]; then
+	cmd+=" && if [ -d \"\$HOME/.omp/run\" ]; then _omp_lockdir=\"\$HOME/.omp/run/omp-locks\"; else _omp_lockdir=$(printf %q "$mapped_dir/locks"); fi && mkdir -p \"\$_omp_lockdir\""
+	exec_prefix+=" flock -n -E 75 \"\$_omp_lockdir/$(printf %q "$lock_name").lock\""
+fi
+if [ -n "$timeout_sec" ]; then
+	exec_prefix+=" timeout --kill-after=10s $(printf %q "$timeout_sec")"
+fi
+cmd+=" && $exec_prefix env"
+has_bot_name=0
+has_bot_state=0
+for k in "${fwd[@]}"; do
+	[ "$k" != OMP_BOT_NAME ] || has_bot_name=1
+	[ "$k" != OMP_BOT_STATE ] || has_bot_state=1
+	cmd+=" $(printf %q "$k=$(map_path "$(map "${!k}")")")"
+done
+[ "$has_bot_name" = 1 ] || cmd+=" $(printf %q "OMP_BOT_NAME=$name")"
+[ "$has_bot_state" = 1 ] || cmd+=" $(printf %q "OMP_BOT_STATE=$mapped_state")"
+for kv in "${extra_env[@]}"; do
+	cmd+=" $(printf %q "$kv")"
+done
+cmd+=" $(printf %q "OMP_SECRETS_DIR=$mapped_dir/secrets") OMP_BOT_BOXED=1"
+cmd+=" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory $(printf %q "GIT_CONFIG_VALUE_0=*")"
+for a in "$@"; do cmd+=" $(printf %q "$(map_path "$(map "$a")")")"; done
+
+tty=-T
+if [ "$interactive" = 1 ] && [ -t 0 ] && [ -t 1 ]; then tty=-t; fi
+exec "${ssh[@]}" "$tty" -l "$guest" box "$cmd"

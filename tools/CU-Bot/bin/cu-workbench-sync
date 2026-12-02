@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+import argparse
+import datetime
+import json
+import os
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))))
+VAULT_BIN = os.path.join(ROOT, "bin", "omp-vault")
+SOURCE_KEY = "cu-workbench-sync"
+
+
+def utc_now_iso():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_json_stdout(text):
+    stripped = text.strip()
+    if not stripped:
+        raise ValueError("cu sync produced empty stdout")
+    try:
+        return json.loads(stripped)
+    except json.JSONDecodeError:
+        idx = stripped.find("{")
+        if idx > 0:
+            return json.loads(stripped[idx:])
+        raise
+
+
+def format_run_body(result):
+    summary = result.get("summary") or {}
+    lines = [
+        f"Mode: {result.get('mode', 'sync')}",
+        f"Duration: {result.get('duration_ms', 0)}ms",
+        (
+            f"Matched: {summary.get('total_matched', 0)}, "
+            f"Cloned: {summary.get('cloned', 0)}, "
+            f"Synced: {summary.get('synced', 0)}, "
+            f"Skipped: {summary.get('skipped', 0)}, "
+            f"Failed: {summary.get('failed', 0)}"
+        ),
+    ]
+    repos = result.get("repos") or {}
+    pulled = []
+    failed = []
+    skipped = []
+    for name, info in sorted(repos.items()):
+        if not isinstance(info, dict):
+            continue
+        st = info.get("status")
+        commits = info.get("commits_pulled") or 0
+        if st == "synced" and commits > 0:
+            pulled.append(f"{name} (+{commits})")
+        elif st == "failed":
+            reason = info.get("reason") or info.get("error") or "unknown"
+            failed.append(f"{name} ({reason})")
+        elif st == "skipped":
+            reason = info.get("reason") or "skipped"
+            skipped.append(f"{name} ({reason})")
+    if pulled:
+        lines.append("Updated: " + ", ".join(pulled))
+    if failed:
+        lines.append("Failed: " + ", ".join(failed))
+    if skipped:
+        lines.append("Skipped: " + ", ".join(skipped))
+    warnings = result.get("warnings") or []
+    if warnings:
+        lines.append("Warnings: " + "; ".join(str(w) for w in warnings))
+    return "\n".join(lines)
+
+
+def format_repo_body(name, info):
+    lines = [
+        f"Repo: {name}",
+        f"Status: {info.get('status', '')}",
+        f"Branch: {info.get('branch', '')} (default: {info.get('default_branch', '')})",
+        f"SHA: {info.get('current_sha', '')}",
+    ]
+    if info.get("previous_sha") and info.get("previous_sha") != info.get("current_sha"):
+        lines.append(f"Previous SHA: {info['previous_sha']}")
+    if info.get("commits_pulled"):
+        lines.append(f"Commits pulled: {info['commits_pulled']}")
+    if info.get("upstream"):
+        lines.append(f"Upstream: {info['upstream']}")
+    if info.get("reason"):
+        lines.append(f"Reason: {info['reason']}")
+    if info.get("error"):
+        lines.append(f"Error: {info['error']}")
+    dirty = info.get("dirty_files") or []
+    if dirty:
+        lines.append("Dirty files: " + ", ".join(str(f) for f in dirty[:30]))
+    return "\n".join(lines)
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="cu-workbench-sync")
+    parser.add_argument("--bot", default=os.environ.get("OMP_BOT_NAME", "CU-Bot"))
+    parser.add_argument("--db", help="explicit vault.db path")
+    parser.add_argument("--cu-bin", default=os.environ.get("CU_WORKBENCH_BIN", os.path.expanduser("~/cu-workbench/cu")))
+    parser.add_argument("--filter")
+    parser.add_argument("--concurrency", type=int)
+    parser.add_argument("--status", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--skip-clone", action="store_true")
+    parser.add_argument("--stdout", action="store_true")
+    args = parser.parse_args()
+
+    cu_bin = os.path.expanduser(args.cu_bin)
+    if not os.path.isfile(cu_bin):
+        sys.stderr.write(f"cu-workbench-sync: cu binary not found at {cu_bin}\n")
+        sys.exit(1)
+
+    cmd = [cu_bin, "sync", "--format", "json"]
+    if args.filter:
+        cmd.extend(["--filter", args.filter])
+    if args.concurrency:
+        cmd.extend(["--concurrency", str(args.concurrency)])
+    if args.status:
+        cmd.append("--status")
+    if args.dry_run:
+        cmd.append("--dry-run")
+    if args.skip_clone:
+        cmd.append("--skip-clone")
+
+    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip()
+        sys.stderr.write(f"cu-workbench-sync: cu sync failed ({proc.returncode}): {err}\n")
+        sys.exit(proc.returncode)
+
+    try:
+        result = parse_json_stdout(proc.stdout)
+    except Exception as exc:
+        sys.stderr.write(f"cu-workbench-sync: failed to parse cu sync JSON: {exc}\n")
+        if proc.stderr.strip():
+            sys.stderr.write(proc.stderr.strip() + "\n")
+        sys.exit(1)
+
+    if not isinstance(result, dict):
+        sys.stderr.write("cu-workbench-sync: expected JSON object from cu sync\n")
+        sys.exit(1)
+
+    ts = str(result.get("timestamp") or utc_now_iso())
+    mode = str(result.get("mode") or "sync")
+    summary = result.get("summary") or {}
+
+    ndjson_records = [
+        {
+            "type": "item",
+            "source": "cu-workbench",
+            "kind": "sync_run",
+            "external_id": f"run:{ts}",
+            "ts": ts,
+            "container": "cu-workbench:sync",
+            "author": "cu-workbench",
+            "title": (
+                f"cu sync ({mode}): {summary.get('synced', 0)} synced, "
+                f"{summary.get('cloned', 0)} cloned, "
+                f"{summary.get('skipped', 0)} skipped, "
+                f"{summary.get('failed', 0)} failed"
+            ),
+            "body": format_run_body(result),
+            "raw_json": {
+                "schema_version": result.get("schema_version"),
+                "timestamp": ts,
+                "duration_ms": result.get("duration_ms"),
+                "mode": mode,
+                "config": result.get("config"),
+                "discovery": result.get("discovery"),
+                "summary": summary,
+                "by_status": result.get("by_status"),
+                "warnings": result.get("warnings"),
+            },
+        }
+    ]
+
+    repos = result.get("repos") or {}
+    for repo_name, info in sorted(repos.items()):
+        if not isinstance(info, dict):
+            continue
+        sha = str(info.get("current_sha") or "")
+        branch = str(info.get("branch") or "")
+        st = str(info.get("status") or "")
+        body = format_repo_body(repo_name, info)
+        ndjson_records.append(
+            {
+                "type": "item",
+                "source": "cu-workbench",
+                "kind": "repo_state",
+                "external_id": f"repo:{repo_name}",
+                "ts": ts,
+                "container": f"cu-workbench:repo:{repo_name}",
+                "author": "cu-workbench",
+                "title": f"{repo_name} [{branch}@{sha[:8]} {st}]",
+                "body": body,
+                "raw_json": {"repo": repo_name, **info},
+            }
+        )
+        commits_pulled = info.get("commits_pulled") or 0
+        if isinstance(commits_pulled, int) and commits_pulled > 0 and sha:
+            ndjson_records.append(
+                {
+                    "type": "item",
+                    "source": "cu-workbench",
+                    "kind": "repo_sync_event",
+                    "external_id": f"sync:{repo_name}:{sha}",
+                    "ts": ts,
+                    "container": f"cu-workbench:repo:{repo_name}",
+                    "author": "cu-workbench",
+                    "title": f"{repo_name} pulled +{commits_pulled} commits -> {sha[:8]}",
+                    "body": body,
+                    "raw_json": {"repo": repo_name, **info},
+                }
+            )
+
+    clones = result.get("clone_results") or {}
+    for repo_name, info in sorted(clones.items()):
+        if not isinstance(info, dict):
+            continue
+        ndjson_records.append(
+            {
+                "type": "item",
+                "source": "cu-workbench",
+                "kind": "repo_clone",
+                "external_id": f"clone:{repo_name}",
+                "ts": ts,
+                "container": f"cu-workbench:repo:{repo_name}",
+                "author": "cu-workbench",
+                "title": f"clone {repo_name}: {info.get('status', '')}",
+                "body": json.dumps(info, indent=2, ensure_ascii=False),
+                "raw_json": info,
+            }
+        )
+
+    ndjson_records.append(
+        {
+            "type": "cursor",
+            "source_key": SOURCE_KEY,
+            "cursor": {
+                "last_timestamp": ts,
+                "mode": mode,
+                "duration_ms": result.get("duration_ms"),
+                "summary": summary,
+            },
+        }
+    )
+
+    payload_text = "\n".join(json.dumps(rec, separators=(",", ":"), ensure_ascii=False) for rec in ndjson_records) + "\n"
+    if args.stdout:
+        sys.stdout.write(payload_text)
+        return
+
+    ingest_cmd = [VAULT_BIN, "ingest"]
+    if args.db:
+        ingest_cmd.extend(["--db", args.db])
+    else:
+        ingest_cmd.extend(["--bot", args.bot])
+    ingest_proc = subprocess.run(ingest_cmd, input=payload_text, capture_output=True, text=True, check=False)
+    if ingest_proc.returncode != 0:
+        sys.stderr.write(ingest_proc.stderr or f"cu-workbench-sync: omp-vault ingest failed ({ingest_proc.returncode})\n")
+        sys.exit(ingest_proc.returncode)
+    sys.stdout.write(ingest_proc.stdout)
+
+
+if __name__ == "__main__":
+    main()

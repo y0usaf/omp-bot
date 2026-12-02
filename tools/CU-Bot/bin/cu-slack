@@ -1,0 +1,378 @@
+#!/usr/bin/env python3
+import argparse
+import datetime
+import json
+import os
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))))
+VAULT_BIN = os.path.join(ROOT, "bin", "omp-vault")
+CRED_EXEC_BIN = os.path.join(ROOT, "bin", "omp-bot-cred-exec")
+SOURCE_KEY = "cu-slack"
+MAX_THREAD_CURSORS = 5000
+
+
+def ts_tuple(ts_str):
+    if not ts_str:
+        return (0, 0)
+    parts = str(ts_str).split(".", 1)
+    try:
+        sec = int(parts[0])
+        frac = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+        return (sec, frac)
+    except ValueError:
+        return (0, 0)
+
+
+def slack_ts_to_iso(ts_str):
+    sec, frac = ts_tuple(ts_str)
+    if sec <= 0:
+        return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    dt = datetime.datetime.fromtimestamp(sec, tz=datetime.timezone.utc)
+    return dt.strftime(f"%Y-%m-%dT%H:%M:%S.{frac:06d}Z")
+
+
+def slack_env():
+    env = os.environ.copy()
+    env["AGENT_SLACK_SAFE_MODE"] = "1"
+    cred_home = env.get("OMP_CRED_HOME")
+    if cred_home and os.path.isdir(os.path.join(cred_home, ".config", "agent-slack")):
+        env["HOME"] = cred_home
+    return env
+
+
+def run_agent_slack(args_list):
+    bin_path = os.environ.get("AGENT_SLACK_BIN", "agent-slack")
+    proc = subprocess.run(
+        [bin_path, *args_list],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        env=slack_env(),
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip()
+        raise RuntimeError(f"agent-slack {' '.join(args_list[:3])} failed ({proc.returncode}): {err}")
+    text = proc.stdout.strip()
+    if not text:
+        return {}
+    return json.loads(text)
+
+
+def load_config(bot):
+    state = os.environ.get("OMP_BOT_STATE")
+    if not state:
+        xdg = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+        state = os.path.join(xdg, "omp-bot")
+    cfg_path = os.path.join(state, "bots", bot, "connectors", "cu-slack.json")
+    if not os.path.isfile(cfg_path):
+        return {}
+    with open(cfg_path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    return data if isinstance(data, dict) else {}
+
+
+def read_cursor(bot, db_path):
+    cmd = [VAULT_BIN, "cursors", "--key", SOURCE_KEY]
+    if db_path:
+        cmd.extend(["--db", db_path])
+    elif bot:
+        cmd.extend(["--bot", bot])
+    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        return {"channels": {}, "threads": {}}
+    raw = proc.stdout.strip()
+    if not raw or raw == "null":
+        return {"channels": {}, "threads": {}}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {"channels": {}, "threads": {}}
+    if not isinstance(parsed, dict):
+        return {"channels": {}, "threads": {}}
+    channels = parsed.get("channels") if isinstance(parsed.get("channels"), dict) else {}
+    threads = parsed.get("threads") if isinstance(parsed.get("threads"), dict) else {}
+    return {"channels": dict(channels), "threads": dict(threads)}
+
+
+def discover_channels(workspace, via_counts, max_channels):
+    def fetch_mode(use_counts):
+        channels = []
+        cursor = None
+        while len(channels) < max_channels:
+            cmd = ["channel", "list", "--limit", "100"]
+            if workspace:
+                cmd.extend(["--workspace", workspace])
+            if use_counts:
+                cmd.append("--via-counts")
+            elif cursor:
+                cmd.extend(["--cursor", cursor])
+            payload = run_agent_slack(cmd)
+            page = payload.get("channels") if isinstance(payload, dict) else None
+            if not isinstance(page, list):
+                break
+            for ch in page:
+                if isinstance(ch, dict) and isinstance(ch.get("id"), str) and ch["id"]:
+                    channels.append(ch)
+                    if len(channels) >= max_channels:
+                        break
+            next_c = payload.get("next_cursor") if isinstance(payload, dict) else None
+            if use_counts or not next_c:
+                break
+            cursor = next_c
+        return channels
+
+    if via_counts:
+        return fetch_mode(True)
+    try:
+        return fetch_mode(False)
+    except RuntimeError:
+        return fetch_mode(True)
+
+
+def build_user_map(referenced_users):
+    out = {}
+    if isinstance(referenced_users, dict):
+        for uid, info in referenced_users.items():
+            if isinstance(info, dict):
+                label = info.get("display_name") or info.get("real_name") or info.get("name") or uid
+                out[uid] = str(label)
+            elif isinstance(info, str):
+                out[uid] = info
+    elif isinstance(referenced_users, list):
+        for info in referenced_users:
+            if isinstance(info, dict) and info.get("id"):
+                uid = str(info["id"])
+                label = info.get("display_name") or info.get("real_name") or info.get("name") or uid
+                out[uid] = str(label)
+    return out
+
+
+def format_author(msg, user_map):
+    author = msg.get("author")
+    if isinstance(author, dict):
+        uid = author.get("user_id")
+        bid = author.get("bot_id")
+        if uid:
+            return user_map.get(str(uid), str(uid))
+        if bid:
+            return str(bid)
+    elif isinstance(author, str) and author:
+        return user_map.get(author, author)
+    uid = msg.get("user")
+    if uid:
+        return user_map.get(str(uid), str(uid))
+    return str(msg.get("bot_id") or "")
+
+
+def format_body(msg):
+    parts = []
+    content = msg.get("content") or msg.get("text") or ""
+    if content:
+        parts.append(str(content))
+    files = msg.get("files")
+    if isinstance(files, list) and files:
+        names = [str(f.get("name") or f.get("path") or "") for f in files if isinstance(f, dict)]
+        names = [n for n in names if n]
+        if names:
+            parts.append("files: " + ", ".join(names))
+    return "\n".join(parts)
+
+
+def make_item(ch_id, ch_name, msg, user_map, thread_ts=None, is_reply=False):
+    msg_ts = str(msg.get("ts") or "")
+    eff_thread = thread_ts or msg.get("thread_ts")
+    container = f"slack:{ch_id}:{eff_thread}" if eff_thread else f"slack:{ch_id}"
+    kind = "thread_reply" if (is_reply and eff_thread and msg_ts != eff_thread) else "message"
+    raw = dict(msg)
+    raw["channel_id"] = ch_id
+    if ch_name:
+        raw["channel_name"] = ch_name
+    if eff_thread:
+        raw["thread_ts"] = eff_thread
+    return {
+        "type": "item",
+        "source": "slack",
+        "kind": kind,
+        "external_id": f"{ch_id}:{msg_ts}",
+        "ts": slack_ts_to_iso(msg_ts),
+        "container": container,
+        "author": format_author(msg, user_map),
+        "title": f"#{ch_name}" if ch_name else ch_id,
+        "body": format_body(msg),
+        "raw_json": raw,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="cu-slack")
+    parser.add_argument("--bot", default=os.environ.get("OMP_BOT_NAME", "CU-Bot"))
+    parser.add_argument("--db", help="explicit vault.db path")
+    parser.add_argument("--workspace", help="workspace URL or selector")
+    parser.add_argument("--channels", help="comma-separated channel IDs or names")
+    parser.add_argument("--limit", type=int, default=200)
+    parser.add_argument("--lookback-days", type=int, default=7)
+    parser.add_argument("--max-channels", type=int, default=100)
+    parser.add_argument("--via-counts", action="store_true")
+    parser.add_argument("--stdout", action="store_true")
+    parser.add_argument("--no-cred-wrap", action="store_true")
+    args = parser.parse_args()
+
+    if not args.no_cred_wrap and os.environ.get("OMP_SECRETS_DIR") and os.environ.get("OMP_CRED_ACTIVE") != "1":
+        os.execv(CRED_EXEC_BIN, [CRED_EXEC_BIN, "--need", "slack", "--bot", args.bot, "--", sys.executable, os.path.realpath(__file__), *sys.argv[1:]])
+
+    cfg = load_config(args.bot)
+    workspace = args.workspace or os.environ.get("CU_SLACK_WORKSPACE") or cfg.get("workspace")
+    via_counts = args.via_counts or bool(cfg.get("via_counts", False))
+    limit = int(cfg.get("limit", args.limit))
+    lookback_days = int(cfg.get("lookback_days", args.lookback_days))
+    max_channels = int(cfg.get("max_channels", args.max_channels))
+
+    explicit = args.channels or os.environ.get("CU_SLACK_CHANNELS")
+    if explicit:
+        channels = [{"id": c.strip(), "name": c.strip().lstrip("#")} for c in explicit.split(",") if c.strip()]
+    elif isinstance(cfg.get("channels"), list) and cfg["channels"]:
+        channels = [
+            c if isinstance(c, dict) else {"id": str(c), "name": str(c).lstrip("#")}
+            for c in cfg["channels"]
+        ]
+    else:
+        channels = discover_channels(workspace, via_counts, max_channels)
+
+    cursor_map = read_cursor(args.bot, args.db)
+    ch_cursors = dict(cursor_map["channels"])
+    th_cursors = dict(cursor_map["threads"])
+    default_oldest = f"{max(0, int(time.time()) - lookback_days * 86400)}.000000"
+
+    ndjson_records = []
+    seen_ext = set()
+
+    for ch in channels:
+        ch_id = str(ch.get("id") or "")
+        if not ch_id:
+            continue
+        ch_name = str(ch.get("name") or ch_id)
+        prev_ch_ts = ch_cursors.get(ch_id)
+        oldest = prev_ch_ts or default_oldest
+
+        cmd = [
+            "message",
+            "list",
+            ch_id,
+            "--limit",
+            str(limit),
+            "--oldest",
+            oldest,
+            "--max-body-chars",
+            "-1",
+            "--include-reactions",
+            "--resolve-users",
+        ]
+        if workspace:
+            cmd.extend(["--workspace", workspace])
+
+        payload = run_agent_slack(cmd)
+        resolved_cid = str(payload.get("channel_id") or ch_id) if isinstance(payload, dict) else ch_id
+        messages = payload.get("messages") if isinstance(payload, dict) else []
+        if not isinstance(messages, list):
+            messages = []
+        user_map = build_user_map(payload.get("referenced_users") if isinstance(payload, dict) else None)
+
+        max_ch_ts = prev_ch_ts or ""
+        thread_roots = set()
+
+        for msg in messages:
+            if not isinstance(msg, dict) or not msg.get("ts"):
+                continue
+            mts = str(msg["ts"])
+            if ts_tuple(mts) > ts_tuple(max_ch_ts):
+                max_ch_ts = mts
+            if prev_ch_ts and ts_tuple(mts) <= ts_tuple(prev_ch_ts):
+                if msg.get("thread_ts"):
+                    thread_roots.add(str(msg["thread_ts"]))
+                continue
+            item = make_item(resolved_cid, ch_name, msg, user_map, is_reply=False)
+            if item["external_id"] not in seen_ext:
+                seen_ext.add(item["external_id"])
+                ndjson_records.append(item)
+            if msg.get("thread_ts"):
+                thread_roots.add(str(msg["thread_ts"]))
+
+        if max_ch_ts:
+            ch_cursors[resolved_cid] = max_ch_ts
+            if ch_id != resolved_cid:
+                ch_cursors[ch_id] = max_ch_ts
+
+        for root_ts in sorted(thread_roots, key=ts_tuple):
+            th_key = f"{resolved_cid}:{root_ts}"
+            prev_th_ts = th_cursors.get(th_key, "")
+            tcmd = [
+                "message",
+                "list",
+                resolved_cid,
+                "--thread-ts",
+                root_ts,
+                "--max-body-chars",
+                "-1",
+                "--include-reactions",
+                "--resolve-users",
+            ]
+            if workspace:
+                tcmd.extend(["--workspace", workspace])
+            tpayload = run_agent_slack(tcmd)
+            tmsgs = tpayload.get("messages") if isinstance(tpayload, dict) else []
+            if not isinstance(tmsgs, list):
+                tmsgs = []
+            tusers = build_user_map(tpayload.get("referenced_users") if isinstance(tpayload, dict) else None)
+            merged_users = {**user_map, **tusers}
+
+            max_th_ts = prev_th_ts
+            for tmsg in tmsgs:
+                if not isinstance(tmsg, dict) or not tmsg.get("ts"):
+                    continue
+                tts = str(tmsg["ts"])
+                if ts_tuple(tts) > ts_tuple(max_th_ts):
+                    max_th_ts = tts
+                if prev_th_ts and ts_tuple(tts) <= ts_tuple(prev_th_ts):
+                    continue
+                item = make_item(resolved_cid, ch_name, tmsg, merged_users, thread_ts=root_ts, is_reply=True)
+                if item["external_id"] not in seen_ext:
+                    seen_ext.add(item["external_id"])
+                    ndjson_records.append(item)
+            if max_th_ts:
+                th_cursors[th_key] = max_th_ts
+
+    if len(th_cursors) > MAX_THREAD_CURSORS:
+        ordered = sorted(th_cursors.items(), key=lambda kv: ts_tuple(kv[1]), reverse=True)
+        th_cursors = dict(ordered[:MAX_THREAD_CURSORS])
+
+    ndjson_records.append(
+        {
+            "type": "cursor",
+            "source_key": SOURCE_KEY,
+            "cursor": {"channels": ch_cursors, "threads": th_cursors},
+        }
+    )
+
+    payload_text = "\n".join(json.dumps(rec, separators=(",", ":"), ensure_ascii=False) for rec in ndjson_records) + "\n"
+    if args.stdout:
+        sys.stdout.write(payload_text)
+        return
+
+    ingest_cmd = [VAULT_BIN, "ingest"]
+    if args.db:
+        ingest_cmd.extend(["--db", args.db])
+    else:
+        ingest_cmd.extend(["--bot", args.bot])
+    proc = subprocess.run(ingest_cmd, input=payload_text, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stderr or f"cu-slack: omp-vault ingest failed ({proc.returncode})\n")
+        sys.exit(proc.returncode)
+    sys.stdout.write(proc.stdout)
+
+
+if __name__ == "__main__":
+    main()

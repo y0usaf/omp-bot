@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "jobs": [
+    {
+      "name": "cu-slack",
+      "bot": "CU-Bot",
+      "interval_sec": 300,
+      "timeout_sec": 180,
+      "lock": "cu-slack",
+      "enabled": true,
+      "command": ["cu-slack"],
+      "env": {}
+    },
+    {
+      "name": "cu-calendar",
+      "bot": "CU-Bot",
+      "interval_sec": 900,
+      "timeout_sec": 180,
+      "lock": "cu-calendar",
+      "enabled": true,
+      "command": ["cu-calendar"],
+      "env": {}
+    },
+    {
+      "name": "cu-workbench-sync",
+      "bot": "CU-Bot",
+      "interval_sec": 1800,
+      "timeout_sec": 600,
+      "lock": "cu-workbench-sync",
+      "enabled": true,
+      "command": ["cu-workbench-sync"],
+      "env": {}
+    }
+  ]
+}
