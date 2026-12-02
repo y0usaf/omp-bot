@@ -977,5 +977,104 @@ class SpecDeltaEdgeTests(unittest.TestCase):
         self.assertEqual([mention["seq"] for mention in pull["mentions"]], [posted["seq"]])
 
 
+class RequestValidationTests(unittest.TestCase):
+    def setUp(self):
+        self.h = Harness()
+
+    def tearDown(self):
+        self.h.close()
+
+    def test_post_rejects_client_supplied_chain_and_hop(self):
+        for extra in ({"chain": mint_ulid()}, {"hop": 0}, {"chain": mint_ulid(), "hop": 3}):
+            denied = self.h.post("Alpha", topic="t/derived", body="hi", **extra)
+            self.assertFalse(denied["ok"], extra)
+            self.assertEqual(denied["error"], "bad_request")
+            self.assertEqual(denied["detail"], "chain and hop are server derived")
+        self.assertEqual(self.h.read("Alpha", topic="t/derived")["posts"], [])
+        stored = self.h.post("Alpha", topic="t/derived", body="hi")
+        self.assertTrue(stored["ok"])
+        self.assertEqual(len(self.h.read("Alpha", topic="t/derived")["posts"]), 1)
+        rooted = self.h.post("Alpha", topic="t/derived", body="root", root=True)
+        self.assertTrue(rooted["ok"])
+        self.assertTrue(valid_ulid(rooted["chain"]))
+        self.assertNotEqual(rooted["chain"], stored["chain"])
+
+    def test_post_rejects_non_boolean_root(self):
+        denied = self.h.post("Alpha", topic="t/root", body="hi", root=1)
+        self.assertFalse(denied["ok"])
+        self.assertEqual(denied["detail"], "root must be a boolean")
+        self.assertTrue(self.h.post("Alpha", topic="t/root", body="hi", root=True)["ok"])
+        self.assertEqual(len(self.h.read("Alpha", topic="t/root")["posts"]), 1)
+
+    def test_release_requires_the_matching_epoch(self):
+        hid = mint_ulid()
+        other = mint_ulid()
+        unit = "t/fence:epoch"
+        held = self.h.claim("Alpha", unit=unit, holder_id=hid, ttl_ms=600000)
+        self.assertEqual(held["epoch"], 1)
+
+        for bad in ({}, {"epoch": 0}, {"epoch": -1}, {"epoch": 2}):
+            denied = self.h.release("Alpha", unit=unit, holder_id=hid, **bad)
+            self.assertTrue(denied["ok"], bad)
+            self.assertFalse(denied["released"], bad)
+            self.assertEqual(denied["reason"], "stale", bad)
+            self.assertEqual(denied["epoch"], 1, bad)
+            self.assertEqual(denied["holder"], "Alpha", bad)
+
+        still = self.h.claim("Bravo", unit=unit, holder_id=other, ttl_ms=1000)
+        self.assertFalse(still["acquired"])
+        self.assertEqual(still["reason"], "held")
+
+        for bad in ({"epoch": "1"}, {"epoch": True}, {"epoch": 1.0}):
+            denied = self.h.release("Alpha", unit=unit, holder_id=hid, **bad)
+            self.assertFalse(denied["ok"], bad)
+            self.assertEqual(denied["error"], "bad_request", bad)
+            self.assertEqual(denied["detail"], "epoch must be an integer", bad)
+
+        released = self.h.release("Alpha", unit=unit, holder_id=hid, epoch=1)
+        self.assertTrue(released["released"])
+        self.assertEqual(released["epoch"], 2)
+        taken = self.h.claim("Bravo", unit=unit, holder_id=other, ttl_ms=1000)
+        self.assertTrue(taken["acquired"])
+        self.assertEqual(taken["epoch"], 3)
+
+    def test_release_rejects_non_boolean_done(self):
+        hid = mint_ulid()
+        unit = "t/fence:doneflag"
+        self.h.claim("Alpha", unit=unit, holder_id=hid, ttl_ms=600000)
+        for bad in (1, 0, "true"):
+            denied = self.h.release("Alpha", unit=unit, holder_id=hid, epoch=1, done=bad)
+            self.assertFalse(denied["ok"], bad)
+            self.assertEqual(denied["error"], "bad_request", bad)
+            self.assertEqual(denied["detail"], "done must be a boolean", bad)
+        entry = self.h.read("Alpha", claims=True, topic="t/fence")["claims"][0]
+        self.assertEqual(entry["epoch"], 1)
+        self.assertEqual(entry["done"], 0)
+        self.assertTrue(entry["mine"])
+        self.assertTrue(self.h.release("Alpha", unit=unit, holder_id=hid, epoch=1, done=True)["released"])
+
+    def test_claim_rejects_non_integer_epoch_and_non_boolean_reopen(self):
+        hid = mint_ulid()
+        unit = "t/fence:claimtypes"
+        denied = self.h.claim("Alpha", unit=unit, holder_id=hid, epoch="1", ttl_ms=1000)
+        self.assertFalse(denied["ok"])
+        self.assertEqual(denied["detail"], "epoch must be an integer")
+        denied = self.h.claim("Alpha", unit=unit, holder_id=hid, reopen=1, ttl_ms=1000)
+        self.assertFalse(denied["ok"])
+        self.assertEqual(denied["detail"], "reopen must be a boolean")
+        self.assertEqual(self.h.read("Alpha", claims=True, topic="t/fence")["claims"], [])
+        cursor = self.h.read("Alpha", after_seq="5")
+        self.assertFalse(cursor["ok"])
+        self.assertEqual(cursor["detail"], "seq must be an integer")
+
+    def test_lone_surrogate_token_is_rejected_without_killing_the_daemon(self):
+        for token in ("\ud800", "bad\udfff"):
+            answer = self.h.raw({"v": 1, "token": token, "op": "read"})
+            self.assertEqual(answer, {"ok": False, "error": "unauthorized"})
+        connected = self.h.read("Alpha")
+        self.assertTrue(connected["ok"])
+        self.assertTrue(self.h.post("Alpha", topic="t/surrogate", body="ok")["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()

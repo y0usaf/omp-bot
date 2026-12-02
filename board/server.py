@@ -132,13 +132,15 @@ def _holder(value):
 
 def _request(op, req):
     if op == "post":
+        if "chain" in req or "hop" in req:
+            raise db.BoardError("bad_request", "chain and hop are server derived")
         return {
             "topic": req.get("topic"),
             "body": req.get("body"),
             "to": req.get("to"),
             "reply_to": req.get("reply_to") or "",
             "id": req.get("id") or "",
-            "root": _flag(req, "root"),
+            "root": req.get("root"),
         }
     if op == "read":
         claims = _flag(req, "claims")
@@ -147,7 +149,7 @@ def _request(op, req):
             if key in req:
                 out[key] = req[key]
         if "after_seq" in req:
-            out["after_seq"] = _bounded(req["after_seq"], 0, MAX_INT, 0)
+            out["after_seq"] = _bounded(_seq(req["after_seq"]), 0, MAX_INT, 0)
         if claims:
             out["limit"] = _bounded(req.get("limit"), 1, db.CLAIM_LIMIT_MAX, db.CLAIM_LIMIT_MAX)
         else:
@@ -160,9 +162,9 @@ def _request(op, req):
             "unit": req.get("unit"),
             "topic": req.get("topic"),
             "holder_id": req["holder_id"],
-            "epoch": _bounded(req.get("epoch"), 0, MAX_INT, 0),
+            "epoch": req.get("epoch"),
             "ttl_ms": _bounded(req.get("ttl_ms"), db.TTL_MIN, db.TTL_MAX, db.TTL_DEFAULT),
-            "reopen": _flag(req, "reopen"),
+            "reopen": req.get("reopen"),
         }
     if op == "release":
         _holder(req.get("holder_id"))
@@ -170,8 +172,8 @@ def _request(op, req):
             "unit": req.get("unit"),
             "topic": req.get("topic"),
             "holder_id": req["holder_id"],
-            "epoch": _bounded(req.get("epoch"), 1, MAX_INT, 1),
-            "done": _flag(req, "done"),
+            "epoch": req.get("epoch"),
+            "done": req.get("done"),
         }
     if op == "wake":
         action = req.get("action") or "pull"
@@ -224,7 +226,11 @@ class Server:
     def _authenticate(self, token):
         if not isinstance(token, str) or not token:
             return None
-        digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        try:
+            raw = token.encode("utf-8")
+        except UnicodeEncodeError:
+            return None
+        digest = hashlib.sha256(raw).hexdigest()
         for entry in self._identities:
             if hmac.compare_digest(entry["sha256"], digest):
                 return entry
@@ -306,7 +312,8 @@ class Server:
         ident = self._authenticate(token)
         if ident is None:
             if isinstance(token, str) and token:
-                log(f"unauthorized token sha256:{hashlib.sha256(token.encode()).hexdigest()[:8]}")
+                digest = hashlib.sha256(token.encode("utf-8", "replace")).hexdigest()
+                log(f"unauthorized token sha256:{digest[:8]}")
             return {"ok": False, "error": "unauthorized"}, True
         if req.get("v") != 1:
             return {"ok": False, "error": "bad_request"}, False
