@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import socket
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from board import db, server
+
+
+def runtime_dir():
+    return os.environ.get("XDG_RUNTIME_DIR") or os.path.expanduser("~/.cache")
+
+
+def state_dir():
+    return os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+
+
+def config_dir():
+    return os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+
+
+def default_sock():
+    return os.path.join(runtime_dir(), "omp-board", "board.sock")
+
+
+def default_config():
+    return os.path.join(config_dir(), "omp-board", "config.json")
+
+
+def default_db():
+    return os.path.join(state_dir(), "omp-board", "board.db")
+
+
+def load_json(path):
+    with open(path, "r", encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def load_config(path, directory=""):
+    if path and os.path.isfile(path):
+        config = server.load_config(path)
+    else:
+        config = {}
+    bots_path = os.path.join(directory, "bots.json") if directory else ""
+    if bots_path and os.path.isfile(bots_path):
+        data = load_json(bots_path)
+        bots = data.get("bots") if isinstance(data, dict) else data
+        if isinstance(bots, list):
+            known = list(config.get("bots") or [])
+            known.extend(bots)
+            config["bots"] = known
+    return config
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="omp-boardd")
+    parser.add_argument("--dir", default=os.environ.get("OMP_BOARD_DIR") or "")
+    parser.add_argument("--config", default="")
+    parser.add_argument("--sock", default="")
+    parser.add_argument("--socket", default=os.environ.get("OMP_BOARD_SOCKET") or "")
+    parser.add_argument("--tcp", default=os.environ.get("OMP_BOARD_TCP") or "")
+    parser.add_argument("--port", type=int, default=None)
+    parser.add_argument("--db", default="")
+    parser.add_argument("--host", default="")
+    args = parser.parse_args(argv)
+
+    directory = args.dir or ""
+    config_path = (
+        args.config
+        or os.environ.get("OMP_BOARD_CONFIG")
+        or (os.path.join(directory, "tokens.json") if directory else default_config())
+    )
+    try:
+        config = load_config(config_path, directory)
+        identities = server.build_identities(config)
+    except (OSError, ValueError) as exc:
+        server.log(f"config error: {exc}")
+        return 2
+    if not identities:
+        server.log(f"warning: no tokens configured in {config_path}")
+
+    path = (
+        args.db
+        or config.get("db")
+        or (os.path.join(directory, "board.db") if directory else default_db())
+    )
+    sock_path = (
+        args.sock
+        or args.socket
+        or os.environ.get("OMP_BOARD_SOCK")
+        or (os.path.join(directory, "board.sock") if directory else default_sock())
+    )
+    tcp = args.tcp
+    if not tcp and args.port is not None:
+        tcp = "127.0.0.1:%d" % args.port
+    host = args.host or config.get("host") or socket.gethostname()
+    board = db.Board(
+        path,
+        host,
+        bots=server.bot_names(config, identities),
+        hops=int(config.get("hops") or db.HOPS_DEFAULT),
+        wake_budget=int(config.get("wake_budget") or db.WAKE_BUDGET_DEFAULT),
+        hop_window_ms=int(config.get("hop_window_ms") or db.HOP_WINDOW_MS),
+        max_body_bytes=int(config.get("max_body_bytes") or db.MAX_BODY_BYTES),
+        post_rate=config.get("post_rate"),
+        bot_read=server.bot_read_acls(identities),
+    )
+    service = server.Server(
+        board,
+        identities,
+        sock_path=sock_path or None,
+        tcp=tcp,
+        max_line_bytes=int(config.get("max_line_bytes") or server.MAX_LINE_BYTES),
+        idle_timeout=float(config.get("idle_timeout_sec") or server.IDLE_TIMEOUT),
+        max_conns_per_token=int(
+            config.get("max_conns_per_token") or server.MAX_CONNS_PER_TOKEN
+        ),
+        config_path=config_path,
+    )
+    return service.run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

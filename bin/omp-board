@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import socket
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from board import ulid
+
+
+def load_token():
+    token = os.environ.get("OMP_BOARD_TOKEN")
+    if token:
+        return token.strip()
+    path = os.environ.get("OMP_BOARD_TOKEN_FILE")
+    if not path:
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+        path = os.path.join(base, "omp-board", "token")
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            token = handle.read().strip()
+    except OSError as exc:
+        raise SystemExit(f"omp-board: cannot read token {path}: {exc.strerror}")
+    if not token:
+        raise SystemExit(f"omp-board: empty token {path}")
+    return token
+
+
+def connect_unix(path):
+    last = None
+    for _ in range(3):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.connect(path)
+            return sock
+        except ConnectionRefusedError as exc:
+            sock.close()
+            last = exc
+            time.sleep(0.05)
+        except OSError as exc:
+            sock.close()
+            raise SystemExit(f"omp-board: cannot connect to {path}: {exc}")
+    raise SystemExit(f"omp-board: cannot connect to {path}: {last}")
+
+
+def connect():
+    path = os.environ.get("OMP_BOARD_SOCK") or ""
+    tcp = os.environ.get("OMP_BOARD_TCP") or ""
+    if path:
+        return connect_unix(path)
+    if tcp:
+        host, _, port = tcp.rpartition(":")
+        try:
+            return socket.create_connection((host or "127.0.0.1", int(port)), timeout=30)
+        except OSError as exc:
+            raise SystemExit(f"omp-board: cannot connect to {tcp}: {exc}")
+    raise SystemExit("omp-board: set OMP_BOARD_SOCK or OMP_BOARD_TCP")
+
+
+def request(payload):
+    body = {"v": 1, "token": load_token()}
+    body.update(payload)
+    data = (json.dumps(body, ensure_ascii=False) + "\n").encode("utf-8")
+    sock = connect()
+    try:
+        sock.settimeout(60)
+        sock.sendall(data)
+        buffer = b""
+        while b"\n" not in buffer:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            buffer += chunk
+            if len(buffer) > 8388608:
+                raise SystemExit("omp-board: response too large")
+    finally:
+        sock.close()
+    line = buffer.split(b"\n", 1)[0]
+    if not line:
+        raise SystemExit("omp-board: empty response")
+    return json.loads(line.decode("utf-8"))
+
+
+def read_body(args):
+    if args.body_file:
+        if args.body_file == "-":
+            return sys.stdin.read()
+        with open(args.body_file, "r", encoding="utf-8") as handle:
+            return handle.read()
+    if args.body is not None:
+        return args.body
+    if not sys.stdin.isatty():
+        return sys.stdin.read()
+    return ""
+
+
+def cmd_post(args):
+    payload = {"op": "post", "topic": args.topic, "body": read_body(args)}
+    if args.to:
+        payload["to"] = args.to
+    if args.reply_to:
+        payload["reply_to"] = args.reply_to
+    if args.id:
+        payload["id"] = args.id
+    if args.root:
+        payload["root"] = True
+    return request(payload)
+
+
+def cmd_read(args):
+    payload = {"op": "read"}
+    if args.claims:
+        payload["claims"] = True
+    if args.topic:
+        payload["topic"] = args.topic
+    if args.q is not None:
+        payload["q"] = args.q
+    if args.id:
+        payload["id"] = args.id
+    if args.after_seq is not None:
+        payload["after_seq"] = args.after_seq
+    if args.limit is not None:
+        payload["limit"] = args.limit
+    if args.max_bytes is not None:
+        payload["max_bytes"] = args.max_bytes
+    return request(payload)
+
+
+def cmd_claim(args):
+    holder_id = args.holder_id or ulid.Mint().mint()
+    if not args.holder_id:
+        sys.stderr.write(f"omp-board: holder_id={holder_id}\n")
+    payload = {
+        "op": "claim",
+        "unit": args.unit,
+        "holder_id": holder_id,
+    }
+    if args.topic:
+        payload["topic"] = args.topic
+    if args.ttl_ms is not None:
+        payload["ttl_ms"] = args.ttl_ms
+    if args.epoch is not None:
+        payload["epoch"] = args.epoch
+    if args.reopen:
+        payload["reopen"] = True
+    return request(payload)
+
+
+def cmd_release(args):
+    payload = {
+        "op": "release",
+        "unit": args.unit,
+        "holder_id": args.holder_id,
+    }
+    if args.topic:
+        payload["topic"] = args.topic
+    if args.epoch is not None:
+        payload["epoch"] = args.epoch
+    if args.done:
+        payload["done"] = True
+    return request(payload)
+
+
+def cmd_wake_pull(args):
+    payload = {"op": "wake", "action": "pull"}
+    if args.limit is not None:
+        payload["limit"] = args.limit
+    return request(payload)
+
+
+def cmd_wake_ack(args):
+    payload = {"op": "wake", "action": "ack"}
+    if args.seq:
+        payload["seqs"] = args.seq
+    if args.through is not None:
+        payload["through"] = args.through
+    return request(payload)
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="omp-board")
+    subs = parser.add_subparsers(dest="command", required=True)
+
+    post = subs.add_parser("post")
+    post.add_argument("--topic", required=True)
+    post.add_argument("--body", default=None)
+    post.add_argument("--body-file", default="")
+    post.add_argument("--to", action="append", default=[])
+    post.add_argument("--reply-to", default="")
+    post.add_argument("--id", default="")
+    post.add_argument("--root", action="store_true")
+    post.set_defaults(func=cmd_post)
+
+    read = subs.add_parser("read")
+    read.add_argument("--topic", default="")
+    read.add_argument("--q", default=None)
+    read.add_argument("--id", default="")
+    read.add_argument("--after-seq", type=int, default=None)
+    read.add_argument("--limit", type=int, default=None)
+    read.add_argument("--max-bytes", type=int, default=None)
+    read.add_argument("--claims", action="store_true")
+    read.set_defaults(func=cmd_read)
+
+    claim = subs.add_parser("claim")
+    claim.add_argument("--unit", required=True)
+    claim.add_argument("--topic", default="")
+    claim.add_argument("--holder-id", default="")
+    claim.add_argument("--ttl-ms", type=int, default=None)
+    claim.add_argument("--epoch", type=int, default=None)
+    claim.add_argument("--reopen", action="store_true")
+    claim.set_defaults(func=cmd_claim)
+
+    release = subs.add_parser("release")
+    release.add_argument("--unit", required=True)
+    release.add_argument("--topic", default="")
+    release.add_argument("--holder-id", required=True)
+    release.add_argument("--epoch", type=int, default=None)
+    release.add_argument("--done", action="store_true")
+    release.set_defaults(func=cmd_release)
+
+    pull = subs.add_parser("wake-pull")
+    pull.add_argument("--limit", type=int, default=None)
+    pull.set_defaults(func=cmd_wake_pull)
+
+    ack = subs.add_parser("wake-ack")
+    ack.add_argument("--seq", type=int, action="append", default=[])
+    ack.add_argument("--through", type=int, default=None)
+    ack.set_defaults(func=cmd_wake_ack)
+
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    try:
+        response = args.func(args)
+    except (SystemExit, KeyboardInterrupt):
+        raise
+    except OSError as exc:
+        raise SystemExit(f"omp-board: {exc}")
+    print(json.dumps(response, indent=2, ensure_ascii=False))
+    return 0 if response.get("ok") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

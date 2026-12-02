@@ -1,0 +1,826 @@
+import json
+import os
+import secrets
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DAEMON = os.environ.get("OMP_BOARD_DAEMON") or os.path.join(ROOT, "bin", "omp-boardd")
+CMD_PREFIX = [DAEMON] if os.environ.get("OMP_BOARD_DAEMON") else [sys.executable, DAEMON]
+
+ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+NAMES = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel", "Zulu", "Yankee"]
+CLAIM_KEYS = {"topic", "unit", "holder", "epoch", "lease_until", "done", "mine"}
+
+_MS = 0
+_RAND = 0
+
+
+def encode_ulid(ms, rand):
+    chars = []
+    for _ in range(16):
+        chars.append(ALPHABET[rand & 31])
+        rand >>= 5
+    for _ in range(10):
+        chars.append(ALPHABET[ms & 31])
+        ms >>= 5
+    return "".join(reversed(chars))
+
+
+def mint_ulid():
+    global _MS, _RAND
+    now = int(time.time() * 1000)
+    if now > _MS:
+        _MS = now
+        _RAND = secrets.randbits(80)
+    else:
+        _RAND += 1
+    return encode_ulid(_MS, _RAND)
+
+
+def valid_ulid(text):
+    return (
+        isinstance(text, str)
+        and len(text) == 26
+        and text[0] <= "7"
+        and all(ch in ALPHABET for ch in text)
+    )
+
+
+def free_port():
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    return port
+
+
+class Harness:
+    def __init__(self, hops=8, wake_budget=6):
+        self.tmp = tempfile.mkdtemp(prefix="omp-board-test-")
+        self.sock = os.path.join(self.tmp, "board.sock")
+        self.db = os.path.join(self.tmp, "board.db")
+        self.port = free_port()
+        self.proc = None
+        self.tokens = {}
+        entries = []
+        for name in NAMES:
+            token = "tok-" + name.lower()
+            self.tokens[name] = token
+            entries.append(
+                {
+                    "bot": name,
+                    "token": token,
+                    "may_root": name == "Alpha",
+                    "read": ["*"],
+                    "write": ["*"],
+                }
+            )
+        self.config = {
+            "db": self.db,
+            "host": "testhost",
+            "hops": hops,
+            "wake_budget": wake_budget,
+            "bots": list(NAMES),
+            "tokens": entries,
+        }
+        self.config_path = os.path.join(self.tmp, "config.json")
+        with open(self.config_path, "w", encoding="utf-8") as fh:
+            json.dump(self.config, fh)
+        self.start()
+
+    def env(self):
+        env = dict(os.environ)
+        env["HOME"] = self.tmp
+        env["XDG_RUNTIME_DIR"] = os.path.join(self.tmp, "run")
+        env["XDG_STATE_HOME"] = os.path.join(self.tmp, "state")
+        env["XDG_CONFIG_HOME"] = os.path.join(self.tmp, "config")
+        for key in ("OMP_BOARD_CONFIG", "OMP_BOARD_SOCK", "OMP_BOARD_TCP"):
+            env.pop(key, None)
+        return env
+
+    def start(self):
+        os.makedirs(os.path.join(self.tmp, "run"), exist_ok=True)
+        cmd = CMD_PREFIX + [
+            "--config",
+            self.config_path,
+            "--sock",
+            self.sock,
+            "--tcp",
+            "127.0.0.1:%d" % self.port,
+            "--db",
+            self.db,
+            "--host",
+            "testhost",
+        ]
+        self.proc = subprocess.Popen(
+            cmd,
+            env=self.env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                raise AssertionError("daemon exited: " + self.proc.stderr.read())
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                probe.connect(self.sock)
+                probe.close()
+                return
+            except OSError:
+                probe.close()
+            time.sleep(0.02)
+        raise AssertionError("daemon did not become ready")
+
+    def restart(self):
+        self.stop()
+        self.start()
+
+    def stop(self):
+        proc = self.proc
+        self.proc = None
+        if proc is None:
+            return
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
+
+    def close(self):
+        self.stop()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def exchange(self, payload, transport="unix"):
+        if transport == "unix":
+            conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            conn.connect(self.sock)
+        else:
+            conn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            conn.connect(("127.0.0.1", self.port))
+        conn.settimeout(20.0)
+        conn.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        buffer = b""
+        while b"\n" not in buffer:
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            buffer += chunk
+        conn.close()
+        line = buffer.split(b"\n")[0]
+        if not line.strip():
+            raise AssertionError("no response: " + repr(buffer))
+        return json.loads(line)
+
+    def raw(self, payload, transport="unix"):
+        return self.exchange(payload, transport=transport)
+
+    def call(self, bot, transport="unix", **req):
+        payload = {"v": 1, "token": self.tokens[bot]}
+        payload.update(req)
+        return self.exchange(payload, transport=transport)
+
+    def post(self, bot, **req):
+        return self.call(bot, op="post", **req)
+
+    def read(self, bot, **req):
+        return self.call(bot, op="read", **req)
+
+    def claim(self, bot, **req):
+        return self.call(bot, op="claim", **req)
+
+    def release(self, bot, **req):
+        return self.call(bot, op="release", **req)
+
+    def wake(self, bot, **req):
+        return self.call(bot, op="wake", **req)
+
+    def connect_db(self):
+        conn = sqlite3.connect(self.db, timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def mentions(self, seq):
+        conn = self.connect_db()
+        try:
+            rows = conn.execute(
+                "SELECT bot, seq, chain, hop, acked FROM mentions WHERE seq = ? ORDER BY bot",
+                (seq,),
+            ).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
+    def count_mentions(self, bot, chain):
+        conn = self.connect_db()
+        try:
+            row = conn.execute(
+                "SELECT count(*) FROM mentions WHERE bot = ? AND chain = ?",
+                (bot, chain),
+            ).fetchone()
+            return int(row[0])
+        finally:
+            conn.close()
+
+
+class PostReplayTests(unittest.TestCase):
+    def setUp(self):
+        self.h = Harness()
+
+    def tearDown(self):
+        self.h.close()
+
+    def test_idempotent_replay_same_seq_no_duplicate_mention_or_budget(self):
+        post_id = mint_ulid()
+        first = self.h.post(
+            "Alpha", id=post_id, topic="t/replay", to=["Bravo"], body="hello"
+        )
+        self.assertTrue(first["ok"])
+        self.assertTrue(valid_ulid(first["id"]))
+        self.assertEqual(first["woken"], ["Bravo"])
+        self.assertTrue(first["delivered"])
+        seq = first["seq"]
+
+        for _ in range(6):
+            replay = self.h.post(
+                "Alpha", id=post_id, topic="t/replay", to=["Bravo"], body="hello"
+            )
+            self.assertTrue(replay["ok"])
+            self.assertEqual(replay["seq"], seq)
+            self.assertTrue(replay["replayed"])
+            self.assertEqual(replay["woken"], [])
+            self.assertEqual(replay["skipped"], [])
+            self.assertTrue(replay["delivered"])
+
+        self.assertEqual(len(self.h.mentions(seq)), 1)
+        pull = self.h.wake("Bravo", action="pull")
+        seqs = [m["seq"] for m in pull["mentions"]]
+        self.assertEqual(seqs.count(seq), 1)
+
+        for index in range(5):
+            more = self.h.post(
+                "Alpha", topic="t/replay", to=["Bravo"], body="more-%d" % index
+            )
+            self.assertEqual(more["woken"], ["Bravo"])
+        seventh = self.h.post("Alpha", topic="t/replay", to=["Bravo"], body="over")
+        self.assertFalse(seventh["delivered"])
+        self.assertEqual(seventh["woken"], [])
+        self.assertEqual(seventh["reason"], "budget")
+        self.assertEqual(seventh["skipped"], [{"bot": "Bravo", "reason": "budget"}])
+        self.assertEqual(self.h.count_mentions("Bravo", "!Alpha"), 6)
+
+    def test_root_post_replay_preserves_client_id_and_side_effects_once(self):
+        post_id = mint_ulid()
+        first = self.h.post(
+            "Alpha", id=post_id, topic="t/root-replay", to=["Bravo"], body="root", root=True
+        )
+        self.assertTrue(first["ok"])
+        self.assertEqual(first["id"], post_id)
+        self.assertTrue(valid_ulid(first["chain"]))
+        seq = first["seq"]
+        self.assertEqual(len(self.h.mentions(seq)), 2)
+
+        replay = self.h.post(
+            "Alpha", id=post_id, topic="t/root-replay", to=["Bravo"], body="root", root=True
+        )
+        self.assertTrue(replay["ok"])
+        self.assertEqual(replay["id"], post_id)
+        self.assertEqual(replay["seq"], seq)
+        self.assertEqual(replay["chain"], first["chain"])
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(replay["woken"], [])
+        self.assertTrue(replay["delivered"])
+        self.assertEqual(len(self.h.mentions(seq)), 2)
+
+        conflict = self.h.post(
+            "Alpha", id=post_id, topic="t/root-replay", to=["Bravo"], body="other", root=True
+        )
+        self.assertFalse(conflict["ok"])
+        self.assertEqual(conflict["error"], "id_conflict")
+
+    def test_id_conflict_for_different_payload_or_author(self):
+        post_id = mint_ulid()
+        self.assertTrue(
+            self.h.post("Alpha", id=post_id, topic="t/replay", to=[], body="one")["ok"]
+        )
+        same = self.h.post("Alpha", id=post_id, topic="t/replay", to=[], body="two")
+        self.assertFalse(same["ok"])
+        self.assertEqual(same["error"], "id_conflict")
+        other = self.h.post("Bravo", id=post_id, topic="t/replay", to=[], body="one")
+        self.assertFalse(other["ok"])
+        self.assertEqual(other["error"], "id_conflict")
+
+
+class ChainTests(unittest.TestCase):
+    def setUp(self):
+        self.h = Harness()
+
+    def tearDown(self):
+        self.h.close()
+
+    def build_chain(self):
+        topic = "t/chain"
+        root = self.h.post("Alpha", topic=topic, to=["Bravo"], body="root", root=True)
+        self.assertTrue(valid_ulid(root["chain"]))
+        self.assertEqual(root["hop"], 0)
+        steps = [
+            ("Bravo", "Charlie", 1),
+            ("Charlie", "Delta", 2),
+            ("Delta", "Echo", 3),
+            ("Echo", "Foxtrot", 4),
+            ("Foxtrot", "Golf", 5),
+            ("Golf", "Hotel", 6),
+            ("Hotel", "Bravo", 7),
+        ]
+        for sender, recipient, hop in steps:
+            posted = self.h.post(sender, topic=topic, to=[recipient], body=sender)
+            self.assertEqual(posted["chain"], root["chain"])
+            self.assertEqual(posted["hop"], hop)
+            self.assertEqual(posted["woken"], [recipient])
+        return topic, root["chain"]
+
+    def test_unaffiliated_sender_stays_below_root_chain_and_never_resets(self):
+        self.assertLess("!", "0")
+        topic, chain = self.build_chain()
+        self.assertGreaterEqual(chain, "0")
+
+        pull = self.h.wake("Bravo", action="pull")
+        self.assertEqual(pull["max_hop"], 7)
+
+        idle = self.h.post("Zulu", topic=topic, to=["Bravo"], body="idle")
+        self.assertEqual(idle["chain"], "!Zulu")
+        self.assertEqual(idle["hop"], 1)
+        self.assertEqual(idle["woken"], ["Bravo"])
+        self.assertLess(idle["chain"], chain)
+
+        after = self.h.wake("Bravo", action="pull")
+        self.assertEqual(after["max_hop"], 7)
+
+        capped = self.h.post("Bravo", topic=topic, to=["Delta"], body="cap")
+        self.assertEqual(capped["chain"], chain)
+        self.assertEqual(capped["hop"], 8)
+        self.assertFalse(capped["delivered"])
+        self.assertEqual(capped["woken"], [])
+        self.assertEqual(capped["skipped"], [{"bot": "Delta", "reason": "chain_cap"}])
+        self.assertEqual(capped["reason"], "chain_cap")
+
+    def test_unaffiliated_budget_is_per_chain_sender_recipient(self):
+        for index in range(6):
+            posted = self.h.post("Zulu", topic="t/bud", to=["Hotel"], body="z%d" % index)
+            self.assertEqual(posted["chain"], "!Zulu")
+            self.assertEqual(posted["woken"], ["Hotel"])
+        seventh = self.h.post("Zulu", topic="t/bud", to=["Hotel"], body="over")
+        self.assertFalse(seventh["delivered"])
+        self.assertEqual(seventh["skipped"], [{"bot": "Hotel", "reason": "budget"}])
+        self.assertEqual(seventh["reason"], "budget")
+        self.assertEqual(self.h.count_mentions("Hotel", "!Zulu"), 6)
+
+        other = self.h.post("Yankee", topic="t/bud", to=["Hotel"], body="y")
+        self.assertEqual(other["chain"], "!Yankee")
+        self.assertEqual(other["woken"], ["Hotel"])
+        self.assertTrue(other["delivered"])
+
+    def test_only_root_anchor_writes_acked_self_mention(self):
+        topic, _ = self.build_chain()
+        conn = self.h.connect_db()
+        try:
+            row = conn.execute(
+                "SELECT m.bot, m.hop, m.acked FROM mentions m JOIN posts p ON p.seq = m.seq "
+                "WHERE p.author = 'Alpha' AND m.bot = 'Alpha' ORDER BY p.seq LIMIT 1"
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertIsNotNone(row)
+        self.assertEqual(row["bot"], "Alpha")
+        self.assertEqual(row["hop"], 0)
+        self.assertEqual(row["acked"], 1)
+
+        pull = self.h.wake("Alpha", action="pull")
+        self.assertEqual(pull["mentions"], [])
+
+        non_root = self.h.post("Bravo", topic=topic, to=[], body="plain")
+        anchored = self.h.mentions(non_root["seq"])
+        self.assertEqual(anchored, [])
+
+    def test_chain_column_rejects_malformed_values(self):
+        conn = self.h.connect_db()
+        try:
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute(
+                    "INSERT INTO posts (id, ts, host, author, topic, to_bots, reply_to, chain, hop, body) "
+                    "VALUES (?, ?, ?, ?, ?, '[]', '', ?, 0, 'x')",
+                    (mint_ulid(), 0, "h", "a", "t", "bad-chain"),
+                )
+        finally:
+            conn.close()
+
+
+class RootTests(unittest.TestCase):
+    def setUp(self):
+        self.h = Harness()
+
+    def tearDown(self):
+        self.h.close()
+
+    def test_non_may_root_is_forbidden(self):
+        before = self.h.read("Alpha")["last_seq"]
+        denied = self.h.post("Bravo", topic="t/root", body="x", root=True)
+        self.assertFalse(denied["ok"])
+        self.assertEqual(denied["error"], "forbidden")
+        self.assertEqual(self.h.read("Alpha")["last_seq"], before)
+
+    def test_root_mints_monotone_chain_and_resets_hop(self):
+        topic = "t/root"
+        first = self.h.post("Alpha", topic=topic, to=["Bravo"], body="r1", root=True)
+        self.assertTrue(valid_ulid(first["chain"]))
+        self.assertEqual(first["hop"], 0)
+        self.assertNotEqual(first["chain"], first["id"])
+
+        self.h.post("Bravo", topic=topic, to=["Charlie"], body="b1")
+        self.h.post("Charlie", topic=topic, to=["Bravo"], body="c1")
+        elevated = self.h.post("Bravo", topic=topic, to=[], body="b2")
+        self.assertEqual(elevated["hop"], 2)
+        self.assertEqual(elevated["chain"], first["chain"])
+
+        second = self.h.post("Alpha", topic=topic, to=["Bravo"], body="r2", root=True)
+        self.assertTrue(valid_ulid(second["chain"]))
+        self.assertGreater(second["chain"], first["chain"])
+
+        reset = self.h.post("Bravo", topic=topic, to=["Charlie"], body="b3")
+        self.assertEqual(reset["chain"], second["chain"])
+        self.assertEqual(reset["hop"], 1)
+        self.assertLess(reset["hop"], elevated["hop"])
+
+        third = self.h.post("Alpha", topic=topic, to=[], body="r3", root=True)
+        self.assertGreater(third["chain"], second["chain"])
+        self.assertTrue(valid_ulid(third["chain"]))
+
+        self.h.restart()
+        after = self.h.post("Alpha", topic=topic, to=[], body="r4", root=True)
+        self.assertTrue(valid_ulid(after["chain"]))
+        self.assertGreater(after["chain"], third["chain"])
+
+
+class ReadDispatchTests(unittest.TestCase):
+    def setUp(self):
+        self.h = Harness()
+
+    def tearDown(self):
+        self.h.close()
+
+    def test_dispatch_id_stream_topic_digest(self):
+        one = self.h.post("Alpha", topic="t/alpha", body="first")
+        two = self.h.post("Alpha", topic="t/alpha", body="second")
+        three = self.h.post("Alpha", topic="t/beta", body="third")
+
+        exact = self.h.read("Alpha", id=one["id"])
+        self.assertTrue(exact["found"])
+        self.assertEqual([post["id"] for post in exact["posts"]], [one["id"]])
+        self.assertEqual(exact["posts"][0]["body"], "first")
+
+        missing = self.h.read("Alpha", id=mint_ulid())
+        self.assertFalse(missing["found"])
+        self.assertEqual(missing["posts"], [])
+
+        stream = self.h.read("Alpha", after_seq=0)
+        self.assertEqual([post["seq"] for post in stream["posts"]], [one["seq"], two["seq"], three["seq"]])
+        self.assertEqual(stream["next_after"], three["seq"])
+        self.assertFalse(stream["truncated"])
+
+        filtered = self.h.read("Alpha", after_seq=one["seq"], topic="t/alpha")
+        self.assertEqual([post["seq"] for post in filtered["posts"]], [two["seq"]])
+
+        tail = self.h.read("Alpha", topic="t/alpha")
+        self.assertEqual([post["seq"] for post in tail["posts"]], [one["seq"], two["seq"]])
+        self.assertEqual(tail["last_seq"], three["seq"])
+
+        digest = self.h.read("Alpha")
+        self.assertEqual([post["seq"] for post in digest["posts"]], [one["seq"], two["seq"], three["seq"]])
+        self.assertEqual(digest["host"], "testhost")
+        self.assertIsInstance(digest["pending"], list)
+
+    def test_fts_special_characters_are_literal(self):
+        body = 'alpha AND beta NEAR(x) star* "quoted" end'
+        self.h.post("Alpha", topic="t/spec", body=body)
+        for query in ["AND", "NEAR(x)", "star*", '"quoted"']:
+            found = self.h.read("Alpha", q=query, topic="t/spec")
+            self.assertTrue(found["ok"], query)
+            self.assertEqual(len(found["posts"]), 1, query)
+        star = self.h.read("Alpha", q="*", topic="t/spec")
+        self.assertTrue(star["ok"])
+        self.assertIsInstance(star["posts"], list)
+        empty = self.h.read("Alpha", q="absent", topic="t/spec")
+        self.assertTrue(empty["ok"])
+        self.assertEqual(empty["posts"], [])
+
+
+class ReadBoundsTests(unittest.TestCase):
+    def setUp(self):
+        self.h = Harness()
+
+    def tearDown(self):
+        self.h.close()
+
+    def test_limit_clamped_server_side(self):
+        for _ in range(205):
+            self.h.post("Alpha", topic="t/many", body="x")
+        default = self.h.read("Alpha", topic="t/many")
+        self.assertEqual(len(default["posts"]), 25)
+        self.assertTrue(default["truncated"])
+
+        high = self.h.read("Alpha", topic="t/many", limit=5000)
+        self.assertEqual(len(high["posts"]), 200)
+        self.assertTrue(high["truncated"])
+        self.assertEqual(high["next_after"], 205)
+
+        zero = self.h.read("Alpha", topic="t/many", limit=0)
+        self.assertEqual(len(zero["posts"]), 1)
+        negative = self.h.read("Alpha", topic="t/many", limit=-9)
+        self.assertEqual(len(negative["posts"]), 1)
+        small = self.h.read("Alpha", topic="t/many", limit=3)
+        self.assertEqual(len(small["posts"]), 3)
+        self.assertTrue(small["truncated"])
+
+    def test_max_bytes_clamped_to_one_mib(self):
+        blob = "z" * 60000
+        for _ in range(20):
+            self.h.post("Alpha", topic="t/big", body=blob)
+
+        default = self.h.read("Alpha", topic="t/big", limit=200)
+        self.assertEqual(len(default["posts"]), 1)
+        self.assertTrue(default["truncated"])
+
+        zero = self.h.read("Alpha", topic="t/big", limit=200, max_bytes=0)
+        over = self.h.read("Alpha", topic="t/big", limit=200, max_bytes=2000000)
+        self.assertEqual(len(zero["posts"]), 17)
+        self.assertTrue(zero["truncated"])
+        self.assertEqual(len(over["posts"]), 17)
+        self.assertTrue(over["truncated"])
+        total = sum(len(post["body"].encode("utf-8")) for post in zero["posts"])
+        self.assertLessEqual(total, 1048576)
+        self.assertGreater(total, 1048576 - 60000)
+        for post in zero["posts"]:
+            self.assertEqual(len(post["body"].encode("utf-8")), 60000)
+
+        under = self.h.read("Alpha", topic="t/big", limit=200, max_bytes=1000000)
+        self.assertEqual(len(under["posts"]), 16)
+        self.assertTrue(under["truncated"])
+
+        tiny = self.h.read("Alpha", topic="t/big", limit=200, max_bytes=10)
+        self.assertEqual(len(tiny["posts"]), 1)
+        self.assertTrue(tiny["truncated"])
+
+
+class ClaimTests(unittest.TestCase):
+    def setUp(self):
+        self.h = Harness()
+
+    def tearDown(self):
+        self.h.close()
+
+    def test_holder_id_validation_before_db(self):
+        for bad in ["", "abc", "i" * 26, "0" * 25 + "U", None]:
+            request = {"unit": "t/job:one"}
+            if bad is not None:
+                request["holder_id"] = bad
+            denied = self.h.claim("Alpha", **request)
+            self.assertFalse(denied["ok"], repr(bad))
+            self.assertEqual(denied["error"], "bad_request")
+        claims = self.h.read("Alpha", claims=True, topic="t/job")
+        self.assertEqual(claims["claims"], [])
+        release = self.h.release("Alpha", unit="t/job:one", epoch=1)
+        self.assertFalse(release["ok"])
+        self.assertEqual(release["error"], "bad_request")
+
+    def test_projection_never_leaks_holder_id(self):
+        hid = mint_ulid()
+        acquired = self.h.claim("Alpha", unit="t/job:one", holder_id=hid)
+        self.assertTrue(acquired["acquired"])
+        self.assertEqual(acquired["epoch"], 1)
+        self.assertTrue(acquired["mine"])
+        self.assertNotIn("holder_id", acquired)
+
+        listing = self.h.read("Bravo", claims=True, topic="t/job")
+        self.assertEqual(len(listing["claims"]), 1)
+        claim = listing["claims"][0]
+        self.assertEqual(set(claim.keys()), CLAIM_KEYS)
+        self.assertEqual(claim["unit"], "t/job:one")
+        self.assertEqual(claim["topic"], "t/job")
+        self.assertEqual(claim["holder"], "Alpha")
+        self.assertFalse(claim["mine"])
+        self.assertFalse(listing["truncated"])
+
+        own = self.h.read("Alpha", claims=True, topic="t/job")
+        self.assertTrue(own["claims"][0]["mine"])
+
+    def test_claims_limit_and_truncation(self):
+        hid = mint_ulid()
+        for index in range(505):
+            self.assertTrue(
+                self.h.claim("Alpha", unit="t/job:%d" % index, holder_id=hid)["ok"]
+            )
+        default = self.h.read("Bravo", claims=True, topic="t/job")
+        self.assertEqual(len(default["claims"]), 500)
+        self.assertTrue(default["truncated"])
+        high = self.h.read("Bravo", claims=True, topic="t/job", limit=10000)
+        self.assertEqual(len(high["claims"]), 500)
+        self.assertTrue(high["truncated"])
+        zero = self.h.read("Bravo", claims=True, topic="t/job", limit=0)
+        self.assertEqual(len(zero["claims"]), 1)
+        two = self.h.read("Bravo", claims=True, topic="t/job", limit=2)
+        self.assertEqual(len(two["claims"]), 2)
+        self.assertTrue(two["truncated"])
+        for claim in default["claims"]:
+            self.assertEqual(set(claim.keys()), CLAIM_KEYS)
+
+    def test_fencing_retry_and_cross_bot_rejection(self):
+        hid = mint_ulid()
+        other_hid = mint_ulid()
+        unit = "t/job:one"
+        acquired = self.h.claim("Alpha", unit=unit, holder_id=hid, ttl_ms=1000)
+        self.assertTrue(acquired["acquired"])
+        self.assertEqual(acquired["epoch"], 1)
+
+        retried = self.h.claim("Alpha", unit=unit, holder_id=hid, ttl_ms=1000)
+        self.assertTrue(retried["acquired"])
+        self.assertTrue(retried["mine"])
+        self.assertEqual(retried["epoch"], 1)
+
+        renewed = self.h.claim("Alpha", unit=unit, holder_id=hid, epoch=1, ttl_ms=1000)
+        self.assertTrue(renewed["acquired"])
+        self.assertTrue(renewed["renewed"])
+        self.assertEqual(renewed["epoch"], 1)
+
+        conflict = self.h.claim("Bravo", unit=unit, holder_id=other_hid)
+        self.assertFalse(conflict["acquired"])
+        self.assertEqual(conflict["reason"], "held")
+        self.assertEqual(conflict["holder"], "Alpha")
+        self.assertFalse(conflict["mine"])
+        self.assertNotIn("holder_id", conflict)
+
+        renew = self.h.claim("Bravo", unit=unit, holder_id=other_hid, epoch=1)
+        self.assertFalse(renew["acquired"])
+        self.assertNotIn("holder_id", renew)
+
+        release = self.h.release("Bravo", unit=unit, holder_id=other_hid, epoch=1)
+        self.assertFalse(release["released"])
+        self.assertEqual(release["reason"], "stale")
+        self.assertEqual(release["holder"], "Alpha")
+        self.assertNotIn("holder_id", release)
+
+        time.sleep(1.2)
+        takeover = self.h.claim("Bravo", unit=unit, holder_id=other_hid, ttl_ms=5000)
+        self.assertTrue(takeover["acquired"])
+        self.assertEqual(takeover["epoch"], 2)
+        self.assertTrue(takeover["mine"])
+
+        stale = self.h.release("Alpha", unit=unit, holder_id=hid, epoch=1)
+        self.assertFalse(stale["released"])
+        self.assertEqual(stale["reason"], "stale")
+        self.assertEqual(stale["holder"], "Bravo")
+
+        done = self.h.release("Bravo", unit=unit, holder_id=other_hid, epoch=2, done=True)
+        self.assertTrue(done["released"])
+        self.assertEqual(done["epoch"], 3)
+
+        listing = self.h.read("Alpha", claims=True, topic="t/job")
+        claim = listing["claims"][0]
+        self.assertEqual(claim["done"], 1)
+        self.assertEqual(claim["epoch"], 3)
+        self.assertEqual(claim["lease_until"], 0)
+
+        reopen = self.h.claim("Alpha", unit=unit, holder_id=hid, reopen=True, ttl_ms=5000)
+        self.assertTrue(reopen["acquired"])
+        self.assertTrue(reopen["reopened"])
+        self.assertEqual(reopen["epoch"], 4)
+
+
+class WakeTests(unittest.TestCase):
+    def setUp(self):
+        self.h = Harness()
+
+    def tearDown(self):
+        self.h.close()
+
+    def test_pull_stub_and_ack_idempotency(self):
+        first = self.h.post("Alpha", topic="t/w", to=["Charlie"], body="one")
+        second = self.h.post("Alpha", topic="t/w", to=["Charlie"], body="two")
+
+        pull = self.h.wake("Charlie", action="pull")
+        self.assertEqual([mention["seq"] for mention in pull["mentions"]], [first["seq"], second["seq"]])
+        self.assertEqual(pull["max_seq"], second["seq"])
+        self.assertEqual(pull["pending"], [first["seq"], second["seq"]])
+        for mention in pull["mentions"]:
+            self.assertEqual(set(mention.keys()), {"seq", "id", "topic", "author", "hop", "chain_cap"})
+            self.assertEqual(mention["author"], "Alpha")
+            self.assertNotIn("body", mention)
+
+        acked = self.h.wake("Charlie", action="ack", seqs=[first["seq"]])
+        self.assertEqual(acked["acked"], 1)
+        self.assertEqual(acked["pending"], 1)
+        again = self.h.wake("Charlie", action="ack", seqs=[first["seq"]])
+        self.assertEqual(again["acked"], 0)
+        self.assertEqual(again["pending"], 1)
+
+        through = self.h.wake("Charlie", action="ack", through=second["seq"])
+        self.assertEqual(through["acked"], 1)
+        self.assertEqual(through["pending"], 0)
+        repeat = self.h.wake("Charlie", action="ack", through=second["seq"])
+        self.assertEqual(repeat["acked"], 0)
+
+        empty = self.h.wake("Charlie", action="pull")
+        self.assertEqual(empty["mentions"], [])
+        self.assertEqual(empty["pending"], [])
+
+    def test_ack_is_scoped_to_authenticated_bot(self):
+        posted = self.h.post("Alpha", topic="t/w", to=["Bravo", "Charlie"], body="one")
+        charlie = self.h.wake("Charlie", action="ack", seqs=[posted["seq"]])
+        self.assertEqual(charlie["acked"], 1)
+        bravo = self.h.wake("Bravo", action="pull")
+        self.assertEqual([mention["seq"] for mention in bravo["mentions"]], [posted["seq"]])
+        self.assertEqual(bravo["pending"], [posted["seq"]])
+
+
+class MultiRecipientTests(unittest.TestCase):
+    def setUp(self):
+        self.h = Harness()
+
+    def tearDown(self):
+        self.h.close()
+
+    def test_partial_budget_refusal_reports_woken_and_skipped(self):
+        first = self.h.post("Zulu", topic="t/multi", to=["Echo", "Hotel", "Yankee"], body="0")
+        self.assertTrue(first["delivered"])
+        self.assertEqual(first["woken"], ["Echo", "Hotel", "Yankee"])
+        self.assertEqual(first["skipped"], [])
+
+        for index in range(5):
+            more = self.h.post("Zulu", topic="t/multi", to=["Hotel"], body="h%d" % index)
+            self.assertEqual(more["woken"], ["Hotel"])
+
+        partial = self.h.post("Zulu", topic="t/multi", to=["Hotel", "Yankee"], body="p")
+        self.assertTrue(partial["delivered"])
+        self.assertEqual(partial["woken"], ["Yankee"])
+        self.assertEqual(partial["skipped"], [{"bot": "Hotel", "reason": "budget"}])
+
+        refused = self.h.post("Zulu", topic="t/multi", to=["Hotel"], body="r")
+        self.assertFalse(refused["delivered"])
+        self.assertEqual(refused["woken"], [])
+        self.assertEqual(refused["skipped"], [{"bot": "Hotel", "reason": "budget"}])
+        self.assertEqual(refused["reason"], "budget")
+
+        too_many = self.h.post(
+            "Zulu", topic="t/multi", to=["Echo", "Foxtrot", "Golf", "Hotel"], body="x"
+        )
+        self.assertFalse(too_many["ok"])
+        self.assertEqual(too_many["error"], "bad_request")
+
+        itself = self.h.post("Zulu", topic="t/multi", to=["Zulu"], body="x")
+        self.assertFalse(itself["ok"])
+        self.assertEqual(itself["error"], "bad_request")
+
+
+class TransportTests(unittest.TestCase):
+    def setUp(self):
+        self.h = Harness()
+
+    def tearDown(self):
+        self.h.close()
+
+    def test_tcp_loopback_shares_state_and_rejects_bad_tokens(self):
+        over_tcp = self.h.raw({"v": 1, "token": self.h.tokens["Alpha"], "op": "read"}, transport="tcp")
+        self.assertTrue(over_tcp["ok"])
+        self.assertEqual(over_tcp["host"], "testhost")
+
+        posted = self.h.post("Alpha", topic="t/tcp", body="hello")
+        replay = self.h.call(
+            "Alpha", transport="tcp", op="post", id=posted["id"], topic="t/tcp", body="hello"
+        )
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(replay["seq"], posted["seq"])
+
+        bad = self.h.raw({"v": 1, "token": "nope", "op": "read"}, transport="tcp")
+        self.assertFalse(bad["ok"])
+        self.assertEqual(bad["error"], "unauthorized")
+        missing = self.h.raw({"v": 1, "op": "read"}, transport="tcp")
+        self.assertFalse(missing["ok"])
+        self.assertEqual(missing["error"], "unauthorized")
+        bad_unix = self.h.raw({"v": 1, "token": "nope", "op": "read"})
+        self.assertEqual(bad_unix["error"], "unauthorized")
+
+
+if __name__ == "__main__":
+    unittest.main()
