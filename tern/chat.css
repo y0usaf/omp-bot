@@ -1,20 +1,20 @@
-:root:not(#bot) [data-role^='omp.bot.answer.'] {
+.sf-chat-reader [data-role^='omp.bot.answer.'] {
 	align-self: flex-start;
 	width: min(100%, 560px);
 	margin: 6px 0;
 }
-:root:not(#bot) .sf-card[data-role='omp.bot.asked'] {
+.sf-chat-reader .sf-card[data-role='omp.bot.asked'] {
 	font-family: var(--sans);
 }
-:root:not(#bot) .sf-card[data-role='omp.bot.asked'] > .sf-card-body {
+.sf-chat-reader .sf-card[data-role='omp.bot.asked'] > .sf-card-body {
 	gap: 8px;
 	padding: 12px 14px;
 }
-:root:not(#bot) [data-role='omp.bot.asked.q'] {
+.sf-chat-reader [data-role='omp.bot.asked.q'] {
 	font-weight: 600;
 	color: var(--t2);
 }
-:root:not(#bot) [data-role='omp.bot.asked.pick'] > .sf-badge {
+.sf-chat-reader [data-role='omp.bot.asked.pick'] > .sf-badge {
 	justify-content: center;
 	min-width: 22px;
 	height: 22px;
@@ -24,16 +24,28 @@
 	background: var(--t, var(--accent-fill));
 	box-shadow: none;
 }
-:root:not(#bot) [data-role='omp.bot.asked.note'] {
+.sf-chat-reader [data-role='omp.bot.asked.note'] {
 	color: var(--t3);
 }
-:root:not(#bot) .sf-chat-reader > [data-role^='omp.bot.top.'] {
+.sf-chat-reader > [data-role^='omp.bot.top.'] {
 	position: relative;
 	z-index: 3;
-	padding-top: 8px;
-	padding-bottom: 8px;
-	background-color: var(--sand-bg-pane, var(--page, var(--panel)));
+	align-self: center;
+	width: auto;
+	max-width: max-content;
+	margin: 8px auto 0;
+	padding: 6px 12px;
+	border: 1px solid var(--l2, transparent);
+	border-radius: var(--r-chip, 9999px);
+	background-color: var(--panel, transparent);
 }
-:root:not(#bot) .tv:has(> .tv-layer > .sf-layer > [data-role^='omp.bot.top.']) .sf-chat-reader.sf-main {
+.sf-chat-reader > [data-role^='omp.bot.eventbox.'],
+.sf-chat-reader > [data-role='omp.bot.notice'] {
+	align-self: center;
+	width: 100%;
+	max-width: var(--rd-measure, 672px);
+	margin-inline: auto;
+}
+.tv:has(> .tv-layer > .sf-layer > [data-role^='omp.bot.top.']) .sf-chat-reader.sf-main {
 	border-top: var(--omp-bot-top, 40px) solid transparent;
 }
