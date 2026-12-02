@@ -420,8 +420,9 @@ function register(pi) {
 		parameters: POST_SCHEMA,
 		loadMode: "essential",
 		approval: "write",
-		async execute(_callId, params, signal) {
+		async execute(_callId, params, signal, _onUpdate, ctx) {
 			const id = ulid();
+			const isSub = ctx?.agent?.kind === "sub";
 			let rooted = false;
 			try {
 				const topic = value(params?.topic).trim();
@@ -432,9 +433,9 @@ function register(pi) {
 				if (!body.trim()) return { content: [{ type: "text", text: "board_post needs a body" }], details: { ok: false, error: "bad_request" } };
 				if (Buffer.byteLength(body) > BODY_MAX) return { content: [{ type: "text", text: `body is ${Buffer.byteLength(body)} bytes; the board caps a post at ${BODY_MAX}` }], details: { ok: false, error: "bad_request" } };
 				const request: Record<string, unknown> = { op: "post", id, topic, to, body };
-				const reply = value(params?.reply_to).trim() || answering;
+				const reply = value(params?.reply_to).trim() || (isSub ? "" : answering);
 				if (reply) request.reply_to = reply;
-				rooted = takeRoot() && mayRoot;
+				rooted = isSub ? false : takeRoot() && mayRoot;
 				if (rooted) request.root = true;
 				let answer = await call(request, signal);
 				let unrooted = false;
@@ -593,7 +594,10 @@ export default function board(api) {
 		awaiting = 0;
 		if (event.willContinue || ctx.hasPendingMessages()) return;
 		const reason = event.messages?.findLast(message => message.role === "assistant")?.stopReason;
-		if (reason === "aborted" || reason === "error" || reason === "length") return;
+		if (reason === "aborted" || reason === "error" || reason === "length") {
+			unacked = [];
+			return;
+		}
 		const seqs = unacked;
 		unacked = [];
 		if (seqs.length === 0) return;
