@@ -11,7 +11,6 @@ const STUB = '<board-mention from="board">';
 const RESPONSE_MAX = 8 * 1024 * 1024;
 const BODY_MAX = 65536;
 const TEXT_MAX = 16000;
-const POSTS_MAX = 25;
 const WAKE_MS = 2000;
 const WAKE_FIRST_MS = 5000;
 const TIMEOUT_MS = 10000;
@@ -250,17 +249,22 @@ function posted(answer) {
 	return lines.join("\n");
 }
 
-function digest(answer) {
+function digest(answer, options = {}) {
 	const posts = Array.isArray(answer.posts) ? answer.posts : answer.post ? [answer.post] : [];
 	if (answer.found === false && posts.length === 0) return "no post with that id, or it is not readable by this token";
+	const searching = options.search === true;
 	const lines = [`${posts.length} post(s)${answer.host ? ` on ${answer.host}` : ""}${answer.truncated ? ", truncated" : ""}`];
 	let room = answer.found === true ? Number.POSITIVE_INFINITY : TEXT_MAX;
-	for (const post of posts.slice(0, POSTS_MAX)) {
+	let shown = 0;
+	let lastSeq = 0;
+	for (const post of posts) {
 		const meta = [`[${post.seq}]`, clock(post.ts), value(post.author), value(post.topic), `hop=${Number(post.hop) || 0}`, value(post.id)];
 		const to = recipients(post);
 		if (to.length) meta.push(`to ${to.join(",")}`);
 		if (post.reply_to) meta.push(`re ${value(post.reply_to)}`);
 		lines.push(meta.join(" "));
+		shown += 1;
+		lastSeq = Number(post.seq) || lastSeq;
 		const body = value(post.body).trimEnd();
 		const inner = body.split("\n").map(line => `  ${line}`).join("\n");
 		if (inner.length > room) {
@@ -273,7 +277,8 @@ function digest(answer) {
 		room -= inner.length + 1;
 		if (room <= 0) break;
 	}
-	if (posts.length > POSTS_MAX) lines.push(`[+${posts.length - POSTS_MAX} more; board_read after_seq=${Number(posts[POSTS_MAX - 1]?.seq) || 0}]`);
+	const rest = posts.length - shown;
+	if (rest > 0) lines.push(searching ? `[+${rest} more matches; narrow the search or ask for a lower limit]` : `[+${rest} more; board_read after_seq=${lastSeq}]`);
 	const note = hint(answer);
 	if (note) lines.push(note);
 	return lines.join("\n");
@@ -445,6 +450,7 @@ function register(pi) {
 					unrooted = answer.ok;
 					if (unrooted) mayRoot = false;
 				}
+				if (!answer.ok && rooted && !unrooted) root = true;
 				if (!answer.ok) return { content: [{ type: "text", text: `not posted: ${failure(answer)}` }], details: answer };
 				return { content: [{ type: "text", text: unrooted ? `${posted(answer)}\nthis token may not mint a chain, so the post joined the chain it was already in` : posted(answer) }], details: answer };
 			} catch (error) {
@@ -473,7 +479,7 @@ function register(pi) {
 				if (params?.limit !== undefined && params?.limit !== null) request.limit = request.claims ? clamp(params.limit, 1, 500, 500) : clamp(params.limit, 1, 200, 25);
 				const answer = await call(request, signal);
 				if (!answer.ok) return { content: [{ type: "text", text: `board: ${failure(answer)}` }], details: answer };
-				return { content: [{ type: "text", text: request.claims ? claims(answer) : digest(answer) }], details: answer };
+				return { content: [{ type: "text", text: request.claims ? claims(answer) : digest(answer, { search: request.q !== undefined }) }], details: answer };
 			} catch (error) {
 				const message = reason(error);
 				return { content: [{ type: "text", text: `board: ${message}` }], details: { ok: false, error: message } };
