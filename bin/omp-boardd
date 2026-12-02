@@ -42,10 +42,9 @@ def load_json(path):
 
 
 def load_config(path, directory=""):
-    if path and os.path.isfile(path):
-        config = server.load_config(path)
-    else:
-        config = {}
+    # Never fall back to {} for a missing file: SIGHUP reload must keep the
+    # last-known-good identities instead of wiping every token and ACL.
+    config = server.load_config(path) if path else {}
     bots_path = os.path.join(directory, "bots.json") if directory else ""
     if bots_path and os.path.isfile(bots_path):
         data = load_json(bots_path)

@@ -254,7 +254,7 @@ function digest(answer) {
 	const posts = Array.isArray(answer.posts) ? answer.posts : answer.post ? [answer.post] : [];
 	if (answer.found === false && posts.length === 0) return "no post with that id, or it is not readable by this token";
 	const lines = [`${posts.length} post(s)${answer.host ? ` on ${answer.host}` : ""}${answer.truncated ? ", truncated" : ""}`];
-	let room = TEXT_MAX;
+	let room = answer.found === true ? Number.POSITIVE_INFINITY : TEXT_MAX;
 	for (const post of posts.slice(0, POSTS_MAX)) {
 		const meta = [`[${post.seq}]`, clock(post.ts), value(post.author), value(post.topic), `hop=${Number(post.hop) || 0}`, value(post.id)];
 		const to = recipients(post);
