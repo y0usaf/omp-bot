@@ -10,7 +10,8 @@ import unittest
 from datetime import datetime, timezone
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BIN = os.path.join(ROOT, "bin", "omp-bot-auto")
+BIN = os.environ.get("OMP_BOT_AUTO_BIN") or os.path.join(ROOT, "bin", "omp-bot-auto")
+CMD_PREFIX = [BIN] if os.environ.get("OMP_BOT_AUTO_BIN") else [sys.executable, BIN]
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
@@ -112,6 +113,8 @@ class Harness:
 
     def _script(self, name, text):
         path = os.path.join(self.tmp, name)
+        if text.startswith("#!/usr/bin/env python3\n"):
+            text = f"#!{sys.executable}\n" + text.split("\n", 1)[1]
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(text)
         os.chmod(path, 0o755)
@@ -139,13 +142,13 @@ class Harness:
             fh.write(text)
 
     def cli(self, *args, timeout=90):
-        cmd = [BIN, args[0], "--state", self.state] + list(args[1:])
+        cmd = CMD_PREFIX + [args[0], "--state", self.state] + list(args[1:])
         return subprocess.run(
             cmd, env=self.env, capture_output=True, text=True, timeout=timeout
         )
 
     def popen(self, *args):
-        cmd = [BIN, args[0], "--state", self.state] + list(args[1:])
+        cmd = CMD_PREFIX + [args[0], "--state", self.state] + list(args[1:])
         return subprocess.Popen(
             cmd, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
         )
