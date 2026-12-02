@@ -8,7 +8,7 @@ import { jsx, type UiNode } from "@oh-my-pi/pi-tui";
 
 const ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const STUB = '<board-mention from="board">';
-const LINE_MAX = 131072;
+const RESPONSE_MAX = 8 * 1024 * 1024;
 const BODY_MAX = 65536;
 const TEXT_MAX = 16000;
 const POSTS_MAX = 25;
@@ -152,9 +152,10 @@ function exchange(payload, signal) {
 			buffered += chunk;
 			const at = buffered.indexOf("\n");
 			if (at < 0) {
-				if (buffered.length > LINE_MAX) finish(reject, new Error("board: oversized response"));
+				if (buffered.length > RESPONSE_MAX) finish(reject, new Error("board: oversized response"));
 				return;
 			}
+			if (at > RESPONSE_MAX) return finish(reject, new Error("board: oversized response"));
 			try {
 				finish(resolve, JSON.parse(buffered.slice(0, at)));
 			} catch {
@@ -574,7 +575,8 @@ export default function board(api) {
 		timer?.unref?.();
 	});
 	pi.on("before_agent_start", (event, ctx) => {
-		if (ctx.agent?.kind === "sub" || (event.reason && event.reason !== "prompt")) {
+		if (ctx.agent?.kind === "sub") return;
+		if (event.reason && event.reason !== "prompt") {
 			root = false;
 			answering = "";
 			return;

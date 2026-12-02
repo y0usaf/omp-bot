@@ -717,7 +717,7 @@ class Board:
         if not isinstance(hid, str) or not ulid.is_valid_ulid(hid):
             raise BoardError("bad_request", "holder_id must be a ULID")
         unit = _unit(req.get("unit"))
-        topic = derive_topic(unit)
+        topic = _topic(derive_topic(unit))
         given = req.get("topic")
         if given and given != topic:
             raise BoardError("bad_request", "topic does not match unit")
@@ -795,7 +795,7 @@ class Board:
         if not isinstance(hid, str) or not ulid.is_valid_ulid(hid):
             raise BoardError("bad_request", "holder_id must be a ULID")
         unit = _unit(req.get("unit"))
-        topic = derive_topic(unit)
+        topic = _topic(derive_topic(unit))
         given = req.get("topic")
         if given and given != topic:
             raise BoardError("bad_request", "topic does not match unit")
