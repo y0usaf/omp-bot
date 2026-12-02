@@ -51,7 +51,12 @@ def _acls(value):
 
 def build_identities(config):
     identities = []
-    for entry in config.get("tokens") or []:
+    tokens = config.get("tokens")
+    if tokens is None:
+        tokens = []
+    if not isinstance(tokens, list):
+        raise ValueError("tokens must be a list")
+    for entry in tokens:
         if not isinstance(entry, dict):
             raise ValueError("token entries must be objects")
         bot = entry.get("bot")
@@ -87,7 +92,12 @@ def bot_read_acls(identities):
 
 def bot_names(config, identities):
     names = set()
-    for name in config.get("bots") or []:
+    raw_bots = config.get("bots")
+    if raw_bots is None:
+        raw_bots = []
+    if not isinstance(raw_bots, list):
+        raise ValueError("bots must be a list")
+    for name in raw_bots:
         if isinstance(name, str) and name:
             names.add(name)
         elif isinstance(name, dict) and isinstance(name.get("name"), str) and name["name"]:
@@ -217,6 +227,8 @@ class Server:
         self.config_path = config_path
         self.config_loader = config_loader or load_config
         self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._reload_event = threading.Event()
         self._slots = threading.Semaphore(self.max_conns)
         self._lock = threading.Lock()
         self._conn_counts = {}
@@ -476,19 +488,23 @@ class Server:
         try:
             config = self.config_loader(self.config_path)
             identities = build_identities(config)
-        except (OSError, ValueError) as exc:
+            bots = set(bot_names(config, identities))
+            bot_read = bot_read_acls(identities)
+        except (OSError, ValueError, TypeError) as exc:
             log(f"reload failed: {exc}")
             return
-        self.board.bot_read = bot_read_acls(identities)
-        self.board.bots = set(bot_names(config, identities))
+        self.board.bot_read = bot_read
+        self.board.bots = bots
         self._identities = identities
         log(f"reloaded {len(identities)} token(s)")
 
     def _on_signal(self, _signum, _frame):
         self._stop.set()
+        self._wake.set()
 
     def _on_hup(self, _signum, _frame):
-        self._reload()
+        self._reload_event.set()
+        self._wake.set()
 
     def run(self):
         signal.signal(signal.SIGTERM, self._on_signal)
@@ -511,7 +527,12 @@ class Server:
                 threading.Thread(target=self._accept_loop, args=(listener,), daemon=True).start()
             threading.Thread(target=self._maintenance_loop, daemon=True).start()
             log(f"ready db={self.board.path} host={self.board.host}")
-            self._stop.wait()
+            while not self._stop.is_set():
+                self._wake.wait()
+                self._wake.clear()
+                if self._reload_event.is_set() and not self._stop.is_set():
+                    self._reload_event.clear()
+                    self._reload()
         finally:
             self._stop.set()
             for listener in listeners:

@@ -1,5 +1,6 @@
 import json
 import os
+import signal
 import secrets
 import shutil
 import socket
@@ -1074,6 +1075,26 @@ class RequestValidationTests(unittest.TestCase):
         connected = self.h.read("Alpha")
         self.assertTrue(connected["ok"])
         self.assertTrue(self.h.post("Alpha", topic="t/surrogate", body="ok")["ok"])
+
+
+    def test_recent_read_does_not_skip_middle_post_on_max_bytes(self):
+        self.assertTrue(self.h.post("Alpha", topic="t/cap", body="a" * 200)["ok"])
+        self.assertTrue(self.h.post("Alpha", topic="t/cap", body="b" * 15000)["ok"])
+        self.assertTrue(self.h.post("Alpha", topic="t/cap", body="c" * 5000)["ok"])
+        res = self.h.read("Alpha", topic="t/cap", max_bytes=16384)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["truncated"])
+        self.assertEqual([p["seq"] for p in res["posts"]], [3])
+
+    def test_reload_rejects_non_list_tokens_and_bots_without_crashing(self):
+        for bad in ({"tokens": 123}, {"tokens": [], "bots": 123}):
+            with open(self.h.config_path, "w") as f:
+                json.dump(bad, f)
+            os.kill(self.h.proc.pid, signal.SIGHUP)
+            time.sleep(0.1)
+            self.assertIsNone(self.h.proc.poll())
+            res = self.h.read("Alpha")
+            self.assertTrue(res["ok"])
 
 
 if __name__ == "__main__":

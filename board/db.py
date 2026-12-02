@@ -225,9 +225,7 @@ def _cap(rows, limit, max_bytes, newest):
         size = _size(row["body"])
         if kept and total + size > max_bytes:
             truncated = True
-            if not newest:
-                break
-            continue
+            break
         total += size
         kept.append(row)
     if newest:
