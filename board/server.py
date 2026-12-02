@@ -38,9 +38,9 @@ def _acls(value):
         raise ValueError("acl must be a string or list")
     acls = []
     for entry in value:
-        if not isinstance(entry, str):
-            raise ValueError("acl entries must be strings")
-        acls.append("*" if entry == "" else entry)
+        if not isinstance(entry, str) or not entry:
+            raise ValueError("acl entries must be non-empty strings")
+        acls.append(entry)
     return acls
 
 
@@ -52,7 +52,7 @@ def build_identities(config):
         bot = entry.get("bot")
         if not isinstance(bot, str) or not bot:
             raise ValueError("token entry requires bot")
-        digest = entry.get("sha256") or entry.get("hash")
+        digest = entry.get("sha256")
         if not digest:
             raw = entry.get("token")
             if not isinstance(raw, str) or not raw:

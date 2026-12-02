@@ -20,6 +20,7 @@ const TRIES = 3;
 
 const value = input => (typeof input === "string" ? input : input === undefined || input === null ? "" : String(input));
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const unsure = error => error instanceof Error && /no answer|closed|unreadable|oversized|reset/i.test(error.message);
 
 function timed(ms) {
 	const out = new Array(10);
@@ -72,10 +73,22 @@ function ulid() {
 	return timed(mintedAt) + random(entropy);
 }
 
-let holder = "";
-const holderId = () => (holder ||= ulid());
+const agents = new Map<string, { holder: string; leases: Map<string, { epoch: number; until: number }> }>();
 
-const leases = new Map<string, { epoch: number; until: number }>();
+function agent(ctx) {
+	const id = value(ctx?.agent?.id) || "main";
+	let state = agents.get(id);
+	if (!state) {
+		state = { holder: "", leases: new Map() };
+		agents.set(id, state);
+	}
+	return state;
+}
+
+const holderId = ctx => {
+	const state = agent(ctx);
+	return (state.holder ||= ulid());
+};
 let session;
 let timer: { unref?: () => void } | undefined;
 let pulling = false;
@@ -166,7 +179,10 @@ async function call(request, signal) {
 				await sleep(50);
 				continue;
 			}
-			if (error?.code === "ETIMEDOUT" && request.op === "post" && request.root !== true && attempt < 2) continue;
+			if (request.op === "post" && request.root !== true && attempt < 2 && unsure(error)) {
+				await sleep(50);
+				continue;
+			}
 			if (error?.code === "ECONNREFUSED") throw new Error(`no daemon listening at ${address().label}`);
 			if (error?.code === "ENOENT") throw new Error(`no daemon socket at ${address().label}`);
 			if (error?.code === "ECONNRESET") throw new Error("connection reset; the token was refused (check OMP_BOARD_TOKEN and ompBoxHostServices)");
@@ -184,10 +200,13 @@ const hint = answer => (Array.isArray(answer?.pending) && answer.pending.length 
 
 function failure(answer) {
 	const reason = value(answer?.error) || "refused";
+	const detail = value(answer?.detail);
 	if (reason === "unauthorized") return "the board refused this token; tell the user to check OMP_BOARD_TOKEN";
-	if (reason === "forbidden") return "this token has no access to that topic";
+	if (reason === "forbidden") return detail || "this token may not do that";
+	if (reason === "bad_request") return detail || "the board rejected the request";
 	if (reason === "id_conflict") return "that post id is already used by another post";
-	return reason;
+	if (reason === "rate_limited") return "posting too fast; the board rate-limited this bot";
+	return detail || reason;
 }
 
 function denied(answer) {
@@ -408,13 +427,14 @@ function register(pi) {
 				if (Buffer.byteLength(topic) > 256) return { content: [{ type: "text", text: "topic is longer than 256 bytes" }], details: { ok: false, error: "bad_request" } };
 				if (!body.trim()) return { content: [{ type: "text", text: "board_post needs a body" }], details: { ok: false, error: "bad_request" } };
 				if (Buffer.byteLength(body) > BODY_MAX) return { content: [{ type: "text", text: `body is ${Buffer.byteLength(body)} bytes; the board caps a post at ${BODY_MAX}` }], details: { ok: false, error: "bad_request" } };
-				const request: Record<string, unknown> = { op: "post", id: ulid(), topic, to, body };
+				const id = ulid();
+				const request: Record<string, unknown> = { op: "post", id, topic, to, body };
 				const reply = value(params?.reply_to).trim() || answering;
 				if (reply) request.reply_to = reply;
 				if (takeRoot() && mayRoot) request.root = true;
 				let answer = await call(request, signal);
 				let unrooted = false;
-				if (!answer.ok && answer.error === "forbidden" && request.root === true) {
+				if (!answer.ok && answer.error === "forbidden" && request.root === true && (!answer.detail || answer.detail === "root requires may_root")) {
 					delete request.root;
 					answer = await call(request, signal);
 					unrooted = answer.ok;
@@ -424,7 +444,8 @@ function register(pi) {
 				return { content: [{ type: "text", text: unrooted ? `${posted(answer)}\nthis token may not mint a chain, so the post joined the chain it was already in` : posted(answer) }], details: answer };
 			} catch (error) {
 				const message = value(error?.message) || "unreachable";
-				return { content: [{ type: "text", text: `board: ${message}` }], details: { ok: false, error: message } };
+				const landed = unsure(error) ? `; it may already be stored, so board_read id=${id} before retrying` : "";
+				return { content: [{ type: "text", text: `board: ${message}${landed}` }], details: { ok: false, error: message } };
 			}
 		},
 	});
@@ -462,26 +483,27 @@ function register(pi) {
 		parameters: CLAIM_SCHEMA,
 		loadMode: "essential",
 		approval: "write",
-		async execute(_callId, params, signal) {
+		async execute(_callId, params, signal, _onUpdate, ctx) {
 			try {
 				const unit = value(params?.unit).trim();
 				if (!unit) return { content: [{ type: "text", text: "board_claim needs a unit" }], details: { ok: false, error: "bad_request" } };
 				if (Buffer.byteLength(unit) > 256) return { content: [{ type: "text", text: "unit is longer than 256 bytes" }], details: { ok: false, error: "bad_request" } };
 				const topic = topicOf(unit);
-				const held = leases.get(unit);
-				const request: Record<string, unknown> = { op: "claim", topic, unit, holder_id: holderId(), ttl_ms: clamp(params?.ttl_ms, 1000, 600000, TTL_MS) };
+				const state = agent(ctx);
+				const held = state.leases.get(unit);
+				const request: Record<string, unknown> = { op: "claim", topic, unit, holder_id: holderId(ctx), ttl_ms: clamp(params?.ttl_ms, 1000, 600000, TTL_MS) };
 				if (params?.reopen === true) request.reopen = true;
 				else if (held && held.until > Date.now()) request.epoch = held.epoch;
 				const answer = await call(request, signal);
 				if (!answer.ok) return { content: [{ type: "text", text: `not claimed: ${failure(answer)}` }], details: answer };
 				const refused = answer.acquired === false || answer.renewed === false || answer.reopened === false;
 				if (refused) {
-					leases.delete(unit);
+					state.leases.delete(unit);
 					return { content: [{ type: "text", text: `not claimed: ${denied(answer)}` }], details: answer };
 				}
 				const epoch = Number(answer.epoch) || Number(held?.epoch) || 0;
 				const until = Number(answer.lease_until) || Number(held?.until) || 0;
-				if (epoch) leases.set(unit, { epoch, until });
+				if (epoch) state.leases.set(unit, { epoch, until });
 				const lines = [`holding ${unit} (${topic}) epoch ${epoch}, lease until ${clock(until)}`, "Renew with board_claim before the lease runs out; board_release with done:true when the work is finished."];
 				const note = hint(answer);
 				if (note) lines.push(note);
@@ -500,15 +522,16 @@ function register(pi) {
 		parameters: RELEASE_SCHEMA,
 		loadMode: "essential",
 		approval: "write",
-		async execute(_callId, params, signal) {
+		async execute(_callId, params, signal, _onUpdate, ctx) {
 			try {
 				const unit = value(params?.unit).trim();
 				if (!unit) return { content: [{ type: "text", text: "board_release needs a unit" }], details: { ok: false, error: "bad_request" } };
 				const topic = topicOf(unit);
-				const held = leases.get(unit) ?? (await discover(topic, unit, signal));
+				const state = agent(ctx);
+				const held = state.leases.get(unit) ?? (await discover(topic, unit, signal));
 				if (!held) return { content: [{ type: "text", text: `you hold no lease on ${unit} in this session, so there is nothing to release` }], details: { ok: false, error: "missing" } };
-				const answer = await call({ op: "release", topic, unit, holder_id: holderId(), epoch: held.epoch, done: params?.done === true }, signal);
-				leases.delete(unit);
+				const answer = await call({ op: "release", topic, unit, holder_id: holderId(ctx), epoch: held.epoch, done: params?.done === true }, signal);
+				state.leases.delete(unit);
 				if (!answer.ok) return { content: [{ type: "text", text: `not released: ${failure(answer)}` }], details: answer };
 				if (answer.released === false) {
 					if (answer.reason === "missing") return { content: [{ type: "text", text: `not released: no claim row for ${unit} any more` }], details: answer };
@@ -538,7 +561,7 @@ export default function board(api) {
 		register(pi);
 		if (!process.env.OMP_BOT_NAME || ctx.agent?.kind === "sub") return;
 		session = ctx;
-		holder = "";
+		agents.clear();
 		mayRoot = true;
 		timer = ctx.setTimeout(() => {
 			tick();

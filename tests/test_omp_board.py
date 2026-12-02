@@ -822,5 +822,100 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(bad_unix["error"], "unauthorized")
 
 
+class SpecDeltaEdgeTests(unittest.TestCase):
+    def setUp(self):
+        self.h = Harness()
+
+    def tearDown(self):
+        self.h.close()
+
+    def test_hop_fence_survives_early_ack(self):
+        root = self.h.post("Alpha", topic="t/fence", to=["Bravo"], body="root", root=True)
+        first = self.h.post("Bravo", topic="t/fence", to=["Charlie"], body="one")
+        self.assertEqual(first["hop"], 1)
+        second = self.h.post("Charlie", topic="t/fence", to=["Bravo"], body="two")
+        self.assertEqual(second["hop"], 2)
+        acked = self.h.wake("Bravo", action="ack", through=second["seq"])
+        self.assertEqual(acked["acked"], 2)
+        self.assertEqual(self.h.wake("Bravo", action="pull")["mentions"], [])
+        third = self.h.post("Bravo", topic="t/fence", to=["Charlie"], body="three")
+        self.assertEqual(third["chain"], root["chain"])
+        self.assertEqual(third["hop"], 3)
+        self.assertTrue(third["delivered"])
+
+    def test_dispatch_precedence_is_claims_id_q_stream(self):
+        one = self.h.post("Alpha", topic="t/prec", to=["Bravo"], body="first")
+        two = self.h.post("Alpha", topic="t/prec", body="second")
+        claimed = self.h.claim("Alpha", unit="t/prec:job", holder_id=mint_ulid())
+        self.assertTrue(claimed["acquired"])
+        by_claims = self.h.read("Alpha", claims=True, id=one["id"], topic="t/prec")
+        self.assertEqual(len(by_claims["claims"]), 1)
+        self.assertNotIn("posts", by_claims)
+        by_id = self.h.read("Alpha", id=one["id"], q="second", after_seq=0)
+        self.assertEqual([post["id"] for post in by_id["posts"]], [one["id"]])
+        self.assertTrue(by_id["found"])
+        by_q = self.h.read("Alpha", q="first", after_seq=two["seq"])
+        self.assertEqual([post["id"] for post in by_q["posts"]], [one["id"]])
+        by_stream = self.h.read("Alpha", after_seq=two["seq"], topic="t/prec")
+        self.assertEqual(by_stream["posts"], [])
+
+    def test_ack_unions_seqs_and_through(self):
+        seqs = []
+        for index in range(3):
+            posted = self.h.post("Alpha", topic="t/ack", to=["Charlie"], body="m%d" % index)
+            seqs.append(posted["seq"])
+        union = self.h.wake("Charlie", action="ack", seqs=[seqs[2]], through=seqs[0])
+        self.assertEqual(union["acked"], 2)
+        self.assertEqual(union["pending"], 1)
+        again = self.h.wake("Charlie", action="ack", seqs=[seqs[2]], through=seqs[0])
+        self.assertEqual(again["acked"], 0)
+        self.assertEqual(again["pending"], 1)
+        remaining = self.h.wake("Charlie", action="pull")["mentions"]
+        self.assertEqual([mention["seq"] for mention in remaining], [seqs[1]])
+
+    def test_root_wake_opens_fresh_budget_bucket(self):
+        for index in range(6):
+            posted = self.h.post("Zulu", topic="t/rb", to=["Hotel"], body="z%d" % index)
+            self.assertEqual(posted["woken"], ["Hotel"])
+        self.assertEqual(
+            self.h.post("Zulu", topic="t/rb", to=["Hotel"], body="over")["skipped"],
+            [{"bot": "Hotel", "reason": "budget"}],
+        )
+        rooted = self.h.post("Alpha", topic="t/rb", to=["Hotel"], body="root", root=True)
+        self.assertTrue(rooted["delivered"])
+        self.assertEqual(rooted["woken"], ["Hotel"])
+        self.assertEqual(self.h.count_mentions("Hotel", rooted["chain"]), 1)
+        self.assertEqual(self.h.count_mentions("Hotel", "!Zulu"), 6)
+        self.assertEqual(
+            self.h.post("Zulu", topic="t/rb", to=["Hotel"], body="still-over")["skipped"],
+            [{"bot": "Hotel", "reason": "budget"}],
+        )
+
+    def test_claim_ttl_is_clamped(self):
+        now = int(time.time() * 1000)
+        short = self.h.claim("Alpha", unit="t/ttl:short", holder_id=mint_ulid(), ttl_ms=1)
+        self.assertTrue(short["acquired"])
+        self.assertGreaterEqual(short["lease_until"] - now, 1000)
+        self.assertLessEqual(short["lease_until"] - now, 5000)
+        long_lease = self.h.claim("Alpha", unit="t/ttl:long", holder_id=mint_ulid(), ttl_ms=10 ** 9)
+        self.assertTrue(long_lease["acquired"])
+        self.assertGreaterEqual(long_lease["lease_until"] - now, 599000)
+        self.assertLessEqual(long_lease["lease_until"] - now, 601000)
+
+    def test_release_of_unknown_unit_reports_missing(self):
+        denied = self.h.release("Alpha", unit="t/none:absent", holder_id=mint_ulid(), epoch=1)
+        self.assertTrue(denied["ok"])
+        self.assertFalse(denied["released"])
+        self.assertEqual(denied["reason"], "missing")
+        self.assertEqual(self.h.read("Alpha", claims=True, topic="t/none")["claims"], [])
+
+    def test_post_pending_is_a_hint_and_never_acks(self):
+        posted = self.h.post("Alpha", topic="t/hint", to=["Bravo"], body="one")
+        silent = self.h.post("Bravo", topic="t/hint", body="two")
+        self.assertEqual(silent["pending"], [posted["seq"]])
+        pull = self.h.wake("Bravo", action="pull")
+        self.assertEqual([mention["seq"] for mention in pull["mentions"]], [posted["seq"]])
+
+
 if __name__ == "__main__":
     unittest.main()
