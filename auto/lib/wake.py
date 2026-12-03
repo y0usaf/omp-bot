@@ -1,11 +1,10 @@
+import json
 import os
 import re
-import shutil
-import subprocess
+import time
 
 PLACEHOLDER = re.compile(r"\{([a-z_]+)\}")
 PROMPT_LIMIT = 4000
-DETAIL_LIMIT = 2000
 
 
 def render_template(template, ctx):
@@ -22,46 +21,34 @@ def render_template(template, ctx):
     return PLACEHOLDER.sub(sub, template)
 
 
-def resolve_msg_bin(root):
-    env = os.environ.get("OMP_BOT_MSG_BIN")
-    if env:
-        return os.path.abspath(os.path.expanduser(env))
-    local = os.path.join(root, "bin", "omp-bot-msg")
-    if os.path.isfile(local) and os.access(local, os.X_OK):
-        return local
-    return shutil.which("omp-bot-msg")
+HOPS = 4
 
 
-def deliver_wake(root, state, target_bot, text, timeout_sec=15):
-    msg_bin = resolve_msg_bin(root)
-    if not msg_bin:
-        return False, "omp-bot-msg not found"
-    env = os.environ.copy()
-    env["OMP_BOT_NAME"] = str(target_bot)
-    env["OMP_BOT_STATE"] = str(state)
+def deliver_wake(state, target_bot, text):
+    bot = str(target_bot or "")
+    if not re.match(r"^[A-Za-z0-9._-]+$", bot) or bot.startswith("."):
+        return False, f"bad bot name {bot!r}"
+    bot_dir = os.path.join(str(state), "bots", bot)
+    held_path = os.path.join(bot_dir, "wake.json")
+    hop = 1
     try:
-        proc = subprocess.run(
-            [msg_bin, str(target_bot)],
-            input=str(text),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-            timeout=max(1, int(timeout_sec)),
-            text=True,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return False, f"omp-bot-msg timed out after {timeout_sec}s"
+        with open(held_path, "r", encoding="utf-8") as fh:
+            hop = int(json.load(fh).get("hop") or 0) + 1
+    except (OSError, ValueError, TypeError, AttributeError):
+        hop = 1
+    if hop > HOPS:
+        return False, f"this chain has reached its limit of {HOPS} notes, so nothing was written"
+    ident = f"{int(time.time() * 1000):013d}-{os.urandom(4).hex()}"
+    queue = os.path.join(bot_dir, "wake")
+    try:
+        os.makedirs(queue, exist_ok=True)
+        tmp = os.path.join(queue, "." + ident)
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"id": ident, "text": str(text), "hop": hop}, fh)
+        os.replace(tmp, os.path.join(queue, ident + ".json"))
     except OSError as exc:
-        return False, f"omp-bot-msg failed to start: {exc}"
-    detail = ((proc.stdout or "") + (proc.stderr or "")).strip()
-    if len(detail) > DETAIL_LIMIT:
-        detail = detail[-DETAIL_LIMIT:]
-    if proc.returncode == 0:
-        return True, detail
-    if not detail:
-        detail = f"omp-bot-msg exited with code {proc.returncode}"
-    return False, detail
+        return False, f"could not write the note: {exc}"
+    return True, ""
 
 
 def should_wake(wake_cfg, status, output_hash, prev_output_hash):

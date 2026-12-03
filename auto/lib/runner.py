@@ -315,7 +315,7 @@ def _deliver(root, state, target, text, ok_label, fail_label):
     target = target or ""
     if not target:
         return f"{fail_label}: no target"
-    ok, detail = wake.deliver_wake(root, state, target, text)
+    ok, detail = wake.deliver_wake(state, target, text)
     if ok:
         return ok_label
     return f"{fail_label}: {detail}"

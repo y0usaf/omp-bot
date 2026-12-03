@@ -1,0 +1,120 @@
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { jsx, type UiNode } from "@oh-my-pi/pi-tui";
+import { ROOT, ROSTER, STATE } from "./paths";
+
+const HOPS = 4;
+
+export const HELPER = join(ROOT, "bin", "omp-bot-helper");
+
+function readJson(path) {
+	try {
+		return JSON.parse(readFileSync(path, "utf8"));
+	} catch {
+		return undefined;
+	}
+}
+
+function team() {
+	const bots = readJson(ROSTER);
+	return Array.isArray(bots) ? bots.map(bot => bot?.name).filter(Boolean) : [];
+}
+
+export function note(dir: string, text: string, hop = 1) {
+	const id = `${String(Date.now()).padStart(13, "0")}-${randomBytes(4).toString("hex")}`;
+	const queue = join(dir, "wake");
+	mkdirSync(queue, { recursive: true });
+	writeFileSync(join(queue, `.${id}`), JSON.stringify({ id, text, hop }));
+	renameSync(join(queue, `.${id}`), join(queue, `${id}.json`));
+}
+
+export default function wake(pi) {
+	const name = process.env.OMP_BOT_NAME;
+	if (!name) return;
+	pi.setLabel("Notes to self");
+	const dir = join(STATE, "bots", name);
+	const queue = join(dir, "wake");
+	const held = join(dir, "wake.json");
+	let current;
+	let ended = false;
+
+	pi.registerMessageRenderer("self-note", message => {
+		const text = String(message?.details?.text ?? "");
+		return jsx("card", {
+			role: "omp.custom",
+			variant: "bare",
+			head: [{ t: "Note to self", s: "muted" }],
+			children: [jsx("md", { text })],
+		}) as UiNode;
+	});
+
+	const next = () => {
+		if (existsSync(held)) return readJson(held);
+		const waiting = [];
+		try {
+			for (const file of readdirSync(queue)) if (file.endsWith(".json")) waiting.push(file);
+		} catch {}
+		waiting.sort();
+		for (const file of waiting) {
+			const path = join(queue, file);
+			const sent = readJson(path);
+			if (sent && typeof sent.text === "string") {
+				const note = { id: sent.id, text: sent.text, hop: Number(sent.hop) || 1 };
+				writeFileSync(held, JSON.stringify(note));
+				rmSync(path, { force: true });
+				return note;
+			}
+			rmSync(path, { force: true });
+		}
+		return undefined;
+	};
+
+	const words = note =>
+		[
+			"<self-note>",
+			"You sent this to yourself, e.g. from a background job reporting back. No reply goes anywhere; act on it." +
+				(note.hop >= HOPS ? " This chain is at its limit, so you can't note yourself again from here." : ""),
+			"",
+			note.text,
+			"</self-note>",
+		].join("\n");
+
+	pi.on("session_start", async (_event, ctx) => {
+		if (ctx.agent?.kind === "sub") return;
+		const tick = () => {
+			if (!ctx.isIdle() || ctx.hasPendingMessages()) return;
+			if (current) {
+				if (!ended) return;
+				current = undefined;
+				rmSync(held, { force: true });
+			}
+			const note = next();
+			if (!note) return;
+			current = note;
+			ended = false;
+			pi.sendMessage(
+				{ customType: "self-note", content: words(note), display: true, attribution: "agent", details: note },
+				{ triggerTurn: true },
+			);
+		};
+		ctx.setTimeout(() => ctx.setInterval(tick, 1000), 5000);
+	});
+
+	pi.on("before_agent_start", (event, ctx) =>
+		ctx.agent?.kind === "sub"
+			? undefined
+			: {
+					systemPrompt: [
+						...event.systemPrompt,
+						`You are the bot ${name}. To ask another bot on the team (${team().filter(bot => bot !== name).join(", ") || "nobody else yet"}), use board_post with \`to\` naming them: it wakes them, and their answer arrives as a new turn of yours, so end this one instead of waiting. Use the \`task\` tool for parallel or multi-step delegation (swarms); reserve \`${HELPER} start NAME <task>\` (also \`list\`, \`tail NAME\`, \`kill NAME\`) strictly for long-running background jobs that must survive your own restart (its result arrives as a note to yourself, so end your turn instead of waiting).`,
+					],
+				},
+	);
+
+	pi.on("agent_end", async (_event, ctx) => {
+		if (ctx.agent?.kind === "sub") return;
+		if (!current) return;
+		ended = true;
+	});
+}

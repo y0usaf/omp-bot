@@ -18,7 +18,6 @@ import { Mark } from "./marks.ts";
 const HOOKS = Symbol.for("finix.omp.nativeSurfaceHooks");
 const VOICE_MODE = Symbol.for("finix.omp-work-fold.voiceMode");
 const WORK_BLOCKS = Symbol.for("finix.omp-work-fold.blocks");
-const MAIL_META = Symbol.for("omp-bot.mail");
 const NAP_MS = Number(process.env.OMP_BOT_NAP_MS) || 45000;
 const HISTORY_CHUNK = 40;
 const IDLE = ["Ready when you are.", "What are we building?", "Standing by.", "Ask me anything."];
@@ -42,7 +41,6 @@ const DOING: Record<string, string> = {
 	fetch: "Doing some reading",
 	browser: "Clicking through pages",
 	message_helper: "Checking with another Bot",
-	mail: "Checking with another Bot",
 	wait: "Waiting on results",
 	ask: "Needs your input",
 };
@@ -54,7 +52,6 @@ const TOOL_MOOD: Record<string, string> = {
 	ast_edit: "writing",
 	wait: "waiting",
 	message_helper: "sending",
-	mail: "sending",
 };
 const MARK_STATE: Record<string, string> = {
 	thinking: "thinking",
@@ -578,19 +575,7 @@ function isHiddenNode(node: UiNode): boolean {
 	return false;
 }
 
-function findMailMeta(node: UiNode): { action: string; from: string; bot?: string } | undefined {
-	const direct = (node as unknown as Record<symbol, unknown>)[MAIL_META];
-	if (direct && typeof direct === "object") return direct as { action: string; from: string };
-	for (const child of node.children()) {
-		const found = (child as unknown as Record<symbol, unknown>)[MAIL_META];
-		if (found && typeof found === "object") return found as { action: string; from: string; bot?: string };
-	}
-	return undefined;
-}
-
 function eventInfo(block: UiNode): EventInfo | undefined {
-	const mail = findMailMeta(block);
-	if (mail) return { action: mail.action, name: mail.from, bot: mail.bot };
 	if (roleOf(block) !== "omp.user.collab") return undefined;
 	const name = headText(block).match(/^«(.+?)»/)?.[1]?.trim();
 	if (name) return { action: "Message from", name };

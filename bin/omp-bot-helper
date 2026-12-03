@@ -18,7 +18,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { send } from "../omp/mail.ts";
+import { note } from "../omp/wake.ts";
 import { STATE as RAW_STATE } from "../omp/paths.ts";
 
 type JobState =
@@ -278,7 +278,7 @@ function report(h: string) {
 	if (st?.summary) meta.push(`Summary: ${st.summary}`);
 	const header = `Helper ${n} ${stateLabel(h)}. Task: ${read(join(h, "task")).slice(0, 300)}`;
 	const body = meta.length ? `${header}\n${meta.join("\n")}\n\n${tail}\n\nFull output: ${join(h, "out")}` : `${header}\n\n${tail}\n\nFull output: ${join(h, "out")}`;
-	send(dir, bot, body, 1);
+	note(dir, body);
 }
 
 const parseIntClamped = (raw: string, flag: string, min: number, max: number) => {

@@ -12,7 +12,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from auto.lib import manifest, runner, schedule, store, wake
+from auto.lib import manifest, runner, schedule, store
 
 
 def log(message):
@@ -272,17 +272,6 @@ def cmd_validate(args):
         warnings.append(
             {"source": "global", "path": ROOT, "warning": "no global manifest path found"}
         )
-    wake_names = sorted(str(job.get("name") or "?") for job in jobs if isinstance(job.get("wake"), dict))
-    if wake_names:
-        msg_bin = wake.resolve_msg_bin(ROOT)
-        if not msg_bin:
-            warnings.append(
-                {
-                    "source": "wake",
-                    "path": ROOT,
-                    "warning": "omp-bot-msg not found for wake jobs: " + ", ".join(wake_names),
-                }
-            )
     if args.json:
         emit_json(
             {

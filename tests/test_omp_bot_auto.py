@@ -17,23 +17,6 @@ if ROOT not in sys.path:
 
 from auto.lib import schedule as sched
 
-FAKE_MSG = """#!/usr/bin/env python3
-import json
-import os
-import sys
-
-text = sys.stdin.read()
-record = {
-    "argv": sys.argv[1:],
-    "stdin": text,
-    "name": os.environ.get("OMP_BOT_NAME", ""),
-    "state": os.environ.get("OMP_BOT_STATE", ""),
-}
-with open(os.environ["OMP_TEST_WAKE_LOG"], "a", encoding="utf-8") as fh:
-    fh.write(json.dumps(record) + chr(10))
-sys.exit(0)
-"""
-
 FAKE_BOX = """#!/usr/bin/env python3
 import json
 import os
@@ -91,9 +74,7 @@ class Harness:
         self.tmp = tempfile.mkdtemp(prefix="omp-bot-auto-test-")
         self.state = os.path.join(self.tmp, "state")
         os.makedirs(os.path.join(self.state, "auto"), exist_ok=True)
-        self.wake_log = os.path.join(self.tmp, "wake.jsonl")
         self.box_log = os.path.join(self.tmp, "box.jsonl")
-        self.msg_bin = self._script("fake-msg", FAKE_MSG)
         self.box_bin = self._script("fake-box", FAKE_BOX)
         self.write_roster(bots)
         self.env = {
@@ -102,10 +83,8 @@ class Harness:
             "XDG_CONFIG_HOME": os.path.join(self.tmp, "config"),
             "XDG_STATE_HOME": os.path.join(self.tmp, "xdg-state"),
             "OMP_BOT_STATE": self.state,
-            "OMP_BOT_MSG_BIN": self.msg_bin,
             "OMP_BOT_BOX_EXEC_BIN": self.box_bin,
             "OMP_BOT_BOX_USERS": "{}",
-            "OMP_TEST_WAKE_LOG": self.wake_log,
             "OMP_TEST_BOX_LOG": self.box_log,
             "OMP_TEST_BOX_MODE": "ok",
             "PYTHONPATH": ROOT,
@@ -159,7 +138,23 @@ class Harness:
         return json.loads(proc.stdout)
 
     def wakes(self):
-        return read_jsonl(self.wake_log)
+        bots = os.path.join(self.state, "bots")
+        rows = []
+        for bot in os.listdir(bots) if os.path.isdir(bots) else []:
+            queue = os.path.join(bots, bot, "wake")
+            if not os.path.isdir(queue):
+                continue
+            for name in os.listdir(queue):
+                if name.endswith(".json"):
+                    rows.append((name, bot, os.path.join(queue, name)))
+        out = []
+        for _name, bot, path in sorted(rows):
+            with open(path, "r", encoding="utf-8") as fh:
+                note = json.loads(fh.read())
+            note["bot"] = bot
+            note["path"] = path
+            out.append(note)
+        return out
 
     def boxes(self):
         return read_jsonl(self.box_log)
@@ -606,10 +601,10 @@ class WakeTests(CliTestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         wakes = h.wakes()
         self.assertEqual(len(wakes), 1)
-        self.assertEqual(wakes[0]["stdin"], "ran w-always status=ok leave {unknown}")
-        self.assertEqual(wakes[0]["argv"], ["Alpha"])
-        self.assertEqual(wakes[0]["name"], "Alpha")
-        self.assertEqual(wakes[0]["state"], h.state)
+        self.assertEqual(wakes[0]["text"], "ran w-always status=ok leave {unknown}")
+        self.assertEqual(wakes[0]["bot"], "Alpha")
+        self.assertEqual(wakes[0]["hop"], 1)
+        self.assertTrue(wakes[0]["path"].startswith(os.path.join(h.state, "bots", "Alpha", "wake")))
 
     def test_on_ok_only(self):
         h = self.make()
@@ -628,7 +623,7 @@ class WakeTests(CliTestCase):
         self.assertEqual(h.cli("run", "w-ok-fail").returncode, 1)
         wakes = h.wakes()
         self.assertEqual(len(wakes), 1)
-        self.assertEqual(wakes[0]["stdin"], "ok w-ok")
+        self.assertEqual(wakes[0]["text"], "ok w-ok")
 
     def test_on_change(self):
         h = self.make()
@@ -652,7 +647,7 @@ class WakeTests(CliTestCase):
         self.assertEqual(h.cli("run", "w-change").returncode, 0)
         wakes = h.wakes()
         self.assertEqual(len(wakes), 2)
-        self.assertIn("two", wakes[1]["stdin"])
+        self.assertIn("two", wakes[1]["text"])
 
     def test_on_fail(self):
         h = self.make()
@@ -672,7 +667,7 @@ class WakeTests(CliTestCase):
         self.assertEqual(result["status"], "failed")
         wakes = h.wakes()
         self.assertEqual(len(wakes), 1)
-        self.assertEqual(wakes[0]["stdin"], "failed 7")
+        self.assertEqual(wakes[0]["text"], "failed 7")
 
     def test_pure_wake_without_command(self):
         h = self.make()
@@ -694,7 +689,7 @@ class WakeTests(CliTestCase):
         self.assertEqual(result["exit_code"], 0)
         wakes = h.wakes()
         self.assertEqual(len(wakes), 1)
-        self.assertEqual(wakes[0]["stdin"], "pure w-pure")
+        self.assertEqual(wakes[0]["text"], "pure w-pure")
 
     def test_wake_suppressed_when_disabled(self):
         h = self.make()
@@ -719,12 +714,12 @@ class WakeTests(CliTestCase):
         )
         for _ in range(3):
             self.assertEqual(h.cli("run", "flaky").returncode, 1)
-        alerts = [w for w in h.wakes() if "failed 3 time(s) in a row" in w["stdin"]]
+        alerts = [w for w in h.wakes() if "failed 3 time(s) in a row" in w["text"]]
         self.assertEqual(len(alerts), 1)
-        self.assertEqual(alerts[0]["argv"], ["Beta"])
-        self.assertEqual(alerts[0]["name"], "Beta")
+        self.assertEqual(alerts[0]["bot"], "Beta")
+        self.assertEqual(alerts[0]["hop"], 1)
         self.assertEqual(h.cli("run", "flaky").returncode, 1)
-        alerts = [w for w in h.wakes() if "failed 3 time(s) in a row" in w["stdin"]]
+        alerts = [w for w in h.wakes() if "failed 3 time(s) in a row" in w["text"]]
         self.assertEqual(len(alerts), 1)
         status = h.parse(h.cli("status", "--json"))
         entry = [j for j in status["jobs"] if j["name"] == "flaky"][0]
@@ -738,7 +733,7 @@ class WakeTests(CliTestCase):
         os.unlink(okfile)
         for _ in range(3):
             self.assertEqual(h.cli("run", "flaky").returncode, 1)
-        alerts = [w for w in h.wakes() if "failed 3 time(s) in a row" in w["stdin"]]
+        alerts = [w for w in h.wakes() if "failed 3 time(s) in a row" in w["text"]]
         self.assertEqual(len(alerts), 2)
 
 
