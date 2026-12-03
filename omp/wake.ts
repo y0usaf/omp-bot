@@ -70,13 +70,13 @@ export default function wake(pi) {
 		return undefined;
 	};
 
-	const words = note =>
+	const words = entry =>
 		[
 			"<self-note>",
 			"You sent this to yourself, e.g. from a background job reporting back. No reply goes anywhere; act on it." +
-				(note.hop >= HOPS ? " This chain is at its limit, so you can't note yourself again from here." : ""),
+				(entry.hop >= HOPS ? " This chain is at its limit, so you can't note yourself again from here." : ""),
 			"",
-			note.text,
+			entry.text,
 			"</self-note>",
 		].join("\n");
 
@@ -89,12 +89,12 @@ export default function wake(pi) {
 				current = undefined;
 				rmSync(held, { force: true });
 			}
-			const note = next();
-			if (!note) return;
-			current = note;
+			const entry = next();
+			if (!entry) return;
+			current = entry;
 			ended = false;
 			pi.sendMessage(
-				{ customType: "self-note", content: words(note), display: true, attribution: "agent", details: note },
+				{ customType: "self-note", content: words(entry), display: true, attribution: "agent", details: entry },
 				{ triggerTurn: true },
 			);
 		};
