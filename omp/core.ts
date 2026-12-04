@@ -30,6 +30,7 @@ export function abortedRun(file: string): number {
 		} catch {
 			return run;
 		}
+		if (entry?.type === "custom" && entry.customType === "session_activation") return run;
 		if (entry?.type !== "message") continue;
 		const message = entry.message;
 		if (message?.role !== "assistant") continue;

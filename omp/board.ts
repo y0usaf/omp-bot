@@ -13,6 +13,8 @@ const BODY_MAX = 65536;
 const TEXT_MAX = 16000;
 const WAKE_MS = 2000;
 const WAKE_FIRST_MS = 5000;
+const RETRY_MIN_MS = 30000;
+const RETRY_MAX_MS = 30 * 60000;
 const TIMEOUT_MS = 10000;
 const TTL_MS = 180000;
 const TRIES = 3;
@@ -98,6 +100,8 @@ let mayRoot = true;
 let answering = "";
 let fresh = [];
 let unacked = [];
+let retryMs = 0;
+let retryAt = 0;
 
 function token() {
 	const direct = value(process.env.OMP_BOARD_TOKEN).trim();
@@ -355,6 +359,7 @@ function renderMention(message) {
 async function tick() {
 	if (pulling || !session || !session.isIdle() || session.hasPendingMessages()) return;
 	if (awaiting && Date.now() - awaiting < 30000) return;
+	if (Date.now() < retryAt) return;
 	pulling = true;
 	try {
 		const answer = await call({ op: "wake", action: "pull", limit: 50 });
@@ -602,8 +607,12 @@ export default function board(api) {
 		const reason = event.messages?.findLast(message => message.role === "assistant")?.stopReason;
 		if (reason === "aborted" || reason === "error" || reason === "length") {
 			unacked = [];
+			retryMs = Math.min(RETRY_MAX_MS, retryMs ? retryMs * 2 : RETRY_MIN_MS);
+			retryAt = Date.now() + retryMs;
 			return;
 		}
+		retryMs = 0;
+		retryAt = 0;
 		const seqs = unacked;
 		unacked = [];
 		if (seqs.length === 0) return;
