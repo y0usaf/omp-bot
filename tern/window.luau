@@ -7,7 +7,6 @@ local TINTS = { "purple", "teal", "orange", "pink", "blue", "green", "yellow", "
 local TABS = tern.plugin.data .. "/../agent-tabs/kv.json"
 local AVATAR = tern.json.decode(tern.fs.read(tern.plugin.dir .. "/avatars.json"))
 local PARTS = { "shape", "color" }
-local MARK_MS = 100
 local LOOKS_PATH = (tern.getenv("XDG_CONFIG_HOME") or ((tern.getenv("HOME") or "") .. "/.config")) .. "/omp-bot/looks.json"
 local LOOK_ZOOM = "200.124%"
 local LOOK_EDGE = "drop-shadow(0.75px 0 0 rgba(30, 34, 43, 0.85)) drop-shadow(-0.75px 0 0 rgba(30, 34, 43, 0.85)) drop-shadow(0 0.75px 0 rgba(30, 34, 43, 0.85)) drop-shadow(0 -0.75px 0 rgba(30, 34, 43, 0.85))"
@@ -184,8 +183,21 @@ local function quote(s: string): string
 	return "'" .. s:gsub("'", "'\\''") .. "'"
 end
 
+local roster_raw = ""
+local roster_cache: { Bot } = {}
+
 local function roster(): { Bot }
-	return tern.json.decode(tern.fs.read(tern.fs.exists(ROSTER) and ROSTER or ROOT .. "/bots.json"))
+	local path = tern.fs.exists(ROSTER) and ROSTER or ROOT .. "/bots.json"
+	local raw = tern.fs.read(path)
+	if raw ~= roster_raw then
+		roster_raw = raw
+		roster_cache = tern.json.decode(raw)
+	end
+	return roster_cache
+end
+
+local function owner_file(name: string): string
+	return STATE .. "/bots/" .. name .. "/owner"
 end
 
 local HUES: { [string]: { bubble: { string }, primary: { string }, hover: { string }, text: { string } } } = {
@@ -232,20 +244,64 @@ local function accent_vars(color: string?): string?
 		.. "; --sand-focus: " .. pair(hue.bubble) .. ";"
 end
 local current: { Bot } = {}
-local banners: { [string]: { number } } = {}
-local installed: { [string]: string } = {}
 local faces = ""
+local avatars_css = ""
+local keyframes: { [string]: boolean } = {}
+local manifests: { [string]: any } = {}
+local MARK_STATES = {
+	"working",
+	"streaming",
+	"thinking",
+	"searching",
+	"waiting",
+	"writing",
+	"sending",
+	"blocked",
+	"finished",
+	"failed",
+	"poke-spin",
+	"poke-bounce",
+	"poke-nod",
+}
+local LOOKED = ":root:not(#bot):not(#mk):not(#mk3) "
 
-local function live_targets(bot: Bot): string
-	local parts = { "[data-role='omp.bot.mark.live/" .. bot.name .. "']" }
-	for _, pane in ipairs(banners[bot.name] or {}) do
-		parts[#parts + 1] = ":is(#tabbar, #banners) .tn-dk-c[data-pane='" .. pane .. "']"
+local function shape_manifest(shape: string): any
+	if manifests[shape] == nil then
+		manifests[shape] = tern.json.decode(tern.fs.read(tern.plugin.dir .. "/marks/" .. shape .. ".json"))
 	end
-	return ":is(" .. table.concat(parts, ", ") .. ")"
+	return manifests[shape]
 end
 
-local keyframes: { [string]: boolean } = {}
-local LOOKED = ":root:not(#bot):not(#mk):not(#mk3) "
+local function state_anim(manifest: any, st: string): string?
+	local intro, loop
+	if st == "working" then
+		intro = { "rest>Working_A" }
+		loop = { "Working_A" }
+	elseif st == "streaming" then
+		intro = { "rest>Streaming_A" }
+		loop = { "Streaming_A" }
+	else
+		local prog = manifest.programs[st]
+		if not prog then
+			return nil
+		end
+		intro = prog.intro
+		loop = prog.loop
+	end
+	local anims = {}
+	local at = 0
+	for _, key in ipairs(intro) do
+		local seg = manifest.segments[key]
+		local d = seg.frames / manifest.fps
+		anims[#anims + 1] = seg.name .. " " .. num(d) .. "s linear " .. num(at) .. "s 1 forwards"
+		at += d
+	end
+	for _, key in ipairs(loop) do
+		local seg = manifest.segments[key]
+		anims[#anims + 1] = seg.name .. " " .. num(seg.frames / manifest.fps) .. "s linear " .. num(at) .. "s infinite forwards"
+	end
+	return #anims > 0 and table.concat(anims, ",") or nil
+end
 
 local function looked_marks(img: string, still_sel: string, hero_sel: string, live_sel: string): { string }
 	return {
@@ -258,6 +314,7 @@ end
 
 local function show_avatars(bots: { Bot })
 	local shapes: { [string]: boolean } = {}
+	local by_shape: { [string]: { string } } = {}
 	local fallback = AVATAR.inks[AVATAR.fallback.color]
 	local rules = {}
 	local default = default_image()
@@ -274,22 +331,17 @@ local function show_avatars(bots: { Bot })
 		end
 	end
 	for _, bot in ipairs(bots) do
-		local vars = not LOOKS and accent_vars(look(bot).color)
-		if vars then
-			local own = "[data-role='omp.bot.mark.still/" .. bot.name .. "'], [data-role='omp.bot.mark.hero/" .. bot.name .. "'], [data-role='omp.bot.mark.live/" .. bot.name .. "'], [data-role='omp.bot.dock/" .. bot.name .. "']"
-			rules[#rules + 1] = ":root:not(#bot) :is(.sf-chat-reader:has(" .. own .. "), .tn-pane:not(:has([data-role='omp.inbox.root'])):has(" .. own .. ")) { " .. vars .. " }"
-		end
-	end
-	for _, bot in ipairs(bots) do
 		local still_sel = ":is([data-role='omp.bot.mark.still/" .. bot.name .. "'], [data-role='omp.bot.mark.event/" .. bot.name .. "'])"
 		local hero_sel = "[data-role='omp.bot.mark.hero/" .. bot.name .. "']"
-		local live_sel = "[data-role='omp.bot.mark.live/" .. bot.name .. "']"
+		local live_sel = ":is([data-role='omp.bot.mark.live/" .. bot.name .. "'], [data-role^='omp.bot.mark.live/" .. bot.name .. "/'])"
 		local img = look_image(bot.name)
 		if img then
 			table.move(looked_marks(img, still_sel, hero_sel, live_sel), 1, 4, #rules + 1, rules)
 		else
 			local got = look(bot)
 			shapes[got.shape] = true
+			by_shape[got.shape] = by_shape[got.shape] or {}
+			table.insert(by_shape[got.shape], bot.name)
 			rules[#rules + 1] = ":root:not(#bot):not(#mk) " .. live_sel .. "::before { background-image: url(\"marks/" .. got.shape .. "/rest.svgz\"); }"
 			for _, theme in ipairs({ "light", "dark" }) do
 				local root = theme == "dark" and ":root[data-theme='dark']:not(#bot):not(#mk) " or ":root:not(#bot):not(#mk) "
@@ -300,44 +352,39 @@ local function show_avatars(bots: { Bot })
 			end
 		end
 	end
+	if next(by_shape) ~= nil then
+		rules[#rules + 1] = ":root:not(#bot):not(#mk):not(#mk2) .sf-paused [data-role^='omp.bot.mark.live/']::before { animation-play-state: paused; }"
+		rules[#rules + 1] = ":root:not(#bot):not(#mk):not(#mk2) .sf-covered [data-role^='omp.bot.mark.live/']::before { animation-play-state: running !important; }"
+	end
+	for shape, names in by_shape do
+		local manifest = shape_manifest(shape)
+		for _, st in ipairs(MARK_STATES) do
+			local anim = state_anim(manifest, st)
+			if anim then
+				local sels = {}
+				for _, name in ipairs(names) do
+					sels[#sels + 1] = "[data-role='omp.bot.mark.live/" .. name .. "/" .. st .. "']"
+				end
+				local target = ":is(" .. table.concat(sels, ", ") .. ")"
+				local still_img = manifest.static[st] or manifest.static.idle
+				local fixed = "animation: none; background-image: url(\"" .. still_img .. "\"); background-size: 1em 1em; background-position: 0 0;"
+				rules[#rules + 1] = ":root:not(#bot):not(#mk):not(#mk2) " .. target .. "::before { animation: " .. anim .. "; animation-play-state: running; }"
+				rules[#rules + 1] = ":root.sf-still:not(#bot):not(#mk):not(#mk2) " .. target .. "::before, :root:not(#bot):not(#mk):not(#mk2) .sf-still " .. target .. "::before { " .. fixed .. " }"
+				rules[#rules + 1] = "@media (prefers-reduced-motion: reduce) { :root:not(#bot):not(#mk):not(#mk2) " .. target .. "::before { " .. fixed .. " } }"
+			end
+		end
+	end
 	for shape in shapes do
 		if not keyframes[shape] then
 			keyframes[shape] = true
 			tern.css("marks-" .. shape, tern.fs.read(tern.plugin.dir .. "/marks/" .. shape .. ".css"))
 		end
 	end
-	tern.css("avatars", table.concat(rules, "\n"))
-end
-
-local function show_marks()
-	local seen: { [string]: boolean } = {}
-	for _, bot in ipairs(current) do
-		seen[bot.name] = true
-		local dir = STATE .. "/bots/" .. bot.name
-		local mood = not look_image(bot.name) and tern.fs.exists(dir .. "/mood") and tern.fs.read(dir .. "/mood") or nil
-		if mood and mood:match("^%S+%s+%S+%s+(%S+)") ~= look(bot).shape then
-			mood = nil
-		end
-		local target = live_targets(bot)
-		local key = (mood or "") .. "|" .. target
-		if key ~= installed[bot.name] then
-			installed[bot.name] = key
-			local css = mood and tern.fs.exists(dir .. "/mark.css") and tern.fs.read(dir .. "/mark.css") or ""
-			css = css:gsub("%%MARK%%", target)
-			tern.css("mark-" .. bot.name, css)
-		end
+	local text = table.concat(rules, "\n")
+	if text ~= avatars_css then
+		avatars_css = text
+		tern.css("avatars", text)
 	end
-	for name in installed do
-		if not seen[name] then
-			installed[name] = nil
-			tern.css("mark-" .. name, "")
-		end
-	end
-end
-
-local function watch_marks()
-	tern.timer(MARK_MS, watch_marks)
-	pcall(show_marks)
 end
 
 local function clear_tints(cx: WindowCx)
@@ -369,7 +416,16 @@ local function show_faces(cx: WindowCx?)
 			owner[tab.id] = bot
 		end
 	end
-	local panes: { [string]: { number } } = {}
+	local pane_owner: { [number]: Bot } = {}
+	for _, bot in ipairs(current) do
+		local path = owner_file(bot.name)
+		if tern.fs.exists(path) then
+			local id = tonumber((tern.fs.read(path):match("^%s*(%d+)")))
+			if id then
+				pane_owner[id] = bot
+			end
+		end
+	end
 	local cards = {}
 	local rules = {}
 	local default = default_image()
@@ -378,10 +434,8 @@ local function show_faces(cx: WindowCx?)
 		rules[#rules + 1] = LOOKED .. ":is(#tabbar, #banners) .tn-dk-c[data-program='omp']::before { background-image: " .. default .. "; left: 0 !important; filter: var(--omp-look-edge, none) !important; }"
 	end
 	for _, pane in ipairs(cx.session:panes()) do
-		local bot = pane.tab and owner[pane.tab]
+		local bot = (pane.tab and owner[pane.tab]) or pane_owner[pane.pane]
 		if bot then
-			panes[bot.name] = panes[bot.name] or {}
-			table.insert(panes[bot.name], pane.pane)
 			local card = "[data-pane='" .. pane.pane .. "']"
 			cards[#cards + 1] = card
 			local selector = ":is(#tabbar, #banners) .tn-dk-c" .. card
@@ -393,9 +447,16 @@ local function show_faces(cx: WindowCx?)
 				rules[#rules + 1] = ":root:not(#bot) " .. selector .. " { --mk-ink: " .. inks(got.color).light .. "; }"
 				rules[#rules + 1] = ":root[data-theme='dark']:not(#bot) " .. selector .. " { --mk-ink: " .. inks(got.color).dark .. "; }"
 				rules[#rules + 1] = LOOKED .. selector .. "::before { background-image: url(\"marks/" .. got.shape .. "/rest.svgz\"); left: -1000px !important; filter: drop-shadow(1000px 0 0 var(--mk-ink, transparent)) !important; }"
+				local manifest = shape_manifest(got.shape)
+				local anim = state_anim(manifest, "working")
+				if anim then
+					local working = LOOKED .. ":is(#tabbar .tt.working, #banners .working) .tn-dk-c" .. card .. "::before"
+					rules[#rules + 1] = working .. " { animation: " .. anim .. "; animation-play-state: running; }"
+					rules[#rules + 1] = ":root.sf-still:not(#bot):not(#mk):not(#mk3) :is(#tabbar .tt.working, #banners .working) .tn-dk-c" .. card .. "::before { animation: none; background-image: url(\"" .. (manifest.static.working or manifest.static.idle) .. "\"); }"
+				end
 				local vars = accent_vars(got.color)
 				if vars and not LOOKS then
-					rules[#rules + 1] = ":root:not(#bot) .tn-pane[data-pane='" .. pane.pane .. "'] { " .. vars .. " }"
+					rules[#rules + 1] = ":root:not(#bot) .tn-pane[data-pane='" .. pane.pane .. "'], :root:not(#bot) .tn-pane[data-pane='" .. pane.pane .. "'] .sf-chat-reader { " .. vars .. " }"
 				end
 			end
 		end
@@ -406,24 +467,9 @@ local function show_faces(cx: WindowCx?)
 		table.insert(rules, 1, deck)
 	end
 	local text = table.concat(rules, "\n")
-	local function sig(map: { [string]: { number } }): string
-		local keys = {}
-		for name, ids in map do
-			local sorted = table.clone(ids)
-			table.sort(sorted)
-			keys[#keys + 1] = name .. "=" .. table.concat(sorted, ",")
-		end
-		table.sort(keys)
-		return table.concat(keys, ";")
-	end
-	local moved = sig(panes) ~= sig(banners)
-	banners = panes
 	if text ~= faces then
 		faces = text
 		tern.css("faces", text)
-	end
-	if moved then
-		pcall(show_marks)
 	end
 end
 
@@ -451,10 +497,6 @@ local function command(name: string, tint: string?): string
 end
 
 local registered = ""
-
-local function owner_file(name: string): string
-	return STATE .. "/bots/" .. name .. "/owner"
-end
 
 local function parked_pane(cx: WindowCx, name: string): number?
 	local path = owner_file(name)
@@ -485,14 +527,10 @@ local function register(bots: { Bot })
 	end
 end
 
-local shown = ""
-
 local function show(bots: { Bot })
 	current = bots
-	shown = tern.json.encode(bots)
 	show_avatars(bots)
 	register(bots)
-	pcall(show_marks)
 end
 
 local function open(cx: WindowCx, bot: Bot, new: boolean?)
@@ -864,17 +902,14 @@ end
 
 show(roster())
 
-for _, event in ipairs({ "focus", "tab_created", "tab_closed", "pane_created", "pane_closed", "agent_state" }) do
+for _, event in ipairs({ "tab_created", "tab_closed", "pane_created", "pane_closed", "title" }) do
 	tern.on(event, function(_ev, cx: WindowCx)
 		local bots = roster()
-		if tern.json.encode(bots) ~= shown then
+		if bots ~= current then
 			show(bots)
-		else
-			register(bots)
 		end
 		show_faces(cx)
 	end)
 end
 
 tern.timer(0, show_faces)
-tern.timer(0, watch_marks)

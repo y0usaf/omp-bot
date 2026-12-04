@@ -61,6 +61,7 @@ export function avatarOf(name: string, tint?: string): Look {
 
 export type Kind = "live" | "still" | "hero" | "event";
 
-export function drawAvatar(kind: Kind, name: string, poke = true) {
-	return jsx("col", { role: `omp.bot.mark.${kind}/${name}`, gap: "none", align: "center", ...(poke ? { actions: { click: "boop" } } : {}) });
+export function drawAvatar(kind: Kind, name: string, poke = true, state?: string) {
+	const role = state ? `omp.bot.mark.${kind}/${name}/${state}` : `omp.bot.mark.${kind}/${name}`;
+	return jsx("col", { role, gap: "none", align: "center", ...(poke ? { actions: { click: "boop" } } : {}) });
 }

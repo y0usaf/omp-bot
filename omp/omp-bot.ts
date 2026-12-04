@@ -1,4 +1,3 @@
-import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import {
 	computed,
@@ -13,7 +12,6 @@ import {
 	untrack,
 } from "@oh-my-pi/pi-tui";
 import { avatarOf, drawAvatar } from "./avatar.ts";
-import { Mark } from "./marks.ts";
 
 const HOOKS = Symbol.for("finix.omp.nativeSurfaceHooks");
 const VOICE_MODE = Symbol.for("finix.omp-work-fold.voiceMode");
@@ -65,6 +63,8 @@ const MARK_STATE: Record<string, string> = {
 	error: "thinking",
 };
 const SETTLE_MS = 8000;
+const POKES = ["spin", "bounce", "nod"];
+const POKE_MS = 1000;
 const KEYS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 const TIMERS = {
 	setTimeout: (fn: () => void, ms: number) => setTimeout(fn, ms),
@@ -288,8 +288,6 @@ class Bot {
 	name: string;
 	look: ReturnType<typeof avatarOf>;
 	tint: string;
-	mark: Mark | undefined;
-	markGen: number;
 	mood: string;
 	line: string;
 	hero: boolean;
@@ -301,8 +299,8 @@ class Bot {
 	intents: Map<string, string>;
 	tui: { requestRender?: () => void } | undefined;
 	clock: { setTimeout: (fn: () => void, ms: number) => unknown; clearTimer: (timer: unknown) => void } | undefined;
-	published: string | undefined;
-	live: boolean;
+	pokeState: string | undefined;
+	pokes: number;
 	moodAt: number;
 	awake: [string, string, number?];
 	timers: Record<string, unknown>;
@@ -312,8 +310,6 @@ class Bot {
 		this.name = process.env.OMP_BOT_NAME || "Pip";
 		this.look = avatarOf(this.name, process.env.OMP_BOT_TINT);
 		this.tint = this.look.tint;
-		this.mark = undefined;
-		this.markGen = -1;
 		this.mood = "idle";
 		this.line = pick(IDLE, Date.now());
 		this.hero = true;
@@ -325,8 +321,8 @@ class Bot {
 		this.intents = new Map();
 		this.tui = undefined;
 		this.clock = undefined;
-		this.published = undefined;
-		this.live = false;
+		this.pokeState = undefined;
+		this.pokes = 0;
 		this.moodAt = 0;
 		this.awake = ["idle", this.line];
 		this.timers = {};
@@ -345,15 +341,8 @@ class Bot {
 	}
 
 	render() {
-		this.publish();
 		this.tick.set(this.tick.peek() + 1);
 		this.tui?.requestRender?.();
-	}
-
-	moodFile() {
-		const state = process.env.OMP_BOT_STATE;
-		const name = process.env.OMP_BOT_NAME;
-		return state && name ? `${state}/bots/${name}` : undefined;
 	}
 
 	id() {
@@ -366,42 +355,8 @@ class Bot {
 		return this.mood === "happy" ? "finished" : this.mood === "error" ? "failed" : "idle";
 	}
 
-	publish(poke = false) {
-		if (!this.live) return;
-		const dir = this.moodFile();
-		if (!dir) return;
-		try {
-			const id = this.id();
-			const look = avatarOf(id, this.tint);
-			if (look.shape !== this.mark?.shape) {
-				this.look = look;
-				this.mark = new Mark(id, look.shape);
-				this.markGen = -1;
-			}
-			this.mark.enter(this.markState());
-			if (poke) this.mark.poke();
-			if (this.mark.gen === this.markGen) return;
-			const left = this.mark.expires();
-			if (left !== null) this.after("mark", Math.max(1000, left), () => this.mark?.renew() && this.publish());
-			mkdirSync(dir, { recursive: true });
-			writeFileSync(`${dir}/mark.css.tmp`, this.mark.css());
-			renameSync(`${dir}/mark.css.tmp`, `${dir}/mark.css`);
-			writeFileSync(`${dir}/mood.tmp`, `${this.mark.state} ${this.mark.gen} ${this.mark.shape}\n`);
-			renameSync(`${dir}/mood.tmp`, `${dir}/mood`);
-			this.markGen = this.mark.gen;
-			this.published = this.mark.state;
-		} catch {}
-	}
-
-	unpublish() {
-		const dir = this.moodFile();
-		if (!this.live) return;
-		this.live = false;
-		if (!dir || this.published === undefined) return;
-		this.published = undefined;
-		try {
-			rmSync(`${dir}/mood`, { force: true });
-		} catch {}
+	liveState() {
+		return this.pokeState ?? this.markState();
 	}
 
 	after(key: string, ms: number, fn: () => void) {
@@ -441,7 +396,13 @@ class Bot {
 
 	poke() {
 		this.wake();
-		this.publish(true);
+		if (!this.active) {
+			this.pokeState = `poke-${POKES[this.pokes++ % POKES.length]}`;
+			this.after("poke", POKE_MS, () => {
+				this.pokeState = undefined;
+				this.render();
+			});
+		}
 		this.render();
 		if (!this.active) this.nap();
 	}
@@ -524,7 +485,7 @@ function buildStatusNode(bot: Bot): UiNode {
 				const failed = !bot.active && bot.mood === "error";
 				const asking = bot.active && bot.mood === "blocked" && bot.running.size > 0;
 				const busy = bot.active && !asking && !failed;
-				const items: UiNode[] = [drawAvatar("live", bot.id()) as UiNode];
+				const items: UiNode[] = [drawAvatar("live", bot.id(), true, bot.liveState()) as UiNode];
 				if (busy) {
 					items.push(
 						jsx("shimmer", {
@@ -1061,8 +1022,6 @@ export default function ompBot(pi: ExtensionAPI) {
 		state.clock.sync();
 		listen();
 		mount();
-		bot.live = true;
-		bot.publish();
 		bot.nap();
 	}
 
@@ -1075,7 +1034,6 @@ export default function ompBot(pi: ExtensionAPI) {
 		unlisten = undefined;
 		unregisterHook?.();
 		unregisterHook = undefined;
-		bot.unpublish();
 	});
 
 	pi.registerCommand("bot", {
@@ -1102,6 +1060,8 @@ export default function ompBot(pi: ExtensionAPI) {
 		if ((ctx as unknown as { agent?: { kind?: string } }).agent?.kind === "sub") return;
 		bot.cancel("settle");
 		bot.cancel("nap");
+		bot.cancel("poke");
+		bot.pokeState = undefined;
 		bot.turnStart = bot.submitted || Date.now();
 		bot.submitted = 0;
 		bot.active = true;

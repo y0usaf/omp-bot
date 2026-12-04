@@ -1,4 +1,4 @@
-:root:not(#bot) .sf-main:has(> [data-role='omp.inbox.root']) {
+:root:not(#bot) .sf-main:not(.sf-chat-reader):has(> [data-role='omp.inbox.root']) {
 	padding: 0;
 	gap: 0;
 	background: var(--sand-bg-pane, var(--page));
