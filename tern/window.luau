@@ -387,15 +387,78 @@ local function show_avatars(bots: { Bot })
 	end
 end
 
-local function clear_tints(cx: WindowCx)
+local function local_sets(cx: WindowCx): ({ [number]: boolean }?, { [number]: boolean }?)
+	if not cx.hosts then
+		return nil, nil
+	end
+	local ok, list = pcall(function()
+		return cx.hosts:list()
+	end)
+	if not ok or type(list) ~= "table" then
+		return nil, nil
+	end
+	local sessions: { [number]: boolean } = {}
+	local panes: { [number]: boolean } = {}
+	local found = false
+	for _, host in ipairs(list) do
+		if host.kind == "local" then
+			found = true
+			for _, id in ipairs(host.sessions or {}) do
+				sessions[id] = true
+			end
+			for _, id in ipairs(host.panes or {}) do
+				panes[id] = true
+			end
+		end
+	end
+	if not found then
+		return nil, nil
+	end
+	return sessions, panes
+end
+
+local function is_local_tab(tab: any, sessions: { [number]: boolean }?, panes: { [number]: boolean }?): boolean
+	if sessions and tab.session ~= nil then
+		return sessions[tab.session] == true
+	end
+	if panes and tab.pane ~= nil then
+		return panes[tab.pane] == true
+	end
+	return true
+end
+
+local function is_local_pane(pane: any, panes: { [number]: boolean }?): boolean
+	if panes then
+		return panes[pane.pane] == true
+	end
+	return true
+end
+
+local function ensure_local_host(cx: WindowCx)
+	if not cx.hosts then
+		return
+	end
+	local ok, cur = pcall(function()
+		return cx.hosts:current()
+	end)
+	if ok and cur and cur.kind ~= "local" then
+		pcall(function()
+			cx.hosts:switch("local")
+		end)
+	end
+end
+
+local function clear_tints(cx: WindowCx, local_sessions: { [number]: boolean }?, local_panes: { [number]: boolean }?)
 	local by_name: { [string]: Bot } = {}
 	for _, bot in ipairs(current) do
 		by_name[bot.name] = bot
 	end
 	for _, tab in ipairs(cx.session:tabs()) do
-		local bot = tab.name and by_name[tab.name]
-		if bot and bot.tint and tab.color == bot.tint then
-			cx.layout:color_tab(tab.id, nil)
+		if is_local_tab(tab, local_sessions, local_panes) then
+			local bot = tab.name and by_name[tab.name]
+			if bot and bot.tint and tab.color == bot.tint then
+				cx.layout:color_tab(tab.id, nil)
+			end
 		end
 	end
 end
@@ -404,16 +467,19 @@ local function show_faces(cx: WindowCx?)
 	if not cx then
 		return
 	end
-	clear_tints(cx)
+	local local_sessions, local_panes = local_sets(cx)
+	clear_tints(cx, local_sessions, local_panes)
 	local by_name: { [string]: Bot } = {}
 	for _, bot in ipairs(current) do
 		by_name[bot.name] = bot
 	end
 	local owner: { [number]: Bot } = {}
 	for _, tab in ipairs(cx.session:tabs()) do
-		local bot = tab.name and by_name[tab.name]
-		if bot then
-			owner[tab.id] = bot
+		if is_local_tab(tab, local_sessions, local_panes) then
+			local bot = tab.name and by_name[tab.name]
+			if bot then
+				owner[tab.id] = bot
+			end
 		end
 	end
 	local pane_owner: { [number]: Bot } = {}
@@ -434,7 +500,7 @@ local function show_faces(cx: WindowCx?)
 		rules[#rules + 1] = LOOKED .. ":is(#tabbar, #banners) .tn-dk-c[data-program='omp']::before { background-image: " .. default .. "; left: 0 !important; filter: var(--omp-look-edge, none) !important; }"
 	end
 	for _, pane in ipairs(cx.session:panes()) do
-		local bot = (pane.tab and owner[pane.tab]) or pane_owner[pane.pane]
+		local bot = is_local_pane(pane, local_panes) and ((pane.tab and owner[pane.tab]) or pane_owner[pane.pane]) or nil
 		if bot then
 			local card = "[data-pane='" .. pane.pane .. "']"
 			cards[#cards + 1] = card
@@ -474,10 +540,28 @@ local function show_faces(cx: WindowCx?)
 end
 
 local function open_names(cx: WindowCx): { [string]: number }
+	local local_sessions, local_panes = local_sets(cx)
 	local names = {}
 	for _, tab in ipairs(cx.session:tabs()) do
-		if tab.name then
+		if is_local_tab(tab, local_sessions, local_panes) and tab.name then
 			names[tab.name] = tab.pane
+		end
+	end
+	local live_local: { [number]: boolean } = {}
+	for _, pane in ipairs(cx.session:panes()) do
+		if is_local_pane(pane, local_panes) and not pane.parked and pane.exited == nil then
+			live_local[pane.pane] = true
+		end
+	end
+	for _, bot in ipairs(roster()) do
+		if not names[bot.name] then
+			local path = owner_file(bot.name)
+			if tern.fs.exists(path) then
+				local id = tonumber((tern.fs.read(path):match("^%s*(%d+)")))
+				if id and live_local[id] then
+					names[bot.name] = id
+				end
+			end
 		end
 	end
 	return names
@@ -499,6 +583,7 @@ end
 local registered = ""
 
 local function parked_pane(cx: WindowCx, name: string): number?
+	local _, local_panes = local_sets(cx)
 	local path = owner_file(name)
 	if not tern.fs.exists(path) then
 		return nil
@@ -508,7 +593,7 @@ local function parked_pane(cx: WindowCx, name: string): number?
 		return nil
 	end
 	for _, pane in ipairs(cx.session:panes()) do
-		if pane.pane == id and pane.parked and pane.exited == nil then
+		if is_local_pane(pane, local_panes) and pane.pane == id and pane.parked and pane.exited == nil then
 			return pane.pane
 		end
 	end
@@ -534,6 +619,7 @@ local function show(bots: { Bot })
 end
 
 local function open(cx: WindowCx, bot: Bot, new: boolean?)
+	ensure_local_host(cx)
 	local tab: number? = nil
 	if not new then
 		local parked = parked_pane(cx, bot.name)
@@ -600,8 +686,9 @@ local function stage(cx: WindowCx)
 	for _, bot in ipairs(roster()) do
 		bots[bot.name] = true
 	end
+	local local_sessions, local_panes = local_sets(cx)
 	for _, tab in ipairs(cx.session:tabs()) do
-		if not (tab.name and bots[tab.name]) then
+		if is_local_tab(tab, local_sessions, local_panes) and not (tab.name and bots[tab.name]) then
 			cx.layout:close(tab.pane)
 		end
 	end
@@ -693,6 +780,7 @@ local function focus_bot(cx: WindowCx, name: string)
 	end
 	local pane = open_names(cx)[name]
 	if pane then
+		ensure_local_host(cx)
 		if not (bot and replace_exited(cx, pane, bot)) then
 			cx.layout:focus(pane)
 		end

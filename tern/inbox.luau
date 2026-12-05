@@ -173,7 +173,37 @@ local function scan_surface(surf: any, on_node: (any) -> (), on_more: () -> ())
 	scan_tree(surf.layer, on_node, on_more)
 end
 
-local function probe_bot_surface(cx: WindowCx, bot_name: string): SurfaceProbe
+local function local_sets(cx: WindowCx): ({ [number]: boolean }?, { [number]: boolean }?)
+	if not cx.hosts then
+		return nil, nil
+	end
+	local ok, list = pcall(function()
+		return cx.hosts:list()
+	end)
+	if not ok or type(list) ~= "table" then
+		return nil, nil
+	end
+	local sessions: { [number]: boolean } = {}
+	local panes: { [number]: boolean } = {}
+	local found = false
+	for _, host in ipairs(list) do
+		if host.kind == "local" then
+			found = true
+			for _, id in ipairs(host.sessions or {}) do
+				sessions[id] = true
+			end
+			for _, id in ipairs(host.panes or {}) do
+				panes[id] = true
+			end
+		end
+	end
+	if not found then
+		return nil, nil
+	end
+	return sessions, panes
+end
+
+local function probe_bot_surface(cx: WindowCx, bot_name: string, state: string): SurfaceProbe
 	local empty: SurfaceProbe = {
 		is_live = false,
 		capped = false,
@@ -181,17 +211,30 @@ local function probe_bot_surface(cx: WindowCx, bot_name: string): SurfaceProbe
 		has_card = false,
 		legends = {},
 	}
+	local local_sessions, local_panes = local_sets(cx)
 	local tabs: { [number]: boolean } = {}
 	for _, tab in ipairs(cx.session:tabs()) do
-		if tab.name == bot_name then
+		local is_local = (local_sessions and tab.session ~= nil and local_sessions[tab.session])
+			or (not local_sessions and (not local_panes or (tab.pane ~= nil and local_panes[tab.pane])))
+		if is_local and tab.name == bot_name then
 			tabs[tab.id] = true
+		end
+	end
+	local owner_id: number? = nil
+	if state ~= "" then
+		local owner_path = state .. "/bots/" .. bot_name .. "/owner"
+		if tern.fs.exists(owner_path) then
+			owner_id = tonumber((tern.fs.read(owner_path):match("^%s*(%d+)")))
 		end
 	end
 	local pane_id: number? = nil
 	for _, pane in ipairs(cx.session:panes()) do
-		if pane.tab and tabs[pane.tab] and pane.kind == "agent" and pane.exited == nil and not pane.parked then
-			pane_id = pane.pane
-			break
+		local is_local = not local_panes or local_panes[pane.pane] == true
+		if is_local and pane.kind == "agent" and pane.exited == nil and not pane.parked then
+			if (pane.tab and tabs[pane.tab]) or (owner_id ~= nil and pane.pane == owner_id) then
+				pane_id = pane.pane
+				break
+			end
 		end
 	end
 	if not pane_id then
@@ -579,7 +622,7 @@ local function init(deps: Deps)
 		for i = 1, limit do
 			local item = items[i]
 			if probes[item.bot] == nil then
-				probes[item.bot] = probe_bot_surface(cx, item.bot)
+				probes[item.bot] = probe_bot_surface(cx, item.bot, deps.state)
 			end
 			local st = classify_row(item, probes[item.bot])
 			states[item.bot .. "\0" .. item.id] = st
