@@ -81,11 +81,9 @@ function replayNotices(pi, ctx) {
 }
 
 export function installQuietDone(pi) {
-	for (const type of ["done-check", "work"]) {
-		pi.registerMessageRenderer(type, (message, options) =>
-			message?.details?.passed === true ? renderQuietDone(message, options?.expanded) : undefined,
-		);
-	}
+	pi.registerMessageRenderer("done-check", (message, options) =>
+		message?.details?.passed === true ? renderQuietDone(message, options?.expanded) : undefined,
+	);
 	pi.on("session_start", async (_event, ctx) => {
 		if (ctx.agent?.kind === "sub") return;
 		ctx.setTimeout(() => replayNotices(pi, ctx), 1000);
@@ -108,7 +106,7 @@ function log(entry) {
  * idle session still keeps both; the notice replays at the next start. No
  * `deliverAs` and no `triggerTurn`, so an idle append starts no turn.
  *
- * @param {{ask?: string, check?: string, output?: string, note?: string, type?: string, agent?: string}} done
+ * @param {{ask?: string, check?: string, output?: string, note?: string, agent?: string}} done
  */
 export function announceDone(pi, done, ctx) {
 	const ask = String(done.ask ?? "").replace(/\s+/g, " ").trim() || "helper";
@@ -119,9 +117,9 @@ export function announceDone(pi, done, ctx) {
 	if (check) content.push(`\`${check}\``);
 	if (output) content.push(output.length > TAIL ? `${output.slice(0, TAIL)}…` : output);
 	const payload = {
-		customType: done.type ?? "done-check",
+		customType: "done-check",
 		content: content.join("\n\n"),
-		display: done.type === "work",
+		display: false,
 		attribution: "agent",
 		details: { passed: true, ask },
 	};
