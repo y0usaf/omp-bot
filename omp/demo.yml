@@ -1,9 +1,3 @@
 advisor:
   enabled: false
-display:
-  collapseCompacted: false
-  hideToolActivity: true
 personality: none
-startup:
-  quiet: true
-hideThinkingBlock: true
