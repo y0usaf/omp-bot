@@ -14,13 +14,14 @@ A bot is an ordinary omp session with a few extensions from this repo loaded. It
 
 | Command | Does |
 | --- | --- |
-| `bin/omp-bot NAME [--create TINT] [omp args...]` | Open a bot in any terminal. `--create TINT` adds it to the roster first. |
+| `bin/omp-bot NAME [--create TINT] [omp args...]` | Open a bot in any terminal. `--create TINT` adds it to the roster first. For a served bot it attaches to the running bot instead. |
 | `bin/omp-bot-remove NAME [--purge]` | Take a bot off the roster and archive its conversation; `--purge` also deletes its persisted folders. |
 | `bin/omp-bot-ctl restart BOT` | Restart a bot once its turn ends; its tab reopens the same conversation. |
 | `bin/omp-bot-avatar NAME JSON` / `--name` | Write or clear a bot's `avatar` parts. |
 | `bin/omp-bot-memory NAME` | Run that bot's OptChat summariser. |
 | `bin/omp-bot-demo [--headless\\|--stop]` | Open a separate Tern window with only the bots. |
 | `bin/omp-bot-health` | Report whether a boxed bot's box answers over ssh. |
+| `bin/omp-bot-serve NAME` | Run a bot with no terminal open, on a pseudo-terminal of its own that `bin/omp-bot NAME` attaches to; for a service manager to start and restart. |
 | `bin/omp-bot-box` | Run a boxed bot's omp inside omp-box; `bin/omp-bot` calls it. |
 
 In Tern, the `tern/` plugin adds **Bots: Open all**, **Bots: Open bot**, **Bots: Open inbox** (`Ctrl+Alt+Q`), **Bots: Remove bot** and **Bots: Change avatar** to the palette, plus each bot's avatar in its tab (the tab bar and the vertical tab list), header, messages and Tern's own notification card under every look (`tern/avatars.css`, `tern/deck.css`, `tern/side.css`), and the base style of the chat's own cards and working row (`tern/chat.css`). A pane counts as a bot's when its tab carries the bot's name or the bot's `owner` file names the pane. Stock omp only lets an extension add widgets to the dock, and Tern's pane carries no pane id, so bot mode marks its dock with an `omp.bot.top/NAME` node: from it the plugin draws the header pill (avatar and name) over the top of that chat and hides omp's own working tail there, and while a turn runs the dock's working row (the avatar playing the turn's mood, the status line and the time) stands in for it.
@@ -31,7 +32,7 @@ To try prompts safely, set `OMP_BOT_NO_TOOLS=1` and a throwaway `OMP_BOT_STATE`.
 
 ## Dependencies
 
-omp, jq and flock on `PATH`, and Tern for tabs. A boxed bot also needs bash, ssh, tar and finix's `omp-box`. Bot memory needs OptChat (from finix's `modules/dev/ai/omp/optchat`).
+omp, jq and flock on `PATH`, and Tern for tabs. A boxed bot also needs bash, ssh, tar and finix's `omp-box`. Bot memory needs OptChat (from finix's `modules/dev/ai/omp/optchat`). A served bot needs dtach.
 
 ## Roster
 
@@ -77,7 +78,8 @@ Boxed bots also read `OMP_BOT_BOX_SSH_CONFIG`, `OMP_BOT_BOX_STATUS`, `OMP_BOT_BO
 
 ## How it works
 
-- **One process per bot.** `bots/NAME/lock` keeps a bot from running twice. A bot runs while its tab is open and stops when the tab closes.
+- **One process per bot.** `bots/NAME/lock` keeps a bot from running twice. A bot runs while its tab is open and stops when the tab closes, unless it is served.
+- **Served bots.** `bin/omp-bot-serve NAME` runs the bot under `dtach -N` on `$XDG_RUNTIME_DIR/omp-bot/NAME.sock`, in the foreground, so a service manager starts it and restarts it when it ends; it waits while the bot is open in a terminal. While that socket exists, `bin/omp-bot NAME` is a viewer: it attaches with `dtach -a`, closing it detaches and leaves the bot running, and any number of viewers share the one bot. omp asks once, as it starts, whether Tern draws it, so each viewer asks the bot to restart in place (the same conversation, once its turn ends) to draw natively in the viewer's pane; until then the pane shows omp's own terminal view. A viewer writes its pane to `bots/NAME/owner`, which the served bot leaves alone, so Tern shows the bot's avatar on it.
 - **One conversation.** Each start resumes the bot's latest session, and `--restore` goes on with the helpers it was running: an interrupted helper finishes its job and its result arrives as the ordinary background-job result. To restart, the launcher re-executes the current `omp-bot` on `PATH` in the same tab, so a restart after an update runs the new code.
 - **Helpers rarely die.** `omp/supervise.ts` records every helper under `bots/NAME/helpers/`. A helper that finished while the process was down or mid-turn, so its result was never delivered, is handed to the bot on the next start as a `<task-result recovered="restart">` notice; it is offered again on every start until an answered turn follows the notice, so a crash in between cannot strand the result.
 - **Memory.** The model never gets the whole transcript. It gets an OptChat summary tree of the conversation and the latest turns raw. `zoom` reads any part back, also for another bot's memory, read-only.

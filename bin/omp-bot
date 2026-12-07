@@ -33,6 +33,12 @@ bot=$(jq -ce --arg n "$name" '.[] | select(.name == $n)' "$state/bots.json") || 
 field() { printf '%s' "$bot" | jq -r --arg k "$1" '.[$k] // empty'; }
 dir=$state/bots/$name
 mkdir -p "$dir/sessions"
+sock=${XDG_RUNTIME_DIR:-/tmp}/omp-bot/$name.sock
+if [ -z "${OMP_BOT_SERVED:-}" ] && [ -S "$sock" ]; then
+	[ -z "${TERN_PANE:-}" ] || { printf '%s\n' "$TERN_PANE" >"$dir/owner.tmp" && mv -f "$dir/owner.tmp" "$dir/owner"; }
+	(sleep 1; : >"$dir/restart") &
+	exec dtach -a "$sock" -E -z -r winch
+fi
 home() { case $1 in "~") printf '%s\n' "$HOME" ;; "~/"*) printf '%s\n' "$HOME/${1#"~/"}" ;; *) printf '%s\n' "$1" ;; esac; }
 paths=$(printf '%s' "$bot" | jq -r '.persist // [] | .[]' | while IFS= read -r path; do
 	path=$(home "$path")
@@ -180,7 +186,7 @@ while :; do
 	[ "$memory" != optchat ] || flock -n -E 75 -o "$dir/lock" "$root/bin/omp-bot-trim" "$dir/sessions" || true
 	session=$(ls -t "$dir/sessions"/*.jsonl 2>/dev/null | head -n 1) || session=
 	started=$(date +%s)
-	flock -n -E 75 -o "$dir/lock" sh -c 'owner=$1; shift; if [ -n "${TERN_PANE:-}" ]; then printf "%s\n" "$TERN_PANE" >"$owner.tmp" && mv -f "$owner.tmp" "$owner"; else rm -f "$owner"; fi; exec "$@"' _ "$dir/owner" "$omp" -e "$root/omp/omp-bot.ts" ${session:+--restore} ${session:+"$session"} "$@" || code=$?
+	flock -n -E 75 -o "$dir/lock" sh -c 'owner=$1; shift; if [ -n "${TERN_PANE:-}" ]; then printf "%s\n" "$TERN_PANE" >"$owner.tmp" && mv -f "$owner.tmp" "$owner"; elif [ -z "${OMP_BOT_SERVED:-}" ]; then rm -f "$owner"; fi; exec "$@"' _ "$dir/owner" "$omp" -e "$root/omp/omp-bot.ts" ${session:+--restore} ${session:+"$session"} "$@" || code=$?
 	if [ "$code" = 75 ]; then
 		if [ "$reclaims" -lt 2 ] && reclaim_detached; then
 			reclaims=$((reclaims + 1))
