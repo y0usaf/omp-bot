@@ -16,9 +16,12 @@ function readJson(path) {
 	}
 }
 
-function team() {
+function team(self) {
 	const bots = readJson(ROSTER);
-	return Array.isArray(bots) ? bots.map(bot => bot?.name).filter(Boolean) : [];
+	if (!Array.isArray(bots)) return [];
+	return bots
+		.filter(bot => bot?.name && bot.name !== self)
+		.map(bot => (typeof bot.via === "string" && bot.via && bot.via !== self ? `${bot.name} (reached via ${bot.via})` : bot.name));
 }
 
 export function note(dir: string, text: string, hop = 1) {
@@ -107,7 +110,7 @@ export default function wake(pi) {
 			: {
 					systemPrompt: [
 						...event.systemPrompt,
-						`You are the bot ${name}. To ask another bot on the team (${team().filter(bot => bot !== name).join(", ") || "nobody else yet"}), use board_post with \`to\` naming them: it wakes them, and their answer arrives as a new turn of yours, so end this one instead of waiting. Use the \`task\` tool for parallel or multi-step delegation (swarms); reserve \`${HELPER} start NAME <task>\` (also \`list\`, \`tail NAME\`, \`kill NAME\`) strictly for long-running background jobs that must survive your own restart (its result arrives as a note to yourself, so end your turn instead of waiting).`,
+						`You are the bot ${name}. To ask another bot on the team (${team(name).join(", ") || "nobody else yet"}), use board_post with \`to\` naming them: it wakes them, and their answer arrives as a new turn of yours, so end this one instead of waiting. Use the \`task\` tool for parallel or multi-step delegation (swarms); reserve \`${HELPER} start NAME <task>\` (also \`list\`, \`tail NAME\`, \`kill NAME\`) strictly for long-running background jobs that must survive your own restart (its result arrives as a note to yourself, so end your turn instead of waiting).`,
 					],
 				},
 	);

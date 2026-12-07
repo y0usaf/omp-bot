@@ -47,6 +47,7 @@ omp, jq and flock on `PATH`, and Tern for tabs. A boxed bot also needs bash, ssh
 | `persist` | Folders under `~` that must survive a reboot. |
 | `box` | `true` runs the bot's omp inside omp-box. |
 | `secrets` | The shared secrets a boxed bot may read, by name. Without it a boxed bot gets none, so sharing a secret never quietly hands it to every bot. |
+| `via` | Another bot that other bots reach this one through: a bot's `board_post` naming this bot wakes `via` instead, and its prompt lists this bot as reached via it. Only `via` itself and sessions that are not bots (the user's own) address this bot directly. |
 | `avatar` | Shape and colour overriding the ones the name picks: `{"shape": "hex", "color": "violet"}`. |
 | | Shape and colour names are in `tern/avatars.json`. **Bots: Change avatar** in Tern's palette writes this field, a pick part at a time, with the bot redrawn straight away; its **From name** row deletes it. |
 

@@ -240,7 +240,7 @@ done'
 
 roster_json='[]'
 if [ -r "$state/bots.json" ]; then
-	roster_json=$(jq -c --arg n "$name" 'map(if .name == $n then . else {name, tint, avatar} end)' "$state/bots.json")
+	roster_json=$(jq -c --arg n "$name" 'map(if .name == $n then . else {name, tint, avatar, via} end)' "$state/bots.json")
 fi
 prelude_args=("$(map_path "$state")" "$(map_path "$dir")" "$(map_path "$cache")" "$root" "${OMP_BOT_BOX_EXT:-}" "${#required_mounts[@]}" "${required_mounts[@]}" "${!tops[@]}")
 prelude_q=

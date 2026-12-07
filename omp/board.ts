@@ -5,6 +5,7 @@ import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { jsx, type UiNode } from "@oh-my-pi/pi-tui";
+import { ROSTER } from "./paths";
 
 const ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const STUB = '<board-mention from="board">';
@@ -235,6 +236,26 @@ function recipients(post) {
 	return [];
 }
 
+function route(to) {
+	const me = value(process.env.OMP_BOT_NAME);
+	if (!me) return { to, notes: [] };
+	let roster;
+	try {
+		roster = JSON.parse(readFileSync(ROSTER, "utf8"));
+	} catch {
+		roster = [];
+	}
+	const via = new Map((Array.isArray(roster) ? roster : []).filter(bot => typeof bot?.name === "string" && typeof bot?.via === "string" && bot.via).map(bot => [bot.name, bot.via]));
+	const notes = [];
+	const out = to.map(name => {
+		const hop = via.get(name);
+		if (!hop || hop === me || name === me) return name;
+		notes.push(`${name} is reached via ${hop}, so ${hop} was addressed instead`);
+		return hop;
+	});
+	return { to: [...new Set(out)], notes };
+}
+
 function posted(answer) {
 	const lines = [];
 	if (answer.replayed) lines.push(`already stored as seq ${answer.seq} (id ${value(answer.id)}, hop ${answer.hop}); replay, nothing was written again`);
@@ -442,7 +463,8 @@ function register(pi) {
 				if (Buffer.byteLength(topic) > 256) return { content: [{ type: "text", text: "topic is longer than 256 bytes" }], details: { ok: false, error: "bad_request" } };
 				if (!body.trim()) return { content: [{ type: "text", text: "board_post needs a body" }], details: { ok: false, error: "bad_request" } };
 				if (Buffer.byteLength(body) > BODY_MAX) return { content: [{ type: "text", text: `body is ${Buffer.byteLength(body)} bytes; the board caps a post at ${BODY_MAX}` }], details: { ok: false, error: "bad_request" } };
-				const request: Record<string, unknown> = { op: "post", id, topic, to, body };
+				const routed = route(to);
+				const request: Record<string, unknown> = { op: "post", id, topic, to: routed.to, body };
 				const reply = value(params?.reply_to).trim() || (isSub ? "" : answering);
 				if (reply) request.reply_to = reply;
 				rooted = isSub ? false : takeRoot() && mayRoot;
@@ -457,7 +479,8 @@ function register(pi) {
 				}
 				if (!answer.ok && rooted && !unrooted) root = true;
 				if (!answer.ok) return { content: [{ type: "text", text: `not posted: ${failure(answer)}` }], details: answer };
-				return { content: [{ type: "text", text: unrooted ? `${posted(answer)}\nthis token may not mint a chain, so the post joined the chain it was already in` : posted(answer) }], details: answer };
+				const text = [posted(answer), ...(unrooted ? ["this token may not mint a chain, so the post joined the chain it was already in"] : []), ...routed.notes].join("\n");
+				return { content: [{ type: "text", text }], details: answer };
 			} catch (error) {
 				const message = reason(error);
 				const landed = unsure(error) ? (rooted ? "; it may already be stored as its own chain, so read the board before posting it again" : `; it may already be stored, so board_read id=${id} before retrying`) : "";
