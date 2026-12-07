@@ -294,7 +294,6 @@ class Bot {
 	turnStart: number;
 	submitted: number;
 	active: boolean;
-	stopped: boolean;
 	running: Map<string, { mood: string; label: string }>;
 	intents: Map<string, string>;
 	tui: { requestRender?: () => void } | undefined;
@@ -316,7 +315,6 @@ class Bot {
 		this.turnStart = 0;
 		this.submitted = 0;
 		this.active = false;
-		this.stopped = false;
 		this.running = new Map();
 		this.intents = new Map();
 		this.tui = undefined;
@@ -413,45 +411,9 @@ class Bot {
 	}
 }
 
-function buildTopNode(bot: Bot, stop: () => void): UiNode {
-	return createRoot(() =>
-		jsx("row", {
-			role: `omp.bot.top.${bot.tint}`,
-			align: "center",
-			gap: "sm",
-			onAction: (act: string) => {
-				if (act === "interrupt") stop();
-			},
-			children: () => {
-				bot.tick();
-				const items: UiNode[] = [
-					drawAvatar("still", bot.id(), false) as UiNode,
-					jsx("text", { role: "omp.bot.name", wrap: "none", text: bot.name }) as UiNode,
-				];
-				if (bot.active) {
-					items.push(
-						jsx("row", {
-							role: "omp.bot.stop",
-							gap: "xs",
-							align: "center",
-							title: "Stop  esc",
-							actions: { click: "interrupt" },
-							children: [
-								jsx("text", { wrap: "none", text: "Stop" }),
-								jsx("kbd", { keys: ["escape"] }),
-							],
-						}) as UiNode,
-					);
-				}
-				return items;
-			},
-		}) as UiNode,
-	);
-}
-
-function buildHeroView(bot: Bot): UiNode {
+function buildDockView(bot: Bot, status: UiNode): UiNode {
 	bot.tick();
-	if (!bot.hero) return jsx("col", { role: "omp.bot.none" }) as UiNode;
+	if (!bot.hero) return bot.active ? status : (jsx("col", { role: "omp.bot.none" }) as UiNode);
 	return jsx("col", {
 		role: `omp.bot.hero.${bot.tint}`,
 		align: "center",
@@ -755,7 +717,6 @@ export default function ompBot(pi: ExtensionAPI) {
 	const answers = new Map<string, AskedQuestion[]>();
 	const answersTick = signal(0);
 	let ui: ExtensionAPI["ui"] | undefined;
-	let abort: (() => void) | undefined;
 	let unlisten: (() => void) | undefined;
 	let unregisterHook: (() => void) | undefined;
 
@@ -769,7 +730,6 @@ export default function ompBot(pi: ExtensionAPI) {
 	const mores = new WeakMap<UiNode, UiNode>();
 	const dockFiltered = new WeakMap<UiNode, UiNode>();
 
-	const topNode = buildTopNode(bot, () => abort?.());
 	const statusNode = buildStatusNode(bot);
 
 	const extraHistory = signal(0);
@@ -954,7 +914,6 @@ export default function ompBot(pi: ExtensionAPI) {
 					previous = item;
 					shownBlocks.push(item.node);
 				}
-				if (!bot.hero) shownBlocks.push(statusNode);
 				return shownBlocks;
 			},
 			dock(nodes) {
@@ -970,21 +929,19 @@ export default function ompBot(pi: ExtensionAPI) {
 					return filtered;
 				});
 			},
-			layer(nodes) {
-				return state.on ? [topNode, ...nodes] : nodes;
-			},
 		});
 	}
 
 	function mount() {
 		if (!ui) return;
 		installSurfaceHook();
+		ui.setWidget("omp-bot-top", state.on ? () => jsx("col", { role: `omp.bot.top/${bot.id()}` }) : undefined);
 		ui.setWidget(
 			"omp-bot",
 			state.on
 				? (tui: { requestRender?: () => void }) => {
 						bot.tui = tui;
-						return () => buildHeroView(bot);
+						return () => buildDockView(bot, statusNode);
 					}
 				: undefined,
 		);
@@ -999,10 +956,6 @@ export default function ompBot(pi: ExtensionAPI) {
 		ui = ctx.ui;
 		const c = ctx as unknown as { setTimeout?: (fn: () => void, ms: number) => unknown; clearTimer?: (t: unknown) => void };
 		bot.clock = typeof c.setTimeout === "function" && typeof c.clearTimer === "function" ? (c as typeof TIMERS) : TIMERS;
-		abort = () => {
-			bot.stopped = true;
-			ctx.abort();
-		};
 	}
 
 	function listen() {
@@ -1065,7 +1018,6 @@ export default function ompBot(pi: ExtensionAPI) {
 		bot.turnStart = bot.submitted || Date.now();
 		bot.submitted = 0;
 		bot.active = true;
-		bot.stopped = false;
 		bot.running.clear();
 		bot.intents.clear();
 		if (bot.hero) {
@@ -1133,8 +1085,8 @@ export default function ompBot(pi: ExtensionAPI) {
 		bot.nap();
 		const final = ev.messages?.findLast(message => message.role === "assistant");
 		const reason = final?.stopReason;
-		if (reason === "aborted" && !bot.stopped && ctx.hasPendingMessages()) return;
-		if (bot.stopped || reason === "aborted") {
+		if (reason === "aborted" && ctx.hasPendingMessages()) return;
+		if (reason === "aborted") {
 			bot.set("idle", "Stopped. Ready when you are.");
 			return;
 		}

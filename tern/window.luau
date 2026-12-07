@@ -304,6 +304,10 @@ local function state_anim(manifest: any, st: string): string?
 	return #anims > 0 and table.concat(anims, ",") or nil
 end
 
+local function css_str(s: string): string
+	return "'" .. s:gsub("\\", "\\\\"):gsub("'", "\\'") .. "'"
+end
+
 local function looked_marks(img: string, still_sel: string, hero_sel: string, live_sel: string): { string }
 	return {
 		LOOKED .. still_sel .. ", " .. LOOKED .. hero_sel .. "::before, " .. LOOKED .. live_sel .. "::before { background-image: " .. img .. "; }",
@@ -335,9 +339,12 @@ local function show_avatars(bots: { Bot })
 		local still_sel = ":is([data-role='omp.bot.mark.still/" .. bot.name .. "'], [data-role='omp.bot.mark.event/" .. bot.name .. "'])"
 		local hero_sel = "[data-role='omp.bot.mark.hero/" .. bot.name .. "']"
 		local live_sel = ":is([data-role='omp.bot.mark.live/" .. bot.name .. "'], [data-role^='omp.bot.mark.live/" .. bot.name .. "/'])"
+		local top = ".tv-dock:has(> .sf-dock > .sf-col > [data-role='omp.bot.top/" .. bot.name .. "']) ~ .tv-layer::before"
 		local img = look_image(bot.name)
+		rules[#rules + 1] = ":root:not(#bot):not(#mk) " .. top .. " { content: " .. css_str(bot.name) .. "; }"
 		if img then
 			table.move(looked_marks(img, still_sel, hero_sel, live_sel), 1, 4, #rules + 1, rules)
+			rules[#rules + 1] = LOOKED .. top .. " { background-image: " .. img .. "; background-size: 40px 40px; background-position: 2px 50%; }"
 		else
 			local got = look(bot)
 			shapes[got.shape] = true
@@ -348,6 +355,7 @@ local function show_avatars(bots: { Bot })
 				local root = theme == "dark" and ":root[data-theme='dark']:not(#bot):not(#mk) " or ":root:not(#bot):not(#mk) "
 				local own = theme == "dark" and ":root[data-theme='dark']:not(#bot):not(#mk):not(#mk3) " or ":root:not(#bot):not(#mk):not(#mk3) "
 				rules[#rules + 1] = own .. still_sel .. " { background-image: " .. face(bot, theme) .. "; }"
+				rules[#rules + 1] = own .. top .. " { background-image: " .. face(bot, theme) .. "; }"
 				rules[#rules + 1] = own .. hero_sel .. "::before { background-image: " .. hero(bot, theme) .. "; }"
 				rules[#rules + 1] = root .. live_sel .. " { --mk-ink: " .. (inks(got.color) :: any)[theme] .. "; }"
 			end
@@ -393,10 +401,6 @@ local REMOTE = tern.plugin.data .. "/remote"
 local REMOTE_TOML = 'schema = 1\nid = "omp-bot-remote"\nname = "omp bots remote"\nversion = "0.1.0"\ndescription = "Bot avatars for windows attached to this machine from a phone, written by omp-bot from bots.json."\nwindow = "window.luau"\nstyles = ["remote.css"]\n'
 local PHONE = ":root.tn-phone:not(#bot):not(#mk) "
 local remote_css = ""
-
-local function css_str(s: string): string
-	return "'" .. s:gsub("\\", "\\\\"):gsub("'", "\\'") .. "'"
-end
 
 local function write_if(path: string, text: string)
 	if not (tern.fs.exists(path) and tern.fs.read(path) == text) then
