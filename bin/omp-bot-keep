@@ -1,0 +1,50 @@
+#!/bin/sh
+set -u
+root=$(cd -P "$(dirname "$0")/.." && pwd)
+config=${XDG_CONFIG_HOME:-$HOME/.config}/omp-bot/env
+[ ! -r "$config" ] || . "$config"
+state=${OMP_BOT_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/omp-bot}
+launch=$(command -v omp-bot) || launch=$root/bin/omp-bot
+tick=${OMP_BOT_KEEP_SECONDS:-2}
+run=${XDG_RUNTIME_DIR:-/tmp}/omp-bot-keep.$$
+mkdir -p "$run"
+trap 'rm -rf "$run"' EXIT
+trap 'exit 0' INT TERM
+started=
+while :; do
+	if ! info=$(tern inspect --json 2>/dev/null); then
+		tern daemon --login >/dev/null 2>&1 || echo "omp-bot-keep: the Tern daemon did not start" >&2
+		sleep "$tick"
+		continue
+	fi
+	[ -n "$started" ] || { echo "omp-bot-keep: keeping the bots marked keep in $state/bots.json running in Tern sessions"; started=1; }
+	jq -r '.[] | objects | select(.keep == true) | .name | strings' "$state/bots.json" 2>/dev/null | while IFS= read -r name; do
+		dir=$state/bots/$name
+		printf '%s' "$info" | jq -e --arg n "$name" '
+			any(.panes[]?; .exited == null and ((.args // []) | join(" ")
+				| test("(^|[ /])omp-bot\u0027? \u0027?" + ($n | gsub("[.]"; "[.]")) + "\u0027?$")))
+		' >/dev/null && continue
+		if [ -d "$dir" ]; then
+			flock -n -E 75 "$dir/lock" true 2>/dev/null
+			[ $? != 75 ] || continue
+		fi
+		now=$(date +%s)
+		last=$(cat "$run/$name" 2>/dev/null || echo 0)
+		[ $((now - last)) -ge 10 ] || continue
+		printf '%s\n' "$now" >"$run/$name"
+		printf '%s' "$info" | jq -r --arg n "$name" --arg d "$dir/" '
+			[(.sessions[]? | select(.name == $n) | .tabs[]?.blocks[]?.id),
+			 (.panes[]? | select(.exited == null and ((.omp_session_file // "") | startswith($d))) | .pane)] | unique | .[]
+		' | while IFS= read -r stale; do
+			tern close "$stale" >/dev/null 2>&1 || true
+		done
+		if printf '%s' "$info" | jq -e --arg n "$name" 'any(.sessions[]?; .name == $n)' >/dev/null; then
+			pane=$(tern new tab "$name" --keep-open -- "$launch" "$name")
+		else
+			pane=$(tern new session "$name" --keep-open -- "$launch" "$name")
+		fi || { echo "omp-bot-keep: could not start $name" >&2; continue; }
+		tern rename "$pane" "$name" >/dev/null 2>&1 || true
+		echo "omp-bot-keep: started $name in Tern session $name (pane $pane)"
+	done
+	sleep "$tick"
+done
