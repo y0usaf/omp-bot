@@ -1,11 +1,11 @@
 import { Buffer } from "node:buffer";
 import { randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { jsx, type UiNode } from "@oh-my-pi/pi-tui";
-import { ROSTER } from "./paths";
+import { ROSTER, STATE } from "./paths";
 
 const ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const STUB = '<board-mention from="board">';
@@ -236,6 +236,12 @@ function recipients(post) {
 	return [];
 }
 
+function running(name) {
+	const lock = join(STATE, "bots", name, "lock");
+	if (!existsSync(lock)) return false;
+	return Bun.spawnSync(["flock", "-n", lock, "true"], { stdout: "ignore", stderr: "ignore" }).exitCode !== 0;
+}
+
 function route(to) {
 	const me = value(process.env.OMP_BOT_NAME);
 	if (!me) return { to, notes: [] };
@@ -250,6 +256,10 @@ function route(to) {
 	const out = to.map(name => {
 		const hop = via.get(name);
 		if (!hop || hop === me || name === me) return name;
+		if (!running(hop)) {
+			notes.push(`${hop} is not running, so ${name} was addressed directly`);
+			return name;
+		}
 		notes.push(`${name} is reached via ${hop}, so ${hop} was addressed instead`);
 		return hop;
 	});
