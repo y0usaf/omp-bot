@@ -40,7 +40,12 @@ if [ -z "${OMP_BOT_SERVED:-}" ] && { [ -S "$sock" ] || [ -e "$sock.served" ]; };
 	while [ "$waited" -lt 30 ]; do
 		if [ -S "$sock" ]; then
 			[ -z "${TERN_PANE:-}" ] || { printf '%s\n' "$TERN_PANE" >"$dir/owner.tmp" && mv -f "$dir/owner.tmp" "$dir/owner"; }
-			(sleep 1; ! pgrep -P $$ -x dtach >/dev/null || : >"$dir/restart") &
+			size=$(stty size 2>/dev/null) || size=
+			rows=${size%% *}
+			if [ -n "$size" ] && [ "$rows" -gt 2 ]; then
+				stty rows $((rows - 1)) 2>/dev/null
+				(sleep 1; [ "$(stty size 2>/dev/null)" != "$((rows - 1)) ${size#* }" ] || stty rows "$rows" 2>/dev/null) </dev/tty &
+			fi
 			began=$(date +%s)
 			dtach -a "$sock" -E -z -r winch || true
 			if [ $(($(date +%s) - began)) -ge 2 ]; then

@@ -22,5 +22,5 @@ until flock -n "$dir/lock" true 2>/dev/null; do
 done
 rm -f "$run/$name.sock"
 echo "omp-bot-serve: serving $name on $run/$name.sock"
-export OMP_BOT_SERVED=1 TERM="${TERM:-xterm-256color}"
+export OMP_BOT_SERVED=1 PI_TUI_NATIVE=0 TERM="${TERM:-xterm-256color}"
 exec dtach -N "$run/$name.sock" -E -z "$launch" "$name"
