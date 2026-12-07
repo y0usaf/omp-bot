@@ -49,3 +49,6 @@
 	opacity: 1 !important;
 	pointer-events: none;
 }
+:root:not(#bot):not(#mk) %SIDE%::after {
+	display: none !important;
+}
