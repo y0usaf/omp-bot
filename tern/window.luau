@@ -390,7 +390,7 @@ end
 
 local PLUGINS = (tern.getenv("TERN_CONFIG_DIR") or ((tern.getenv("XDG_CONFIG_HOME") or ((tern.getenv("HOME") or "") .. "/.config")) .. "/tern")) .. "/plugins"
 local REMOTE = tern.plugin.data .. "/remote"
-local REMOTE_TOML = 'schema = 1\nid = "omp-bot-remote"\nname = "omp bots remote"\nversion = "0.1.0"\ndescription = "Bot avatars for windows attached to this machine from a phone, written by omp-bot from bots.json."\nstyles = ["remote.css"]\n'
+local REMOTE_TOML = 'schema = 1\nid = "omp-bot-remote"\nname = "omp bots remote"\nversion = "0.1.0"\ndescription = "Bot avatars for windows attached to this machine from a phone, written by omp-bot from bots.json."\nwindow = "window.luau"\nstyles = ["remote.css"]\n'
 local PHONE = ":root.tn-phone:not(#bot):not(#mk) "
 local remote_css = ""
 
@@ -429,6 +429,7 @@ local function show_remote(bots: { Bot })
 		return
 	end
 	tern.fs.mkdir(REMOTE)
+	write_if(REMOTE .. "/window.luau", "")
 	write_if(REMOTE .. "/plugin.toml", REMOTE_TOML)
 	write_if(REMOTE .. "/remote.css", text)
 	write_if(PLUGINS .. "/omp-bot-remote.path", REMOTE .. "\n")
