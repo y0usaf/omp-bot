@@ -11,6 +11,7 @@ local LOOKS_PATH = (tern.getenv("XDG_CONFIG_HOME") or ((tern.getenv("HOME") or "
 local LOOK_ZOOM = "200.124%"
 local LOOK_EDGE = "drop-shadow(0.75px 0 0 rgba(30, 34, 43, 0.85)) drop-shadow(-0.75px 0 0 rgba(30, 34, 43, 0.85)) drop-shadow(0 0.75px 0 rgba(30, 34, 43, 0.85)) drop-shadow(0 -0.75px 0 rgba(30, 34, 43, 0.85))"
 local DECK = tern.fs.read(tern.plugin.dir .. "/deck.css")
+local SIDE = tern.fs.read(tern.plugin.dir .. "/side.css")
 local inbox = require("./inbox")
 
 local function mul32(a: number, b: number): number
@@ -497,14 +498,14 @@ local function show_faces(cx: WindowCx?)
 	local default = default_image()
 	if default then
 		cards[#cards + 1] = "[data-program='omp']"
-		rules[#rules + 1] = LOOKED .. ":is(#tabbar, #banners) .tn-dk-c[data-program='omp']::before { background-image: " .. default .. "; left: 0 !important; filter: var(--omp-look-edge, none) !important; }"
+		rules[#rules + 1] = LOOKED .. ":is(#tabbar, #sidebar, #banners) .tn-dk-c[data-program='omp']::before { background-image: " .. default .. "; left: 0 !important; filter: var(--omp-look-edge, none) !important; }"
 	end
 	for _, pane in ipairs(cx.session:panes()) do
 		local bot = is_local_pane(pane, local_panes) and ((pane.tab and owner[pane.tab]) or pane_owner[pane.pane]) or nil
 		if bot then
 			local card = "[data-pane='" .. pane.pane .. "']"
 			cards[#cards + 1] = card
-			local selector = ":is(#tabbar, #banners) .tn-dk-c" .. card
+			local selector = ":is(#tabbar, #sidebar, #banners) .tn-dk-c" .. card
 			local img = look_image(bot.name)
 			if img then
 				rules[#rules + 1] = LOOKED .. selector .. "::before { background-image: " .. img .. "; left: 0 !important; filter: var(--omp-look-edge, none) !important; }"
@@ -516,9 +517,9 @@ local function show_faces(cx: WindowCx?)
 				local manifest = shape_manifest(got.shape)
 				local anim = state_anim(manifest, "working")
 				if anim then
-					local working = LOOKED .. ":is(#tabbar .tt.working, #banners .working) .tn-dk-c" .. card .. "::before"
-					rules[#rules + 1] = working .. " { animation: " .. anim .. "; animation-play-state: running; }"
-					rules[#rules + 1] = ":root.sf-still:not(#bot):not(#mk):not(#mk3) :is(#tabbar .tt.working, #banners .working) .tn-dk-c" .. card .. "::before { animation: none; background-image: url(\"" .. (manifest.static.working or manifest.static.idle) .. "\"); }"
+					local working = ":is(:is(#tabbar .tt.working, #banners .working) .tn-dk-c, #sidebar .tn-dk-c[data-st='working'])" .. card .. "::before"
+					rules[#rules + 1] = LOOKED .. working .. " { animation: " .. anim .. "; animation-play-state: running; }"
+					rules[#rules + 1] = ":root.sf-still:not(#bot):not(#mk):not(#mk3) " .. working .. " { animation: none; background-image: url(\"" .. (manifest.static.working or manifest.static.idle) .. "\"); }"
 				end
 				local vars = accent_vars(got.color)
 				if vars and not LOOKS then
@@ -530,7 +531,9 @@ local function show_faces(cx: WindowCx?)
 	if #cards > 0 then
 		local list = ":is(" .. table.concat(cards, ", ") .. ")"
 		local deck = DECK:gsub("%%DECK%%", ":is(#tabbar, #banners) .tn-dk-c" .. list):gsub("%%TAB%%", "#tabbar .tt:has(.tn-dk-c" .. list .. ")")
+		local side = SIDE:gsub("%%SIDE%%", "#sidebar .tn-dk-c" .. list):gsub("%%ROW%%", "#sidebar .nav-row:has(.tn-dk-c" .. list .. ")")
 		table.insert(rules, 1, deck)
+		table.insert(rules, 2, side)
 	end
 	local text = table.concat(rules, "\n")
 	if text ~= faces then

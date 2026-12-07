@@ -72,5 +72,6 @@ export default function core(pi) {
 			rmSync(restart, { force: true });
 			relaunch();
 		}, 1000);
+		if (pi.getSessionName?.() !== name) await pi.setSessionName?.(name);
 	});
 }

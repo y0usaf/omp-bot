@@ -2,7 +2,7 @@
 
 omp-bot opens named omp sessions ("bots") in your Tern tabs, each drawn as a small pixel body with its own colour, persona, folder, model and OptChat memory.
 
-A bot is an ordinary omp session with a few extensions from this repo loaded. It runs while its tab is open, keeps one conversation for good, and reads its memory as a summary tree rather than the whole transcript.
+A bot is an ordinary omp session with a few extensions from this repo loaded. It runs while its tab is open, keeps one conversation for good, and reads its memory as a summary tree rather than the whole transcript. Its session is named after the bot, so omp titles the terminal with the bot's name: the tab, the window and Tern's notification cards read `Lloyd`, not `omp`.
 
 ![A bot chat in Tern under the Grok look](docs/chat.png)
 *Lloyd's chat in Tern under the Grok look, with the bot roster on the left and Ekko's system rail on the right.*
@@ -23,7 +23,7 @@ A bot is an ordinary omp session with a few extensions from this repo loaded. It
 | `bin/omp-bot-health` | Report whether a boxed bot's box answers over ssh. |
 | `bin/omp-bot-box` | Run a boxed bot's omp inside omp-box; `bin/omp-bot` calls it. |
 
-In Tern, the `tern/` plugin adds **Bots: Open all**, **Bots: Open bot**, **Bots: Open inbox** (`Ctrl+Alt+Q`), **Bots: Remove bot** and **Bots: Change avatar** to the palette, plus each bot's avatar in its tab, header, messages and Tern's own notification card under every look (`tern/avatars.css`, `tern/deck.css`), and the base style of the chat's own cards and working row (`tern/chat.css`). The header (avatar, name, Stop) sits in the surface's `layer`, through the `layer` transform of finix's native surface hooks, because Tern drops `main` rows scrolled far out of view; a look sets `--omp-bot-top` to the header's height so the chat starts below it.
+In Tern, the `tern/` plugin adds **Bots: Open all**, **Bots: Open bot**, **Bots: Open inbox** (`Ctrl+Alt+Q`), **Bots: Remove bot** and **Bots: Change avatar** to the palette, plus each bot's avatar in its tab (the tab bar and the vertical tab list), header, messages and Tern's own notification card under every look (`tern/avatars.css`, `tern/deck.css`, `tern/side.css`), and the base style of the chat's own cards and working row (`tern/chat.css`). A pane counts as a bot's when its tab carries the bot's name or the bot's `owner` file names the pane. The header (avatar, name, Stop) sits in the surface's `layer`, through the `layer` transform of finix's native surface hooks, because Tern drops `main` rows scrolled far out of view; a look sets `--omp-bot-top` to the header's height so the chat starts below it.
 
 To try prompts safely, set `OMP_BOT_NO_TOOLS=1` and a throwaway `OMP_BOT_STATE`. A separate state folder isolates memory, not access to the machine.
 

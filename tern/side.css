@@ -1,0 +1,50 @@
+:root:not(#bot) %ROW% > .tn-dk {
+	position: relative;
+	overflow: visible;
+}
+:root:not(#bot) %ROW% .tn-dk-c.out {
+	display: none;
+}
+:root:not(#bot) %ROW% .tn-dk-c:not(.out) + .tn-dk-c:not(.out) {
+	display: none;
+}
+:root:not(#bot):not(#mk) %SIDE% {
+	position: absolute !important;
+	left: -40% !important;
+	top: -40% !important;
+	width: 180% !important;
+	height: 180% !important;
+	min-width: 0 !important;
+	min-height: 0 !important;
+	margin: 0 !important;
+	padding: 0 !important;
+	overflow: hidden !important;
+	border: 0 !important;
+	border-radius: 0 !important;
+	background: none !important;
+	box-shadow: none !important;
+	filter: none !important;
+	transform: none !important;
+	animation: none !important;
+	color: transparent;
+}
+:root:not(#bot):not(#mk) %SIDE% > * {
+	display: none;
+}
+:root:not(#bot):not(#mk) %SIDE%::before {
+	content: '' !important;
+	display: block;
+	position: absolute !important;
+	left: -1000px !important;
+	top: 0 !important;
+	width: 100% !important;
+	height: 100% !important;
+	margin: 0 !important;
+	background-color: transparent !important;
+	background-repeat: no-repeat;
+	background-size: 100% 100%;
+	background-position: 0 0;
+	filter: drop-shadow(1000px 0 0 var(--mk-ink, transparent)) !important;
+	opacity: 1 !important;
+	pointer-events: none;
+}
