@@ -10,10 +10,10 @@
 }
 :root:not(#bot):not(#mk) %SIDE% {
 	position: absolute !important;
-	left: -40% !important;
-	top: -40% !important;
-	width: 180% !important;
-	height: 180% !important;
+	left: calc(50% - 17px) !important;
+	top: calc(50% - 17px) !important;
+	width: 34px !important;
+	height: 34px !important;
 	min-width: 0 !important;
 	min-height: 0 !important;
 	margin: 0 !important;
@@ -37,12 +37,13 @@
 	position: absolute !important;
 	left: -1000px !important;
 	top: 0 !important;
-	width: 100% !important;
-	height: 100% !important;
+	width: 1em !important;
+	height: 1em !important;
+	font-size: 34px;
 	margin: 0 !important;
 	background-color: transparent !important;
 	background-repeat: no-repeat;
-	background-size: 100% 100%;
+	background-size: 1em 1em;
 	background-position: 0 0;
 	filter: drop-shadow(1000px 0 0 var(--mk-ink, transparent)) !important;
 	opacity: 1 !important;
