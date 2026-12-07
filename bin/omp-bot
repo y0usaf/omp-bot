@@ -170,13 +170,6 @@ again() {
 	next=$(command -v omp-bot 2>/dev/null) || next=$root/bin/omp-bot
 	exec "$next" "$name" "$@"
 }
-show_running() {
-	[ -n "${TERN_PANE:-}" ] && command -v tern >/dev/null 2>&1 || return 1
-	owner=$(tr -cd '0-9' <"$dir/owner" 2>/dev/null || true)
-	[ -n "$owner" ] && [ "$owner" != "$TERN_PANE" ] || return 1
-	tern focus "$owner" >/dev/null 2>&1 || tern focus --window "" "$owner" >/dev/null 2>&1 || return 1
-	echo "omp-bot: $name is running in pane $owner; showing it there" >&2
-}
 set -- -e "$root/omp/core.ts" -e "$root/omp/wake.ts" -e "$root/omp/cwd.ts" -e "$root/omp/done.ts" -e "$root/omp/supervise.ts" --config "$root/omp/demo.yml" --session-dir "$dir/sessions" "$@"
 export OMP_BOT_RELAUNCH="$dir/relaunch.$$"
 rm -f "$OMP_BOT_RELAUNCH"
@@ -193,7 +186,6 @@ while :; do
 			reclaims=$((reclaims + 1))
 			continue
 		fi
-		show_running && exit 0
 		echo "omp-bot: $name is already open somewhere else" >&2
 		exit 75
 	fi
