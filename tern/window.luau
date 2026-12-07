@@ -413,7 +413,8 @@ end
 local function show_remote(bots: { Bot })
 	local rules = {}
 	for _, bot in ipairs(bots) do
-		local card = ":is(.pw-row[aria-label^=" .. css_str(bot.name .. ", ") .. "], #tn-ph-top:has(.ph-head[title^=" .. css_str(bot.name .. " · ") .. "]) .ph-menu) .tn-dk-c"
+		local row = "[aria-label^=" .. css_str(bot.name .. ", ") .. "]"
+		local card = ":is(:is(.pw-row, .dw-tab, .dw-tcard)" .. row .. ", #tn-ph-top:has(.ph-head[title^=" .. css_str(bot.name .. " · ") .. "]) .ph-menu) .tn-dk-c"
 		local paint = " { background: %s 50%% 50%% / contain no-repeat !important; border: 0 !important; box-shadow: none !important; }"
 		rules[#rules + 1] = PHONE .. card .. " > * { visibility: hidden; }"
 		local img = look_url(bot.name)
