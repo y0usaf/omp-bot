@@ -37,9 +37,13 @@ sock=${XDG_RUNTIME_DIR:-/tmp}/omp-bot/$name.sock
 if [ -z "${OMP_BOT_SERVED:-}" ] && { [ -S "$sock" ] || [ -e "$sock.served" ]; }; then
 	attached=
 	waited=0
+	cd "$dir"
+	tern=${TERN_PANE:-${TERN_WINDOW_PANE:-}}
+	[ -z "$tern" ] || printf '\033]7;file://%s%s\033\\' "$(uname -n)" "$dir"
 	while [ "$waited" -lt 30 ]; do
 		if [ -S "$sock" ]; then
 			[ -z "${TERN_PANE:-}" ] || { printf '%s\n' "$TERN_PANE" >"$dir/owner.tmp" && mv -f "$dir/owner.tmp" "$dir/owner"; }
+			[ -z "$tern" ] || printf '\033_tsp;o;{"id":"omp-bot-viewer","mode":"flow","listen":false,"closable":true}\033\\'
 			(sleep 1; ! pgrep -P $$ -x dtach >/dev/null || : >"$dir/restart") &
 			began=$(date +%s)
 			dtach -a "$sock" -E -z -r winch || true
@@ -52,6 +56,7 @@ if [ -z "${OMP_BOT_SERVED:-}" ] && { [ -S "$sock" ] || [ -e "$sock.served" ]; };
 		sleep 1
 		waited=$((waited + 1))
 	done
+	[ -z "$tern" ] || printf '\033_tsp;x;{"id":"omp-bot-viewer"}\033\\'
 	[ -z "$attached" ] || exit 0
 	echo "omp-bot: $name is served but did not come up within 30s; opening it here" >&2
 fi

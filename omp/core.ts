@@ -4,6 +4,7 @@ import { STATE } from "./paths";
 
 const LOOP_ABORTS = 6;
 const LOOP_TAIL = 32768;
+const VIEWER_SURFACE = '\x1b_tsp;o;{"id":"omp-bot-viewer","mode":"flow","listen":false,"closable":true}\x1b\\';
 
 export function abortedRun(file: string): number {
 	let text: string;
@@ -72,6 +73,13 @@ export default function core(pi) {
 			rmSync(restart, { force: true });
 			relaunch();
 		}, 1000);
+		if (process.env.OMP_BOT_SERVED) {
+			c.setTimeout(() => {
+				try {
+					writeFileSync("/dev/tty", VIEWER_SURFACE);
+				} catch {}
+			}, 3000);
+		}
 		if (pi.getSessionName?.() !== name) await pi.setSessionName?.(name);
 	});
 }
