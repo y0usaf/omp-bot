@@ -246,6 +246,9 @@ local function accent_vars(color: string?): string?
 end
 local current: { Bot } = {}
 local faces = ""
+local EPOCH = tern.now()
+local phase = 0
+local phase_flip = false
 local avatars_css = ""
 local keyframes: { [string]: boolean } = {}
 local manifests: { [string]: any } = {}
@@ -386,7 +389,16 @@ local function show_avatars(bots: { Bot })
 	for shape in shapes do
 		if not keyframes[shape] then
 			keyframes[shape] = true
-			tern.css("marks-" .. shape, tern.fs.read(tern.plugin.dir .. "/marks/" .. shape .. ".css"))
+			local raw_kf = tern.fs.read(tern.plugin.dir .. "/marks/" .. shape .. ".css")
+			local wa = shape_manifest(shape).segments.Working_A
+			if wa then
+				local escaped = wa.name:gsub("%-", "%%-")
+				local line = raw_kf:match("@keyframes " .. escaped .. "[^\n]+")
+				if line then
+					raw_kf = raw_kf .. "\n" .. line:gsub("^@keyframes " .. escaped, "@keyframes " .. wa.name .. "-b", 1)
+				end
+			end
+			tern.css("marks-" .. shape, raw_kf)
 		end
 	end
 	local text = table.concat(rules, "\n")
@@ -568,8 +580,11 @@ local function show_faces(cx: WindowCx?)
 				rules[#rules + 1] = ":root[data-theme='dark']:not(#bot) " .. selector .. " { --mk-ink: " .. inks(got.color).dark .. "; }"
 				rules[#rules + 1] = LOOKED .. selector .. "::before { background-image: url(\"marks/" .. got.shape .. "/rest.svgz\"); left: -1000px !important; filter: drop-shadow(1000px 0 0 var(--mk-ink, transparent)) !important; }"
 				local manifest = shape_manifest(got.shape)
-				local anim = state_anim(manifest, "working")
-				if anim then
+				local seg = manifest.segments.Working_A
+				if seg then
+					local period = seg.frames / manifest.fps
+					local anim_name = phase_flip and (seg.name .. "-b") or seg.name
+					local anim = anim_name .. " " .. num(period) .. "s linear " .. num(-(phase % period)) .. "s infinite"
 					local working = ":is(:is(#tabbar .tt.working, #banners .working) .tn-dk-c, #sidebar .tn-dk-c[data-st='working'])" .. card .. "::before"
 					rules[#rules + 1] = LOOKED .. working .. " { animation: " .. anim .. "; animation-play-state: running; }"
 					rules[#rules + 1] = ":root.sf-still:not(#bot):not(#mk):not(#mk3) " .. working .. " { animation: none; background-image: url(\"" .. (manifest.static.working or manifest.static.idle) .. "\"); }"
@@ -1050,14 +1065,33 @@ end
 
 show(roster())
 
+local function resync(cx: WindowCx?)
+	if not cx then
+		return
+	end
+	phase = (tern.now() - EPOCH) / 1000
+	phase_flip = not phase_flip
+	show_faces(cx)
+end
+
 for _, event in ipairs({ "tab_created", "tab_closed", "pane_created", "pane_closed", "title" }) do
 	tern.on(event, function(_ev, cx: WindowCx)
 		local bots = roster()
 		if bots ~= current then
 			show(bots)
 		end
-		show_faces(cx)
+		if event == "title" then
+			show_faces(cx)
+		else
+			resync(cx)
+		end
 	end)
 end
 
-tern.timer(0, show_faces)
+for _, event in ipairs({ "focus", "agent_state", "agent_finished", "command_started", "command_finished" }) do
+	tern.on(event, function(_ev, cx: WindowCx)
+		resync(cx)
+	end)
+end
+
+tern.timer(0, resync)
