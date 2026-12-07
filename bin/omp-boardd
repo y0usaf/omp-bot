@@ -107,7 +107,6 @@ def main(argv=None):
         host,
         bots=server.bot_names(config, identities),
         hops=int(config.get("hops") or db.HOPS_DEFAULT),
-        wake_budget=int(config.get("wake_budget") or db.WAKE_BUDGET_DEFAULT),
         hop_window_ms=int(config.get("hop_window_ms") or db.HOP_WINDOW_MS),
         max_body_bytes=int(config.get("max_body_bytes") or db.MAX_BODY_BYTES),
         post_rate=config.get("post_rate"),

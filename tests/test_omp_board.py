@@ -63,7 +63,7 @@ def free_port():
 
 
 class Harness:
-    def __init__(self, hops=8, wake_budget=6):
+    def __init__(self, hops=8):
         self.tmp = tempfile.mkdtemp(prefix="omp-board-test-")
         self.sock = os.path.join(self.tmp, "board.sock")
         self.db = os.path.join(self.tmp, "board.db")
@@ -87,7 +87,6 @@ class Harness:
             "db": self.db,
             "host": "testhost",
             "hops": hops,
-            "wake_budget": wake_budget,
             "bots": list(NAMES),
             "tokens": entries,
         }
@@ -244,7 +243,7 @@ class PostReplayTests(unittest.TestCase):
     def tearDown(self):
         self.h.close()
 
-    def test_idempotent_replay_same_seq_no_duplicate_mention_or_budget(self):
+    def test_idempotent_replay_same_seq_no_duplicate_mention(self):
         post_id = mint_ulid()
         first = self.h.post(
             "Alpha", id=post_id, topic="t/replay", to=["Bravo"], body="hello"
@@ -271,17 +270,12 @@ class PostReplayTests(unittest.TestCase):
         seqs = [m["seq"] for m in pull["mentions"]]
         self.assertEqual(seqs.count(seq), 1)
 
-        for index in range(5):
+        for index in range(10):
             more = self.h.post(
                 "Alpha", topic="t/replay", to=["Bravo"], body="more-%d" % index
             )
             self.assertEqual(more["woken"], ["Bravo"])
-        seventh = self.h.post("Alpha", topic="t/replay", to=["Bravo"], body="over")
-        self.assertFalse(seventh["delivered"])
-        self.assertEqual(seventh["woken"], [])
-        self.assertEqual(seventh["reason"], "budget")
-        self.assertEqual(seventh["skipped"], [{"bot": "Bravo", "reason": "budget"}])
-        self.assertEqual(self.h.count_mentions("Bravo", "!Alpha"), 6)
+        self.assertEqual(self.h.count_mentions("Bravo", "!Alpha"), 11)
 
     def test_root_post_replay_preserves_client_id_and_side_effects_once(self):
         post_id = mint_ulid()
@@ -378,16 +372,14 @@ class ChainTests(unittest.TestCase):
         self.assertEqual(capped["skipped"], [{"bot": "Delta", "reason": "chain_cap"}])
         self.assertEqual(capped["reason"], "chain_cap")
 
-    def test_unaffiliated_budget_is_per_chain_sender_recipient(self):
-        for index in range(6):
+    def test_unaffiliated_posts_wake_without_limit(self):
+        for index in range(12):
             posted = self.h.post("Zulu", topic="t/bud", to=["Hotel"], body="z%d" % index)
             self.assertEqual(posted["chain"], "!Zulu")
             self.assertEqual(posted["woken"], ["Hotel"])
-        seventh = self.h.post("Zulu", topic="t/bud", to=["Hotel"], body="over")
-        self.assertFalse(seventh["delivered"])
-        self.assertEqual(seventh["skipped"], [{"bot": "Hotel", "reason": "budget"}])
-        self.assertEqual(seventh["reason"], "budget")
-        self.assertEqual(self.h.count_mentions("Hotel", "!Zulu"), 6)
+            self.assertEqual(posted["skipped"], [])
+            self.assertNotIn("reason", posted)
+        self.assertEqual(self.h.count_mentions("Hotel", "!Zulu"), 12)
 
         other = self.h.post("Yankee", topic="t/bud", to=["Hotel"], body="y")
         self.assertEqual(other["chain"], "!Yankee")
@@ -762,26 +754,16 @@ class MultiRecipientTests(unittest.TestCase):
     def tearDown(self):
         self.h.close()
 
-    def test_partial_budget_refusal_reports_woken_and_skipped(self):
+    def test_multi_recipient_wakes_all_and_rejects_bad_lists(self):
         first = self.h.post("Zulu", topic="t/multi", to=["Echo", "Hotel", "Yankee"], body="0")
         self.assertTrue(first["delivered"])
         self.assertEqual(first["woken"], ["Echo", "Hotel", "Yankee"])
         self.assertEqual(first["skipped"], [])
 
-        for index in range(5):
-            more = self.h.post("Zulu", topic="t/multi", to=["Hotel"], body="h%d" % index)
-            self.assertEqual(more["woken"], ["Hotel"])
-
-        partial = self.h.post("Zulu", topic="t/multi", to=["Hotel", "Yankee"], body="p")
-        self.assertTrue(partial["delivered"])
-        self.assertEqual(partial["woken"], ["Yankee"])
-        self.assertEqual(partial["skipped"], [{"bot": "Hotel", "reason": "budget"}])
-
-        refused = self.h.post("Zulu", topic="t/multi", to=["Hotel"], body="r")
-        self.assertFalse(refused["delivered"])
-        self.assertEqual(refused["woken"], [])
-        self.assertEqual(refused["skipped"], [{"bot": "Hotel", "reason": "budget"}])
-        self.assertEqual(refused["reason"], "budget")
+        for index in range(8):
+            more = self.h.post("Zulu", topic="t/multi", to=["Hotel", "Yankee"], body="h%d" % index)
+            self.assertEqual(more["woken"], ["Hotel", "Yankee"])
+            self.assertEqual(more["skipped"], [])
 
         too_many = self.h.post(
             "Zulu", topic="t/multi", to=["Echo", "Foxtrot", "Golf", "Hotel"], body="x"
@@ -874,29 +856,19 @@ class SpecDeltaEdgeTests(unittest.TestCase):
         remaining = self.h.wake("Charlie", action="pull")["mentions"]
         self.assertEqual([mention["seq"] for mention in remaining], [seqs[1]])
 
-    def test_root_wake_opens_fresh_budget_bucket(self):
+    def test_root_wake_opens_fresh_chain(self):
         first = None
-        for index in range(6):
+        for index in range(7):
             posted = self.h.post("Alpha", topic="t/rb", to=["Hotel"], body="a%d" % index, root=index == 0)
             self.assertEqual(posted["woken"], ["Hotel"])
             first = first or posted
             self.assertEqual(posted["chain"], first["chain"])
-        refused = self.h.post("Alpha", topic="t/rb", to=["Hotel"], body="over")
-        self.assertEqual(refused["skipped"], [{"bot": "Hotel", "reason": "budget"}])
-        self.assertEqual(self.h.count_mentions("Hotel", first["chain"]), 6)
+        self.assertEqual(self.h.count_mentions("Hotel", first["chain"]), 7)
         fresh = self.h.post("Alpha", topic="t/rb", to=["Hotel"], body="fresh", root=True)
         self.assertTrue(fresh["delivered"])
         self.assertEqual(fresh["woken"], ["Hotel"])
         self.assertEqual(self.h.count_mentions("Hotel", fresh["chain"]), 1)
         self.assertGreater(fresh["chain"], first["chain"])
-        for index in range(6):
-            posted = self.h.post("Zulu", topic="t/rb", to=["Hotel"], body="z%d" % index)
-            self.assertEqual(posted["woken"], ["Hotel"])
-        self.assertEqual(
-            self.h.post("Zulu", topic="t/rb", to=["Hotel"], body="still-over")["skipped"],
-            [{"bot": "Hotel", "reason": "budget"}],
-        )
-        self.assertEqual(self.h.count_mentions("Hotel", "!Zulu"), 6)
 
     def test_mint_seed_covers_stored_posts_and_mentions(self):
         posts_chain = encode_ulid(1 << 47, 0)

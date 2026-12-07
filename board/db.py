@@ -8,7 +8,6 @@ import threading
 from . import ulid
 
 HOPS_DEFAULT = 8
-WAKE_BUDGET_DEFAULT = 6
 HOP_WINDOW_MS = 3600000
 ACKED_TTL_MS = 3600000
 UNACKED_TTL_MS = 86400000
@@ -240,7 +239,6 @@ class Board:
         host,
         bots=(),
         hops=HOPS_DEFAULT,
-        wake_budget=WAKE_BUDGET_DEFAULT,
         hop_window_ms=HOP_WINDOW_MS,
         max_body_bytes=MAX_BODY_BYTES,
         post_rate=None,
@@ -251,7 +249,6 @@ class Board:
         self.bots = set(bots)
         self.bot_read = dict(bot_read or {})
         self.hops = int(hops)
-        self.wake_budget = int(wake_budget)
         self.hop_window_ms = int(hop_window_ms)
         self.max_body_bytes = int(max_body_bytes)
         if post_rate is None:
@@ -340,14 +337,6 @@ class Board:
         ).fetchone()
         return int(row[0] or 0)
 
-    def _budget(self, conn, sender, recipient, chain, now):
-        row = conn.execute(
-            "SELECT count(*) FROM mentions m JOIN posts p ON p.seq = m.seq "
-            "WHERE p.author = ? AND m.bot = ? AND m.bot != p.author AND m.chain = ? AND m.at > ?",
-            (sender, recipient, chain, now - self.hop_window_ms),
-        ).fetchone()
-        return int(row[0] or 0)
-
     def _charge(self, bot, now):
         if self.post_rate_limit <= 0:
             return
@@ -391,18 +380,12 @@ class Board:
             return [], []
         if hop >= self.hops:
             return [], [{"bot": name, "reason": "chain_cap"} for name in recipients]
-        woken = []
-        skipped = []
         for name in recipients:
-            if self._budget(conn, bot, name, chain, now) >= self.wake_budget:
-                skipped.append({"bot": name, "reason": "budget"})
-                continue
             conn.execute(
                 "INSERT INTO mentions (bot, seq, chain, hop, at, acked) VALUES (?, ?, ?, ?, ?, 0)",
                 (name, seq, chain, hop, now),
             )
-            woken.append(name)
-        return woken, skipped
+        return list(recipients), []
 
     def _audit(self, conn, bot, topic, body, now):
         chain_sender = self._chain_sender(conn, bot, now)
@@ -517,7 +500,7 @@ class Board:
             "pending": pending,
         }
         if recipients and not woken:
-            response["reason"] = skipped[0]["reason"] if skipped else "budget"
+            response["reason"] = "chain_cap"
         return response
 
     def _read_id(self, conn, ident, post_id):

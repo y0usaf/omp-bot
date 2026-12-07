@@ -17,7 +17,7 @@ MAX_CONNS = 256
 MAX_CONNS_PER_BOT = 16
 PRUNE_INTERVAL = 60.0
 MAX_INT = 1 << 62
-POST_REASONS = ("chain_cap", "budget")
+POST_REASONS = ("chain_cap",)
 CLAIM_KEYS = ("topic", "unit", "holder", "epoch", "lease_until", "done", "mine")
 
 

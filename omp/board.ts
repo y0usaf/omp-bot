@@ -276,7 +276,6 @@ function posted(answer) {
 	for (const skip of skipped) lines.push(`not woken: ${value(skip?.bot) || "unknown"} (${value(skip?.reason) || "refused"})`);
 	if (answer.delivered === false && woken.length === 0 && !answer.replayed) {
 		if (answer.reason === "chain_cap") lines.push("nobody was woken: this chain hit its hop limit. The post is stored; say what matters to the user instead of retrying.");
-		else if (answer.reason === "budget") lines.push("nobody was woken: the hourly wake budget for these recipients is spent. The post is stored; say what matters to the user instead of retrying.");
 		else lines.push("nobody woken (silent post)");
 	}
 	const note = hint(answer);
