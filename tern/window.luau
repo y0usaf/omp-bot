@@ -388,6 +388,53 @@ local function show_avatars(bots: { Bot })
 	end
 end
 
+local PLUGINS = (tern.getenv("TERN_CONFIG_DIR") or ((tern.getenv("XDG_CONFIG_HOME") or ((tern.getenv("HOME") or "") .. "/.config")) .. "/tern")) .. "/plugins"
+local REMOTE = tern.plugin.data .. "/remote"
+local REMOTE_TOML = 'schema = 1\nid = "omp-bot-remote"\nname = "omp bots remote"\nversion = "0.1.0"\ndescription = "Bot avatars for windows attached to this machine from a phone, written by omp-bot from bots.json."\nstyles = ["remote.css"]\n'
+local PHONE = ":root.tn-phone:not(#bot):not(#mk) "
+local remote_css = ""
+
+local function css_str(s: string): string
+	return "'" .. s:gsub("\\", "\\\\"):gsub("'", "\\'") .. "'"
+end
+
+local function write_if(path: string, text: string)
+	if not (tern.fs.exists(path) and tern.fs.read(path) == text) then
+		tern.fs.write(path, text)
+	end
+end
+
+local function look_url(name: string): string?
+	local path = LOOKS and (LOOKS.bots[name] or LOOKS.default)
+	local n = image(path) and images[path :: string]
+	return n and image_urls[n :: number] or nil
+end
+
+local function show_remote(bots: { Bot })
+	local rules = {}
+	for _, bot in ipairs(bots) do
+		local card = ":is(.pw-row[aria-label^=" .. css_str(bot.name .. ", ") .. "], #tn-ph-top:has(.ph-head[title^=" .. css_str(bot.name .. " · ") .. "]) .ph-menu) .tn-dk-c"
+		local paint = " { background: %s 50%% 50%% / contain no-repeat !important; border: 0 !important; box-shadow: none !important; }"
+		rules[#rules + 1] = PHONE .. card .. " > * { visibility: hidden; }"
+		local img = look_url(bot.name)
+		if img then
+			rules[#rules + 1] = PHONE .. card .. paint:format(img)
+		else
+			rules[#rules + 1] = PHONE .. card .. paint:format(face(bot, "light"))
+			rules[#rules + 1] = ":root.tn-phone[data-theme='dark']:not(#bot):not(#mk) " .. card .. paint:format(face(bot, "dark"))
+		end
+	end
+	local text = table.concat(rules, "\n") .. "\n"
+	if text == remote_css then
+		return
+	end
+	tern.fs.mkdir(REMOTE)
+	write_if(REMOTE .. "/plugin.toml", REMOTE_TOML)
+	write_if(REMOTE .. "/remote.css", text)
+	write_if(PLUGINS .. "/omp-bot-remote.path", REMOTE .. "\n")
+	remote_css = text
+end
+
 local function local_sets(cx: WindowCx): ({ [number]: boolean }?, { [number]: boolean }?)
 	if not cx.hosts then
 		return nil, nil
@@ -618,6 +665,10 @@ end
 local function show(bots: { Bot })
 	current = bots
 	show_avatars(bots)
+	local ok, err = pcall(show_remote, bots)
+	if not ok then
+		print("omp bots: remote avatars: " .. tostring(err))
+	end
 	register(bots)
 end
 
