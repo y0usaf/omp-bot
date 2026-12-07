@@ -55,7 +55,7 @@ omp, jq and flock on `PATH`, and Tern for tabs. A boxed bot also needs bash, ssh
 
 `~/.config/omp-bot/looks.json` (under `XDG_CONFIG_HOME`), if present, replaces drawn avatars with pictures: `{"default": "/path/poke.svg", "bots": {"Lloyd": "/path/master.svg"}}`. Each picture is a full-colour SVG on the 56px frame of `tern/marks/blob/rest.svgz`, shown as is in the bot's tab, header, messages, greeting and notification card; under a light theme it gets a thin slate outline (`LOOK_EDGE` in `tern/window.luau`) so white parts still read against the page. A bot missing from `bots` gets `default`, and `default` also marks every plain omp tab; without `default`, unlisted bots keep their drawn avatar. Pictured bots stand still (no mood motion), their chats keep Grok's own colours, and with a `default` **Bots: Change avatar** leaves the palette. Tern reads the file when the plugin loads (`tern plugin reload omp-bot`).
 
-A bot's own `bots/NAME/config.yml`, if present, is layered over `omp/demo.yml`. `bots/NAME/rules.md` holds standing rules. It is not given to the model, so a bot reads it itself. `tools/NAME/bin/` goes on that bot's `PATH` only.
+A bot's own `bots/NAME/config.yml`, if present, is layered over `omp/demo.yml`. `bots/NAME/prompt.md`, if present, is appended to the bot's system prompt, read fresh each turn. `bots/NAME/rules.md` holds standing rules. It is not given to the model, so a bot reads it itself. `tools/NAME/bin/` goes on that bot's `PATH` only.
 
 ## Environment
 

@@ -24,6 +24,15 @@ function team(self) {
 		.map(bot => (typeof bot.via === "string" && bot.via && bot.via !== self ? `${bot.name} (reached via ${bot.via})` : bot.name));
 }
 
+function ownPrompt(dir: string) {
+	try {
+		const text = readFileSync(join(dir, "prompt.md"), "utf8").trim();
+		return text ? [text] : [];
+	} catch {
+		return [];
+	}
+}
+
 export function note(dir: string, text: string, hop = 1) {
 	const id = `${String(Date.now()).padStart(13, "0")}-${randomBytes(4).toString("hex")}`;
 	const queue = join(dir, "wake");
@@ -111,6 +120,7 @@ export default function wake(pi) {
 					systemPrompt: [
 						...event.systemPrompt,
 						`You are the bot ${name}. To ask another bot on the team (${team(name).join(", ") || "nobody else yet"}), use board_post with \`to\` naming them: it wakes them, and their answer arrives as a new turn of yours, so end this one instead of waiting. Use the \`task\` tool for parallel or multi-step delegation (swarms); reserve \`${HELPER} start NAME <task>\` (also \`list\`, \`tail NAME\`, \`kill NAME\`) strictly for long-running background jobs that must survive your own restart (its result arrives as a note to yourself, so end your turn instead of waiting).`,
+						...ownPrompt(dir),
 					],
 				},
 	);
