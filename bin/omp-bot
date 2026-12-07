@@ -34,10 +34,26 @@ field() { printf '%s' "$bot" | jq -r --arg k "$1" '.[$k] // empty'; }
 dir=$state/bots/$name
 mkdir -p "$dir/sessions"
 sock=${XDG_RUNTIME_DIR:-/tmp}/omp-bot/$name.sock
-if [ -z "${OMP_BOT_SERVED:-}" ] && [ -S "$sock" ]; then
-	[ -z "${TERN_PANE:-}" ] || { printf '%s\n' "$TERN_PANE" >"$dir/owner.tmp" && mv -f "$dir/owner.tmp" "$dir/owner"; }
-	(sleep 1; : >"$dir/restart") &
-	exec dtach -a "$sock" -E -z -r winch
+if [ -z "${OMP_BOT_SERVED:-}" ] && { [ -S "$sock" ] || [ -e "$sock.served" ]; }; then
+	attached=
+	waited=0
+	while [ "$waited" -lt 30 ]; do
+		if [ -S "$sock" ]; then
+			[ -z "${TERN_PANE:-}" ] || { printf '%s\n' "$TERN_PANE" >"$dir/owner.tmp" && mv -f "$dir/owner.tmp" "$dir/owner"; }
+			(sleep 1; ! pgrep -P $$ -x dtach >/dev/null || : >"$dir/restart") &
+			began=$(date +%s)
+			dtach -a "$sock" -E -z -r winch || true
+			if [ $(($(date +%s) - began)) -ge 2 ]; then
+				attached=1
+				waited=0
+				printf '\r\nomp-bot: %s ended; attaching again once it is back\r\n' "$name"
+			fi
+		fi
+		sleep 1
+		waited=$((waited + 1))
+	done
+	[ -z "$attached" ] || exit 0
+	echo "omp-bot: $name is served but did not come up within 30s; opening it here" >&2
 fi
 home() { case $1 in "~") printf '%s\n' "$HOME" ;; "~/"*) printf '%s\n' "$HOME/${1#"~/"}" ;; *) printf '%s\n' "$1" ;; esac; }
 paths=$(printf '%s' "$bot" | jq -r '.persist // [] | .[]' | while IFS= read -r path; do
