@@ -13,6 +13,7 @@ tint=
 case ${1:-} in
 --create) [ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }; tint=$2; shift 2 ;;
 esac
+nargs=$#
 config=${XDG_CONFIG_HOME:-$HOME/.config}/omp-bot/env
 [ ! -r "$config" ] || . "$config"
 state=${OMP_BOT_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/omp-bot}
@@ -164,6 +165,11 @@ reclaim_detached() {
 	done
 	return 1
 }
+again() {
+	shift $(($# - nargs))
+	next=$(command -v omp-bot 2>/dev/null) || next=$root/bin/omp-bot
+	exec "$next" "$name" "$@"
+}
 set -- -e "$root/omp/core.ts" -e "$root/omp/wake.ts" -e "$root/omp/cwd.ts" -e "$root/omp/done.ts" -e "$root/omp/supervise.ts" --config "$root/omp/demo.yml" --session-dir "$dir/sessions" "$@"
 export OMP_BOT_RELAUNCH="$dir/relaunch.$$"
 rm -f "$OMP_BOT_RELAUNCH"
@@ -185,7 +191,7 @@ while :; do
 	fi
 	if [ -e "$OMP_BOT_RELAUNCH" ]; then
 		rm -f "$OMP_BOT_RELAUNCH"
-		exit 76
+		again "$@"
 	fi
 	[ "$code" != 0 ] || exit 0
 	if [ $(($(date +%s) - started)) -lt 60 ]; then
@@ -196,7 +202,7 @@ while :; do
 	if [ -n "${boxed:-}" ] && ! why=$("$root/bin/omp-bot-health"); then
 		echo "omp-bot: $name lost its box ($why); it carries on here once the box answers again…" >&2
 		until "$root/bin/omp-bot-health" >/dev/null; do sleep 5; done
-		[ -z "${TERN_PANE:-}" ] || exit 76
+		[ -z "${TERN_PANE:-}" ] || again "$@"
 		continue
 	fi
 	case $starts in
