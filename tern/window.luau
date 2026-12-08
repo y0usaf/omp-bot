@@ -14,6 +14,7 @@ local LOOK_EDGE = "drop-shadow(0.75px 0 0 rgba(30, 34, 43, 0.85)) drop-shadow(-0
 local DECK = tern.fs.read(tern.plugin.dir .. "/deck.css")
 local SIDE = tern.fs.read(tern.plugin.dir .. "/side.css")
 local inbox = require("./inbox")
+local moods = require("./moods")
 
 local function mul32(a: number, b: number): number
 	return ((a % 65536) * b + (((a // 65536) * (b % 65536)) % 65536) * 65536) % 4294967296
@@ -275,6 +276,7 @@ local function shape_manifest(shape: string): any
 	end
 	return manifests[shape]
 end
+moods.init({ hash = mix, manifest = shape_manifest, epoch = EPOCH })
 
 local function state_anim(manifest: any, st: string): string?
 	local intro, loop
@@ -425,7 +427,7 @@ local REMOTE_CAP = 256 * 1024
 -- A sprite frame is twice the glyph (manifest size 28 on a 56 pitch), so it spills half a tile past each edge of the phone's tile.
 local PHONE_TILE = 200
 -- The states a phone tile carries as data-st, and the clip each plays: Tern's 'waiting' is a bot that needs you, which
--- desktop shows as blocked, settled into its closing loop. No data-st (idle) and 'bell' show the rest frame.
+-- desktop shows as blocked, settled into its closing loop. No data-st (idle) fidgets now and then; 'bell' shows the rest frame.
 local PHONE_LOOPS = {
 	{ st = "working", seg = "Working_A", still = "working", live = { "thinking", "streaming", "working", "searching", "writing", "waiting", "sending" } },
 	{ st = "waiting", seg = "blocked:after", still = "blocked", live = { "blocked" } },
@@ -614,10 +616,38 @@ local function phone_marks(shape: string, group: { Bot }): string
 		if clip then
 			local fixed = pose(manifest.static[loop.still] or manifest.static.idle)
 			rules[#rules + 1] = clip.keyframes
-			rules[#rules + 1] = both(PHONE_MARKS, loop.st, loop.live) .. " { background-image: " .. clip.image .. "; background-size: " .. clip.size .. "; animation: " .. clip.animation .. "; }"
+			rules[#rules + 1] = both(PHONE_MARKS, loop.st, loop.live) .. " { background-image: " .. clip.image .. "; background-size: " .. clip.size .. "; " .. (moods.still() and "animation: none; background-position: 0 0;" or ("animation: " .. clip.animation .. ";")) .. " }"
 			rules[#rules + 1] = both(PHONE_STILL, loop.st, loop.live) .. ", " .. both(PHONE_MARKS .. ".sf-still ", loop.st, loop.live) .. " { " .. fixed .. " }"
 			rules[#rules + 1] = "@media (prefers-reduced-motion: reduce) { " .. both(PHONE_MARKS, loop.st, loop.live) .. " { " .. fixed .. " } }"
 		end
+	end
+	local idle_by: { [string]: { cards: { string }, image: string, size: string } } = {}
+	local idle_order: { string } = {}
+	local idle_kf: { [string]: boolean } = {}
+	for _, bot in ipairs(group) do
+		local f = moods.phone(shape, bot.name)
+		if f then
+			local card = phone_card(bot.name)
+			if not idle_by[f.clip] then
+				idle_by[f.clip] = { cards = {}, image = f.image, size = f.size }
+				idle_order[#idle_order + 1] = f.clip
+			end
+			table.insert(idle_by[f.clip].cards, PHONE_MARKS .. card .. ":not([data-st])::before")
+			if not idle_kf[f.id] then
+				idle_kf[f.id] = true
+				rules[#rules + 1] = "@keyframes " .. f.id .. f.keyframes
+			end
+			rules[#rules + 1] = PHONE_MARKS .. card .. ":not([data-st])::before { animation: " .. f.id .. " " .. f.period .. "s linear " .. num(-f.offset) .. "s infinite; }"
+		end
+	end
+	for _, clip in ipairs(idle_order) do
+		local entry = idle_by[clip]
+		rules[#rules + 1] = table.concat(entry.cards, ", ") .. " { background-image: " .. phone_image(entry.image) .. "; background-size: " .. entry.size .. "; }"
+	end
+	if #idle_order > 0 then
+		local rest = pose("marks/" .. shape .. "/rest.svgz")
+		rules[#rules + 1] = each(PHONE_STILL, ":not([data-st])::before") .. ", " .. each(PHONE_MARKS .. ".sf-still ", ":not([data-st])::before") .. " { " .. rest .. " }"
+		rules[#rules + 1] = "@media (prefers-reduced-motion: reduce) { " .. each(PHONE_MARKS, ":not([data-st])::before") .. " { " .. rest .. " } }"
 	end
 	-- The drawer stays laid out (and its rows animating) while it is shut: hold its marks still until it opens.
 	rules[#rules + 1] = each(PHONE_MARKS .. "#tn-drawer:not(.tn-dw) ", "::before") .. " { animation-play-state: paused; }"
@@ -833,10 +863,21 @@ local function clear_tints(cx: WindowCx, local_sessions: { [number]: boolean }?,
 	end
 end
 
-local function show_faces(cx: WindowCx?)
+local pane_bots: { [number]: { name: string, shape: string } } = {}
+local mood_timer: any = nil
+local mood_snap = ""
+
+local function mood_path(name: string): string
+	return STATE .. "/bots/" .. name .. "/mood"
+end
+
+local function show_faces(cx: WindowCx?, full: boolean?)
 	if not cx then
 		return
 	end
+	local now = tern.now()
+	local seen = pane_bots
+	pane_bots = {}
 	local local_sessions, local_panes = local_sets(cx)
 	clear_tints(cx, local_sessions, local_panes)
 	local by_name: { [string]: Bot } = {}
@@ -883,6 +924,15 @@ local function show_faces(cx: WindowCx?)
 				rules[#rules + 1] = ":root:not(#bot) " .. selector .. " { --mk-ink: " .. got.ink.light .. "; }"
 				rules[#rules + 1] = ":root[data-theme='dark']:not(#bot) " .. selector .. " { --mk-ink: " .. got.ink.dark .. "; }"
 				rules[#rules + 1] = LOOKED .. selector .. "::before { background-image: url(\"marks/" .. got.shape .. "/rest.svgz\"); left: -1000px !important; filter: drop-shadow(1000px 0 0 var(--mk-ink, transparent)) !important; }"
+				pane_bots[pane.pane] = { name = bot.name, shape = got.shape }
+				if full or not seen[pane.pane] then
+					moods.hear(bot.name, mood_path(bot.name), got.shape, now)
+				end
+				if not seen[pane.pane] or seen[pane.pane].name ~= bot.name then
+					moods.greet(bot.name, got.shape, now)
+				end
+				local mood_rules = moods.rules(bot.name, got.shape, card, now, full == true)
+				table.move(mood_rules, 1, #mood_rules, #rules + 1, rules)
 				local manifest = shape_manifest(got.shape)
 				local seg = manifest.segments.Working_A
 				if seg then
@@ -890,8 +940,9 @@ local function show_faces(cx: WindowCx?)
 					local anim_name = phase_flip and (seg.name .. "-b") or seg.name
 					local anim = anim_name .. " " .. num(period) .. "s linear " .. num(-(phase % period)) .. "s infinite"
 					local working = ":is(:is(#tabbar .tt.working, #banners .working) .tn-dk-c, #sidebar .tn-dk-c[data-st='working'])" .. card .. "::before"
-					rules[#rules + 1] = LOOKED .. working .. " { animation: " .. anim .. "; animation-play-state: running; }"
-					rules[#rules + 1] = ":root.sf-still:not(#bot):not(#mk):not(#mk3) " .. working .. " { animation: none; background-image: url(\"" .. (manifest.static.working or manifest.static.idle) .. "\"); }"
+					local held = "animation: none; " .. (moods.frame(got.shape, "Working_A", 0) or "")
+					rules[#rules + 1] = LOOKED .. working .. " { " .. (moods.still() and held or ("animation: " .. anim .. "; animation-play-state: running;")) .. " }"
+					rules[#rules + 1] = ":root.sf-still:not(#bot):not(#mk):not(#mk3) " .. working .. " { " .. held .. " }"
 				end
 				if not LOOKS then
 					rules[#rules + 1] = ":root:not(#bot) .tn-pane[data-pane='" .. pane.pane .. "'], :root:not(#bot) .tn-pane[data-pane='" .. pane.pane .. "'] .sf-chat-reader { " .. accent_vars(tint(bot)) .. " }"
@@ -906,10 +957,27 @@ local function show_faces(cx: WindowCx?)
 		table.insert(rules, 1, deck)
 		table.insert(rules, 2, side)
 	end
+	moods.flush()
 	local text = table.concat(rules, "\n")
 	if text ~= faces then
 		faces = text
 		tern.css("faces", text)
+	end
+	if mood_timer then
+		mood_timer:cancel()
+		mood_timer = nil
+	end
+	local soon = moods.next_change(now)
+	if soon then
+		mood_timer = tern.timer(math.max(1, math.ceil(soon - now) + 5), function(cx2)
+			mood_timer = nil
+			show_faces(cx2)
+		end)
+	end
+	local snap = tern.json.encode(moods.snapshot(now))
+	if snap ~= mood_snap then
+		mood_snap = snap
+		pcall(tern.fs.write, tern.plugin.data .. "/moods.json", snap)
 	end
 end
 
@@ -1375,15 +1443,29 @@ local function resync(cx: WindowCx?)
 	end
 	phase = (tern.now() - EPOCH) / 1000
 	phase_flip = not phase_flip
-	show_faces(cx)
+	show_faces(cx, true)
+end
+
+local function mood_event(event: string, ev: any)
+	local who = type(ev) == "table" and type(ev.pane) == "number" and pane_bots[ev.pane] or nil
+	if not who then
+		return
+	end
+	local now = tern.now()
+	if event == "title" then
+		moods.hear(who.name, mood_path(who.name), who.shape, now)
+	elseif event == "agent_finished" then
+		moods.finish(who.name, tostring(ev.result), who.shape, now)
+	end
 end
 
 for _, event in ipairs({ "tab_created", "tab_closed", "pane_created", "pane_closed", "title" }) do
-	tern.on(event, function(_ev, cx: WindowCx)
+	tern.on(event, function(ev, cx: WindowCx)
 		local bots = roster()
 		if bots ~= current then
 			show(bots)
 		end
+		mood_event(event, ev)
 		if event == "title" then
 			show_faces(cx)
 		else
@@ -1393,7 +1475,8 @@ for _, event in ipairs({ "tab_created", "tab_closed", "pane_created", "pane_clos
 end
 
 for _, event in ipairs({ "focus", "agent_state", "agent_finished", "command_started", "command_finished" }) do
-	tern.on(event, function(_ev, cx: WindowCx)
+	tern.on(event, function(ev, cx: WindowCx)
+		mood_event(event, ev)
 		resync(cx)
 	end)
 end

@@ -161,7 +161,7 @@ def serve_env(base):
 
 
 class Serve:
-    def __init__(self, base, fixtures=ROOT):
+    def __init__(self, base, fixtures=ROOT, env=None):
         self.base = base
         for sub in ("cfg", "cfg/plugins", "state", "xdg/state", "xdg/cache", "xdg/data", "xdg/config", "tmp", "out", "fx/tern", "fx/plugins"):
             os.makedirs(os.path.join(base, sub), exist_ok=True)
@@ -177,6 +177,7 @@ class Serve:
         os.chmod(self.work, 0o755)
         self.sock = os.path.join(base, "ctl.sock")
         self.env = serve_env(base)
+        self.env.update(env or {})
         self.log = open(os.path.join(base, "tern.log"), "w", encoding="utf-8")
         self.proc = subprocess.Popen([TERN, "serve", "--control", self.sock, "--out", os.path.join(base, "out")], env=self.env, stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True)
         deadline = time.time() + 20
@@ -378,6 +379,256 @@ class PhoneMarkTest(unittest.TestCase):
                         serve.close()
         finally:
             shutil.rmtree(root, ignore_errors=True)
+
+    def test_idle_phone_marks_fidget_as_one_sprite_tile(self):
+        root = tempfile.mkdtemp(prefix="omp-phone-idle-")
+        try:
+            made = self.make_phone_packages(os.path.join(root, "made"))
+            fixtures = os.path.join(root, "fixtures")
+            os.makedirs(fixtures)
+            for name, path in made.items():
+                os.symlink(path, os.path.join(fixtures, name))
+            for theme in ("light", "dark"):
+                with self.subTest(theme=theme):
+                    serve = Serve(os.path.join(root, theme), fixtures)
+                    try:
+                        for cmd in (("plugins", "fixtures"), ("size", "390", "844", "1"), ("appearance", theme), ("rename", "Lloyd"), ("wait", "1500"), ("phone", "on"), ("wait", "1000")):
+                            serve.ctl(*cmd)
+                        self.assertTrue(serve.wait_for_sheet("plugin:local:omp-bot-remote:styles"), "the phone styles did not load")
+                        marks = serve.ctl("dump", "#tn-ph-top .ph-menu .tn-dk-c:not([data-st])")
+                        self.assertEqual(len(marks["elements"]), 1, "the idle phone header has no bot tile")
+                        rect = sprite_frame(marks["elements"][0]["rect"])
+                        scale = marks["header"]["viewport"]["deviceScaleFactor"]
+                        seen = set()
+                        for ms in range(0, 29000, 250):
+                            serve.ctl("motion-at", str(ms))
+                            shot = serve.ctl("shot", "idle-" + str(ms))
+                            found = tiles(shot["png"], rect, scale)
+                            self.assertEqual(len(found), 1, "the idle phone mark shows " + str(len(found)) + " sprite tiles")
+                            seen.add(tuple(tuple(row) for row in ink_mask(shot["png"], rect, scale)))
+                        serve.ctl("thaw")
+                        self.assertGreaterEqual(len(seen), 2, "an idle phone mark never fidgets in a whole period")
+                        moving = [path for path in serve.ctl("stats")["animating"]["elements"] if "dw-tab" in path]
+                        self.assertEqual(moving, [], "the shut drawer's idle rows keep animating")
+                    finally:
+                        serve.close()
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+
+DRIVE = """#!/bin/sh
+printf '\\033]2;%(name)s\\a'
+dir="%(state)s/bots/%(name)s"
+mkdir -p "$dir"
+while :; do
+	while IFS= read -r line; do
+		case "$line" in
+		"mood "*) m=${line#mood }; printf '%%s\\n' "$m" >"$dir/mood.tmp"; mv -f "$dir/mood.tmp" "$dir/mood"; printf '\\033]1;%%s\\a' "$m" ;;
+		"tern "*) printf '\\033]7501;%%s\\a' "${line#tern }" ;;
+		esac
+	done <"%(fifo)s"
+done
+"""
+MOODS = ("thinking", "streaming", "working", "searching", "writing", "sending", "waiting", "blocked", "failed", "finished", "sleepy", "poke-nod")
+BODIES = ("streaming", "working", "blocked", "failed", "finished", "sleepy")
+
+
+class Driven(Serve):
+    def __init__(self, base, theme, extra=(), roster=None, still=False, size=("420", "320", "1")):
+        super().__init__(base, env={"OMP_BOT_STILL": "1"} if still else None)
+        if roster:
+            with open(os.path.join(base, "state/bots.json"), "w", encoding="utf-8") as fh:
+                json.dump([{"name": name, "tint": "red", "cwd": "~"} for name in roster], fh)
+        self.fifo = os.path.join(base, "drive.fifo")
+        os.mkfifo(self.fifo)
+        self.script = os.path.join(base, "drive.sh")
+        with open(self.script, "w", encoding="utf-8") as fh:
+            fh.write(DRIVE % {"name": "Lloyd", "state": os.path.join(base, "state"), "fifo": self.fifo})
+        os.chmod(self.script, 0o755)
+        for cmd in (("plugins", "fixtures"), ("size", *size), ("appearance", theme), ("layout", "dock"), ("tabs", "vertical"), ("tabs", "autohide", "off"), *extra, ("rename", "Lloyd"), ("run", '"' + self.script + ' &"'), ("wait", "1500")):
+            self.ctl(*cmd)
+        for _ in range(40):
+            if "Lloyd" in self.moods():
+                break
+            self.ctl("wait", "250")
+
+    def moods(self):
+        path = os.path.join(self.base, "cfg/plugin-data/omp-bot/moods.json")
+        if not os.path.exists(path):
+            return {}
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def say(self, line, expect=None):
+        fd = os.open(self.fifo, os.O_WRONLY)
+        os.write(fd, (line + "\n").encode())
+        os.close(fd)
+        for _ in range(50):
+            time.sleep(0.1)
+            self.ctl("wait", "50")
+            if expect is None or self.moods().get("Lloyd", {}).get("base") == expect:
+                break
+        time.sleep(0.2)
+        self.ctl("wait", "50")
+
+    def lloyd(self):
+        return self.moods().get("Lloyd", {})
+
+    def pause(self, ms):
+        time.sleep(ms / 1000)
+        self.ctl("wait", str(ms))
+
+    def look(self, name):
+        marks = self.ctl("dump", "#sidebar .tn-dk-c")
+        rect = marks["elements"][0]["rect"]
+        scale = marks["header"]["viewport"]["deviceScaleFactor"]
+        shot = self.ctl("shot", name)
+        return tuple(tuple(row) for row in ink_mask(shot["png"], rect, scale)), len(tiles(shot["png"], rect, scale))
+
+    def row(self, n):
+        rows = self.ctl("dump", "#sidebar .nav-row")["elements"]
+        x, y, w, h = rows[n]["rect"]
+        self.ctl("click", str(x + w / 2 + 30), str(y + h / 2))
+        self.ctl("wait", "300")
+
+    def away_and_back(self):
+        self.ctl("tab", "new")
+        self.ctl("wait", "300")
+        if self.ctl("state")["focused"]["label"] == "Lloyd":
+            raise AssertionError("the tab switch did not leave Lloyd")
+        self.ctl("tab", "close")
+        self.ctl("wait", "300")
+        if self.ctl("state")["focused"]["label"] != "Lloyd":
+            raise AssertionError("the tab switch did not come back to Lloyd")
+
+
+@unittest.skipUnless(TERN, "tern is not on PATH")
+class MoodTest(unittest.TestCase):
+    def serve(self, theme, **kw):
+        base = tempfile.mkdtemp(prefix="omp-mood-")
+        self.addCleanup(shutil.rmtree, base, True)
+        serve = Driven(base, theme, **kw)
+        self.addCleanup(serve.close)
+        return serve
+
+    def test_each_mood_enters_and_leaves_from_its_event(self):
+        for theme in ("light", "dark"):
+            with self.subTest(theme=theme):
+                serve = self.serve(theme, still=True)
+                serve.say("mood idle", "idle")
+                idle, _ = serve.look("idle")
+                self.assertTrue(any(any(row) for row in idle), "the idle mark draws nothing")
+                for mood in MOODS:
+                    serve.say("mood " + mood, mood)
+                    entered = serve.lloyd()
+                    self.assertEqual(entered["base"], mood)
+                    self.assertTrue(entered["bridged"])
+                    pose, _ = serve.look("in-" + mood)
+                    if mood != "poke-nod":
+                        self.assertNotEqual(pose, idle, mood + " looks like idle")
+                    serve.ctl("wait", "1500")
+                    self.assertEqual(serve.look("held-" + mood)[0], pose, mood + " moves in still mode")
+                    serve.away_and_back()
+                    kept = serve.lloyd()
+                    self.assertEqual((kept["base"], kept["since"]), (mood, entered["since"]), mood + " was entered again by a tab switch")
+                    self.assertEqual(serve.look("kept-" + mood)[0], pose, mood + " changed look across a tab switch")
+                    serve.say("mood idle", "idle")
+                    self.assertEqual(serve.lloyd()["base"], "idle")
+                    self.assertEqual(serve.look("out-" + mood)[0], idle, mood + " did not go back to idle")
+
+    def test_moving_moods_show_one_sprite_and_keep_their_place_across_tab_switches(self):
+        for theme in ("light", "dark"):
+            with self.subTest(theme=theme):
+                serve = self.serve(theme)
+                for mood in BODIES:
+                    serve.say("mood idle", "idle")
+                    serve.say("mood " + mood, mood)
+                    early = []
+                    for n in range(3):
+                        serve.pause(300)
+                        early.append(serve.look("early-" + mood + "-" + str(n))[0])
+                    since = serve.lloyd()["since"]
+                    poses = set()
+                    for n in range(4):
+                        serve.pause(500)
+                        pose, found = serve.look(mood + "-" + str(n))
+                        self.assertEqual(found, 1, mood + " shows " + str(found) + " sprite tiles")
+                        poses.add(pose)
+                    self.assertGreaterEqual(len(poses), 2, mood + " stands still")
+                    serve.away_and_back()
+                    self.assertEqual(serve.lloyd()["since"], since, mood + " restarted on a tab switch")
+                    after = []
+                    for n in range(3):
+                        pose, found = serve.look("after-" + mood + "-" + str(n))
+                        self.assertEqual(found, 1, mood + " shows " + str(found) + " sprite tiles after a tab switch")
+                        after.append(pose)
+                        serve.pause(300)
+                    self.assertNotEqual(after, early, mood + " played from its start again after a tab switch")
+
+    def test_greeting_reaction_and_wake_come_from_their_events(self):
+        serve = self.serve("light")
+        self.assertEqual(serve.lloyd()["mood"], "greet", "a bot's tab opening did not greet")
+        serve.pause(1000)
+        serve.away_and_back()
+        self.assertEqual(serve.lloyd()["mood"], "idle", "the greeting did not end")
+        serve.say("mood thinking", "thinking")
+        self.assertEqual(serve.lloyd()["mood"], "react", "a new turn after idle did not react")
+        serve.pause(1000)
+        serve.away_and_back()
+        self.assertEqual(serve.lloyd()["mood"], "thinking", "the reaction did not hand over to thinking")
+        serve.say("mood working", "working")
+        self.assertEqual(serve.lloyd()["mood"], "working", "a tool start mid-turn reacted again")
+        serve.say("mood blocked", "blocked")
+        self.assertEqual(serve.lloyd()["mood"], "blocked")
+        serve.say("mood sleepy", "sleepy")
+        self.assertEqual(serve.lloyd()["mood"], "sleepy")
+        serve.say("mood idle", "idle")
+        self.assertEqual(serve.lloyd()["mood"], "idle", "typing to a sleepy bot did not wake it")
+        serve.say("mood blocked", "blocked")
+        self.assertEqual(serve.lloyd()["mood"], "blocked", "a bot that needs you reacted instead")
+
+    def test_idle_fidgets_by_name_and_holds_still_in_still_mode(self):
+        serve = self.serve("light", roster=["Lloyd", "Robert"])
+        serve.ctl("tab", "new")
+        serve.ctl("rename", "Robert")
+        serve.ctl("wait", "800")
+        serve.row(0)
+        serve.say("mood idle", "idle")
+        seen = serve.moods()
+        self.assertIn("Robert", seen)
+        self.assertNotEqual(seen["Lloyd"]["fidget"], seen["Robert"]["fidget"], "two bots fidget alike")
+        period = seen["Lloyd"]["fidget"]["period"]
+        poses = set()
+        for ms in range(0, period * 1000, 250):
+            serve.ctl("motion-at", str(ms))
+            pose, found = serve.look("idle-" + str(ms))
+            self.assertEqual(found, 1, "idle shows " + str(found) + " sprite tiles")
+            poses.add(pose)
+        serve.ctl("thaw")
+        self.assertGreaterEqual(len(poses), 2, "an idle bot never fidgets in a whole period")
+        calm = self.serve("light", still=True)
+        calm.say("mood idle", "idle")
+        still = set()
+        for ms in range(0, period * 1000, 2000):
+            calm.ctl("motion-at", str(ms))
+            still.add(calm.look("calm-" + str(ms))[0])
+        calm.ctl("thaw")
+        self.assertEqual(len(still), 1, "an idle bot fidgets in still mode")
+
+    def test_tern_states_show_without_the_mood_bridge(self):
+        serve = self.serve("light", still=True)
+        idle, _ = serve.look("idle")
+        self.assertFalse(serve.lloyd()["bridged"])
+        looks = {}
+        for state in ("blocked:kind=question", "error"):
+            serve.say("tern state=" + state + ":app=omp")
+            serve.ctl("wait", "600")
+            looks[state] = serve.look("tern-" + state.split(":")[0])[0]
+            self.assertNotEqual(looks[state], idle, state + " looks idle")
+        self.assertNotEqual(looks["blocked:kind=question"], looks["error"])
+        serve.say("tern state=idle:app=omp")
+        serve.ctl("wait", "600")
+        self.assertEqual(serve.look("tern-idle")[0], idle, "the mark did not go back to idle")
 
 
 if __name__ == "__main__":

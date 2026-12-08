@@ -49,6 +49,9 @@
 	opacity: 1 !important;
 	pointer-events: none;
 }
+:root.tabs-auto:not(.tn-vt-out):not(#bot):not(#mk) %SIDE%::before {
+	animation-play-state: paused !important;
+}
 :root:not(#bot):not(#mk) %SIDE%::after {
 	display: none !important;
 }

@@ -11,7 +11,10 @@ import {
 	UiNode,
 	untrack,
 } from "@oh-my-pi/pi-tui";
+import { renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { avatarOf, drawAvatar } from "./avatar.ts";
+import { STATE } from "./paths.ts";
 
 const HOOKS = Symbol.for("finix.omp.nativeSurfaceHooks");
 const VOICE_MODE = Symbol.for("finix.omp-work-fold.voiceMode");
@@ -45,6 +48,14 @@ const DOING: Record<string, string> = {
 const TOOL_MOOD: Record<string, string> = {
 	ask: "blocked",
 	web_search: "searching",
+	read: "searching",
+	grep: "searching",
+	glob: "searching",
+	find: "searching",
+	ast_grep: "searching",
+	lsp: "searching",
+	web_fetch: "searching",
+	fetch: "searching",
 	edit: "writing",
 	write: "writing",
 	ast_edit: "writing",
@@ -63,6 +74,7 @@ const MARK_STATE: Record<string, string> = {
 	error: "thinking",
 };
 const SETTLE_MS = 8000;
+const MOOD_FILE = process.env.OMP_BOT_NAME && process.env.TERN_PANE ? join(STATE, "bots", process.env.OMP_BOT_NAME, "mood") : undefined;
 const POKES = ["spin", "bounce", "nod"];
 const POKE_MS = 1000;
 const KEYS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -303,6 +315,7 @@ class Bot {
 	moodAt: number;
 	awake: [string, string, number?];
 	timers: Record<string, unknown>;
+	published = "";
 	tick = signal(0);
 
 	constructor() {
@@ -341,6 +354,20 @@ class Bot {
 	render() {
 		this.tick.set(this.tick.peek() + 1);
 		this.tui?.requestRender?.();
+		this.publish();
+	}
+
+	publish() {
+		if (!MOOD_FILE) return;
+		const state = !this.active && (this.mood === "drowsy" || this.mood === "sleep") ? "sleepy" : this.liveState();
+		if (state === "finished" || state === "failed") this.after("publish", Math.max(0, SETTLE_MS - (Date.now() - this.moodAt)) + 50, () => this.publish());
+		if (state === this.published) return;
+		this.published = state;
+		try {
+			writeFileSync(`${MOOD_FILE}.tmp`, `${state}\n`);
+			renameSync(`${MOOD_FILE}.tmp`, MOOD_FILE);
+			process.stdout.write(`\x1b]1;${state}\x07`);
+		} catch {}
 	}
 
 	id() {
