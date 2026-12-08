@@ -480,10 +480,7 @@ local PHONE_MARKS_DARK = ":root.tn-phone[data-theme='dark']:not(#bot):not(#mk):n
 local PHONE_STILL = ":root.tn-phone.sf-still:not(#bot):not(#mk):not(#mk2) "
 local REMOTE_MARK_TOML = 'schema = 1\nid = "omp-bot-remote-%s"\nname = "omp bots remote %s"\nversion = "0.1.0"\ndescription = "The %s bots\' moving marks for windows attached to this machine from a phone, written by omp-bot from bots.json."\nwindow = "window.luau"\nstyles = ["marks.css"]\n'
 local REMOTE_CAP = 256 * 1024
--- A sprite frame is twice the glyph (manifest size 28 on a 56 pitch), so it spills half a tile past each edge of the phone's tile.
 local PHONE_TILE = 200
--- The states a phone tile carries as data-st, and the clip each plays: Tern's 'waiting' is a bot that needs you, which
--- desktop shows as blocked, settled into its closing loop. No data-st (idle) and 'bell' show the rest frame.
 local PHONE_LOOPS = {
 	{ st = "working", seg = "Working_A", still = "working", live = { "thinking", "streaming", "working", "searching", "writing", "waiting", "sending" } },
 	{ st = "waiting", seg = "blocked:after", still = "blocked", live = { "blocked" } },
@@ -569,7 +566,6 @@ local function phone_card(name: string): string
 	return ":is(:is(.pw-row, .dw-tab, .dw-tcard)" .. row .. ", #tn-ph-top:has(.ph-head[title^=" .. css_str(name .. " · ") .. "]) .ph-menu) .tn-dk-c"
 end
 
--- A phone fetches no files from this machine, so every sprite travels inside the sheet; Tern decodes gzipped SVG data URLs.
 local function phone_image(file: string): string
 	if not phone_images[file] then
 		phone_images[file] = 'url("data:image/svg+xml;base64,' .. tern.base64.encode(tern.fs.read(tern.plugin.dir .. "/" .. file)) .. '")'
@@ -577,8 +573,6 @@ local function phone_image(file: string): string
 	return phone_images[file]
 end
 
--- One clip of marks/<shape>.css restated for the phone: the sheet's em offsets become percentages of the tile,
--- and its image and size move onto the rule, so the large data URL is written once rather than in every keyframe.
 local function phone_clip(shape: string, key: string): any
 	local id = shape .. "/" .. key
 	if phone_clips[id] == nil then
@@ -684,15 +678,10 @@ local function phone_marks(shape: string, group: { Bot }, bare: boolean?): strin
 		rules[#rules + 1] = bounce.keyframes
 		rules[#rules + 1] = PHONE_MARKS .. live .. ", " .. PHONE_MARKS .. pill .. " { background-image: " .. bounce.image .. "; background-size: " .. bounce.size .. "; animation: " .. bounce.animation:gsub("infinite$", "1 forwards") .. "; }"
 	end
-	-- The drawer stays laid out (and its rows animating) while it is shut: hold its marks still until it opens.
 	rules[#rules + 1] = each(PHONE_MARKS .. "#tn-drawer:not(.tn-dw) ", "::before") .. " { animation-play-state: paused; }"
 	return table.concat(rules, "\n") .. "\n"
 end
 
--- One styles-only package per shape in use, as each carries its clips inline and a package's styles stop at 256 KiB.
--- Building a shape's sheet takes a few ms, so it runs one shape per timer, off the load hook's 50 ms budget, and
--- the packages are written together at the end. The daemon that serves them to phones does not watch these files,
--- so once they are on disk it is asked what it serves, and its plugins are reloaded when that differs.
 local marks_run = 0
 local marks_built: { [string]: string | false } = {}
 
