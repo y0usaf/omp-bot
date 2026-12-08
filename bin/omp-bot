@@ -36,6 +36,7 @@ mkdir -p "$dir/sessions"
 sock=${XDG_RUNTIME_DIR:-/tmp}/omp-bot/$name.sock
 if [ -z "${OMP_BOT_SERVED:-}" ] && { [ -S "$sock" ] || [ -e "$sock.served" ]; }; then
 	attached=
+	failed=0
 	waited=0
 	cd "$dir"
 	tern=${TERN_PANE:-${TERN_WINDOW_PANE:-}}
@@ -46,7 +47,8 @@ if [ -z "${OMP_BOT_SERVED:-}" ] && { [ -S "$sock" ] || [ -e "$sock.served" ]; };
 			[ -z "$tern" ] || printf '\033_tsp;o;{"id":"omp-bot-viewer","mode":"flow","listen":false,"closable":true}\033\\'
 			(sleep 1; ! pgrep -P $$ -x dtach >/dev/null || : >"$dir/restart") &
 			began=$(date +%s)
-			dtach -a "$sock" -E -z -r winch || true
+			dtach -a "$sock" -E -z -r winch || failed=$?
+			case $failed in 126 | 127) break ;; esac
 			if [ $(($(date +%s) - began)) -ge 2 ]; then
 				attached=1
 				waited=0
@@ -57,6 +59,7 @@ if [ -z "${OMP_BOT_SERVED:-}" ] && { [ -S "$sock" ] || [ -e "$sock.served" ]; };
 		waited=$((waited + 1))
 	done
 	[ -z "$tern" ] || printf '\033_tsp;x;{"id":"omp-bot-viewer"}\033\\'
+	case $failed in 126 | 127) echo "omp-bot: cannot attach to $name: dtach did not run (exit $failed)" >&2; exit 1 ;; esac
 	[ -z "$attached" ] || exit 0
 	echo "omp-bot: $name is served but did not come up within 30s; opening it here" >&2
 fi
