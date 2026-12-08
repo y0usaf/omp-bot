@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TERN = os.environ.get("TERN_BIN") or shutil.which("tern")
 OMP = os.environ.get("OMP_BIN") or shutil.which("omp")
-KEEP = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "XDG_RUNTIME_DIR")
+KEEP = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "XDG_RUNTIME_DIR", "VK_ICD_FILENAMES")
 MIN_TILE = 40
 
 
@@ -142,12 +142,31 @@ def outline_clear_of_status_dot(path, tile, scale):
     return tuple(tuple(row[left:left + size]) for row in ink[top:top + size])
 
 
+def serve_env(base):
+    env = {k: os.environ[k] for k in KEEP if k in os.environ}
+    env.update(
+        TERN_CONFIG_DIR=os.path.join(base, "cfg"),
+        TERN_DAEMON_SOCKET=os.path.join(base, "daemon.sock"),
+        TMPDIR=os.path.join(base, "tmp"),
+        XDG_STATE_HOME=os.path.join(base, "xdg/state"),
+        XDG_CACHE_HOME=os.path.join(base, "xdg/cache"),
+        XDG_DATA_HOME=os.path.join(base, "xdg/data"),
+        XDG_CONFIG_HOME=os.path.join(base, "xdg/config"),
+        OMP_BOT_STATE=os.path.join(base, "state"),
+        STENCIL_FIXTURE_ROOT=os.path.join(base, "fx/tern"),
+        DBUS_SESSION_BUS_ADDRESS="disabled:",
+        SHELL=shutil.which("sh") or "/bin/sh",
+    )
+    return env
+
+
 class Serve:
     def __init__(self, base, fixtures=ROOT):
         self.base = base
         for sub in ("cfg", "cfg/plugins", "state", "xdg/state", "xdg/cache", "xdg/data", "xdg/config", "tmp", "out", "fx/tern", "fx/plugins"):
             os.makedirs(os.path.join(base, sub), exist_ok=True)
-        os.symlink(fixtures, os.path.join(base, "fx/plugins/fixtures"))
+        if not os.path.lexists(os.path.join(base, "fx/plugins/fixtures")):
+            os.symlink(fixtures, os.path.join(base, "fx/plugins/fixtures"))
         with open(os.path.join(base, "cfg/settings.json"), "w", encoding="utf-8") as fh:
             json.dump({"plugins_disabled": ["chime", "agent-tabs"], "tabs": "Vertical", "tabs_autohide": False, "layout": "Dock", "ui_font_size": 18, "font_size": 22}, fh)
         with open(os.path.join(base, "state/bots.json"), "w", encoding="utf-8") as fh:
@@ -157,20 +176,7 @@ class Serve:
             fh.write("#!/bin/sh\nprintf '\\033]7501;state=working:app=omp\\a'\nsleep 1\nprintf '\\033]2;Lloyd\\a'\nexec sleep 100000\n")
         os.chmod(self.work, 0o755)
         self.sock = os.path.join(base, "ctl.sock")
-        self.env = {k: os.environ[k] for k in KEEP if k in os.environ}
-        self.env.update(
-            TERN_CONFIG_DIR=os.path.join(base, "cfg"),
-            TERN_DAEMON_SOCKET=os.path.join(base, "daemon.sock"),
-            TMPDIR=os.path.join(base, "tmp"),
-            XDG_STATE_HOME=os.path.join(base, "xdg/state"),
-            XDG_CACHE_HOME=os.path.join(base, "xdg/cache"),
-            XDG_DATA_HOME=os.path.join(base, "xdg/data"),
-            XDG_CONFIG_HOME=os.path.join(base, "xdg/config"),
-            OMP_BOT_STATE=os.path.join(base, "state"),
-            STENCIL_FIXTURE_ROOT=os.path.join(base, "fx/tern"),
-            DBUS_SESSION_BUS_ADDRESS="disabled:",
-            SHELL=shutil.which("sh") or "/bin/sh",
-        )
+        self.env = serve_env(base)
         self.log = open(os.path.join(base, "tern.log"), "w", encoding="utf-8")
         self.proc = subprocess.Popen([TERN, "serve", "--control", self.sock, "--out", os.path.join(base, "out")], env=self.env, stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True)
         deadline = time.time() + 20

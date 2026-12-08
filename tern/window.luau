@@ -433,12 +433,29 @@ local PHONE_LOOPS = {
 }
 local PHONE_POSES = { { st = "done", still = "finished", live = { "finished" } }, { st = "failed", still = "failed", live = { "failed" } } }
 local remote_css = ""
+local remote_changed = false
 local phone_images: { [string]: string } = {}
 local phone_clips: { [string]: any } = {}
 
 local function write_if(path: string, text: string)
 	if not (tern.fs.exists(path) and tern.fs.read(path) == text) then
 		tern.fs.write(path, text)
+		remote_changed = true
+	end
+end
+
+local function reload_remote()
+	if not remote_changed then
+		return
+	end
+	remote_changed = false
+	local ok, err = pcall(tern.process.run, { "tern", "plugin", "reload" }, { timeout_ms = 60000 }, function(result: any)
+		if result.status ~= 0 then
+			print("omp bots: tern plugin reload after the phone packages changed: " .. result.stdout .. result.stderr)
+		end
+	end)
+	if not ok then
+		print("omp bots: tern plugin reload after the phone packages changed: " .. tostring(err))
 	end
 end
 
@@ -568,7 +585,8 @@ end
 
 -- One styles-only package per shape in use, as each carries its clips inline and a package's styles stop at 256 KiB.
 -- Building a shape's sheet takes a few ms, so it runs one shape per timer, off the load hook's 50 ms budget, and
--- the packages are written together at the end, so Tern's plugin watch reloads once for all of them.
+-- the packages are written together at the end. The daemon that serves them to phones watches only the plugins
+-- directory, not these files, so once they are all on disk a change reloads its plugins.
 local marks_run = 0
 
 local function show_remote_marks(bots: { Bot })
@@ -605,11 +623,13 @@ local function show_remote_marks(bots: { Bot })
 			local shape = entry:match("^omp%-bot%-remote%-(.+)%.path$")
 			if shape and not kept[shape] then
 				tern.fs.remove(PLUGINS .. "/" .. entry)
+				remote_changed = true
 				if tern.fs.exists(REMOTE .. "-" .. shape) then
 					tern.fs.remove(REMOTE .. "-" .. shape)
 				end
 			end
 		end
+		reload_remote()
 	end
 	local function step(i: number)
 		if run ~= marks_run then
@@ -633,6 +653,7 @@ local function show_remote_marks(bots: { Bot })
 		end)
 		if not ok then
 			print("omp bots: phone marks: " .. tostring(err))
+			reload_remote()
 		end
 	end
 	tern.timer(0, function()
