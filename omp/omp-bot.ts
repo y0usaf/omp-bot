@@ -413,7 +413,7 @@ class Bot {
 
 function buildDockView(bot: Bot, status: UiNode): UiNode {
 	bot.tick();
-	if (!bot.hero) return bot.active ? status : (jsx("col", { role: "omp.bot.none" }) as UiNode);
+	if (!bot.hero) return status;
 	return jsx("col", {
 		role: `omp.bot.hero.${bot.tint}`,
 		align: "center",
@@ -444,38 +444,7 @@ function buildStatusNode(bot: Bot): UiNode {
 			},
 			children: () => {
 				bot.tick();
-				const failed = !bot.active && bot.mood === "error";
-				const asking = bot.active && bot.mood === "blocked" && bot.running.size > 0;
-				const busy = bot.active && !asking && !failed;
-				const items: UiNode[] = [drawAvatar("live", bot.id(), true, bot.liveState()) as UiNode];
-				if (busy) {
-					items.push(
-						jsx("shimmer", {
-							spans: [{ t: bot.line, s: "muted" }],
-							mode: "classic",
-							palette: { low: "dim", mid: "muted", high: "accent" },
-							role: "omp.bot.say",
-						}) as UiNode,
-					);
-				} else {
-					items.push(
-						jsx("text", {
-							role: "omp.bot.say",
-							wrap: "none",
-							tone: asking ? "accent" : failed ? "error" : undefined,
-							text: bot.line,
-						}) as UiNode,
-					);
-				}
-				if (bot.active) {
-					items.push(
-						jsx("row", {
-							role: "omp.bot.took",
-							children: [jsx("elapsed", { age: Math.max(0, Date.now() - bot.turnStart) })],
-						}) as UiNode,
-					);
-				}
-				return items;
+				return [drawAvatar("live", bot.id(), true, bot.liveState()) as UiNode, jsx("text", { text: "\u00a0", wrap: "none" }) as UiNode];
 			},
 		}) as UiNode,
 	);

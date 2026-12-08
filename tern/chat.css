@@ -40,32 +40,31 @@
 	top: 8px;
 	left: 50%;
 	transform: translateX(-50%);
-	height: 32px;
-	padding: 0 14px 0 38px;
+	height: 44px;
+	padding: 0 18px 0 48px;
 	box-sizing: border-box;
-	line-height: 30px;
+	line-height: 44px;
 	white-space: nowrap;
 	font-family: var(--sans);
-	font-size: 13px;
+	font-size: 14px;
 	font-weight: 600;
 	color: var(--t1);
-	border: 1px solid var(--l2, transparent);
-	border-radius: 9999px;
-	background-color: var(--panel, transparent);
+	border-radius: 22px;
+	background-color: var(--dock-ink, var(--panel, transparent));
 	background-repeat: no-repeat;
-	background-size: 20px 20px;
+	background-size: 28px 28px;
 	background-position: 12px 50%;
 	pointer-events: none;
 }
 .tv:has(> .tv-dock > .sf-dock > .sf-col > [data-role^='omp.bot.top/']) > .tv-grid .sf-chat-reader.sf-main > [data-role='omp.working'] {
 	display: none !important;
 }
+.tv:has(> .tv-dock > .sf-dock > .sf-col > [data-role^='omp.bot.top/']) > .tv-grid .sf-chat-reader.sf-main {
+	padding-top: 60px;
+}
 .sf-chat-reader.sf-dock [data-role^='omp.bot.chat.'] {
 	gap: 10px;
 	margin: 0 0 14px;
 	padding: 0 4px;
 	font-family: var(--sans);
-}
-.sf-chat-reader.sf-dock [data-role^='omp.bot.chat.'] > [data-role='omp.bot.took'] {
-	color: var(--t3);
 }
