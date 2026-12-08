@@ -378,20 +378,19 @@ function said(mention, open) {
 	const author = value(mention.author) || "a bot";
 	const body = value(mention.body).trim();
 	const long = body.split("\n").length > SAID_LINES || body.length > SAID_LINES * 90;
-	return jsx("row", {
+	return jsx("col", {
 		role: `omp.bot.said/${author}`,
-		gap: "sm",
-		align: "start",
 		children: [
-			drawAvatar("live", author, false),
 			jsx("card", {
 				role: "omp.bot.said.card",
 				variant: "bare",
-				head: [{ t: author, s: "strong" }, { t: value(mention.topic), s: "muted" }],
 				collapsible: long,
 				collapsed: long && !open,
 				preview: long ? { lines: SAID_LINES } : undefined,
-				children: [jsx("md", { text: body || `_Not loaded: board_read id=${value(mention.id)} shows it._` })],
+				children: [
+					jsx("row", { role: "omp.bot.said.head", align: "center", children: [drawAvatar("event", author, false), jsx("text", { role: "omp.bot.said.name", text: author }), jsx("text", { text: value(mention.topic) })] }, "head"),
+					jsx("md", { text: body || `_Not loaded: board_read id=${value(mention.id)} shows it._` }),
+				],
 			}),
 		],
 	});

@@ -24,6 +24,18 @@ SHORT = "Restaurants are at $412 of $250 this month."
 ROBERT = "[data-role='omp.bot.said/Robert']"
 REGAL = "[data-role='omp.bot.said/Regal']"
 CARD = ROBERT + " > .sf-card[data-role='omp.bot.said.card']"
+WASH = {"light": (235, 226, 253), "dark": (49, 38, 70)}
+
+
+def rgb(css):
+    return tuple(int(float(v)) for v in css[css.index("(") + 1:css.index(")")].split(",")[:3])
+
+
+def contrast(a, b):
+    def lum(c):
+        return sum(w * (v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4) for w, v in zip((0.2126, 0.7152, 0.0722), (x / 255 for x in c)))
+    hi, lo = sorted((lum(a), lum(b)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
 
 
 class Board:
@@ -98,21 +110,25 @@ class BoardMentionTest(unittest.TestCase):
                 time.sleep(0.25)
             serve.ctl("wait", "1500")
             self.assertEqual(len(serve.ctl("dump", "[data-role='omp.bot.said'] > " + ROBERT + " ~ " + REGAL)["elements"]), 1, "two mentions in one wake are not one bubble each")
-            avatar = serve.ctl("dump", ROBERT + " > [data-role='omp.bot.mark.live/Robert']")["elements"]
-            self.assertEqual(len(avatar), 1, "Robert's mention has no avatar of his")
+            mark = CARD + " > .sf-card-head [data-role='omp.bot.said.head'] > [data-role='omp.bot.mark.event/Robert']"
+            self.assertEqual(len(serve.ctl("dump", mark)["elements"]), 1, "Robert's avatar is not in the head inside his bubble")
             head = serve.ctl("tree", CARD + " > .sf-card-head")["nodes"][0]["text"]
             self.assertEqual(head, "Robertdispatch/work", "the head is not Robert's name and the topic alone")
             body = serve.ctl("tree", CARD + " > .sf-card-body")["nodes"][0]["text"]
             self.assertIn("Line 1 of Robert's report", body)
             self.assertIn(SHORT, serve.ctl("tree", REGAL)["nodes"][0]["text"])
-            colour = "rgb(%d, %d, %d)" % RGB
             for theme in ("light", "dark"):
                 serve.ctl("appearance", theme)
                 serve.ctl("wait", "400")
-                self.assertEqual(serve.ctl("dump", CARD + " .sf-t-strong")["elements"][0]["color"], colour, "Robert's name is not in his tint in " + theme)
+                top, under = serve.ctl("dump", CARD + " > .sf-card-head")["elements"][0], serve.ctl("dump", CARD + " > .sf-card-body")["elements"][0]
+                self.assertEqual(rgb(top["backgroundColor"]), WASH[theme], "the head is not on Robert's wash in " + theme)
+                self.assertEqual(rgb(under["backgroundColor"]), WASH[theme], "the bubble is not Robert's wash in " + theme)
+                self.assertEqual((top["rect"][0], top["rect"][2], round(top["rect"][1] + top["rect"][3])), (under["rect"][0], under["rect"][2], round(under["rect"][1])), "the head does not sit on top of the bubble in " + theme)
+                self.assertNotEqual(serve.ctl("dump", REGAL + " > .sf-card > .sf-card-body")["elements"][0]["backgroundColor"], under["backgroundColor"], "Regal's bubble has Robert's colour in " + theme)
+                self.assertEqual(rgb(serve.ctl("dump", CARD + " [data-role='omp.bot.said.name']")["elements"][0]["color"]), RGB, "Robert's name is not in his tint in " + theme)
+                self.assertGreater(contrast(rgb(serve.ctl("dump", CARD + " .md p")["elements"][0]["color"]), WASH[theme]), 7, "the text on Robert's bubble is hard to read in " + theme)
                 png = serve.ctl("shot", "mention-" + theme)["png"]
-                rect = serve.ctl("dump", ROBERT + " > [data-role='omp.bot.mark.live/Robert']")["elements"][0]["rect"]
-                self.assertGreater(hits(png, rect, RGB), 20, "Robert's avatar is not drawn in his tint in " + theme)
+                self.assertGreater(hits(png, serve.ctl("dump", mark)["elements"][0]["rect"], RGB), 20, "Robert's avatar is not drawn in his tint in " + theme)
             card = serve.ctl("dump", CARD)["elements"][0]["path"]
             self.assertIn("clamped", card, "a 14-line mention is not folded")
             more = serve.ctl("tree", CARD + " > .sf-more")["nodes"][0]["text"]

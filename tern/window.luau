@@ -267,8 +267,10 @@ local function bubble(root: string, bot: Bot): string
 	local c = hue.bubble
 	local chat = root .. ".tv:has(> .tv-dock > .sf-dock > .sf-col > [data-role='omp.bot.top/" .. bot.name .. "']) .sf-chat-reader"
 	local send = chat .. " [data-role='omp.composer.send']"
+	local said = "[data-role='omp.bot.said/" .. bot.name .. "']"
+	local wash = { toward(c[1], 1, 0.85), toward(c[2], 0.13, 0.82) }
 	return chat .. " { --carly-out: " .. pair(c) .. "; --frost-you-ink: " .. on(c) .. "; }\n"
-		.. root .. "[data-role='omp.bot.said/" .. bot.name .. "'] { --said-ink: " .. pair(hue.text) .. "; }\n"
+		.. root .. said .. " { --said-wash: " .. pair(wash) .. "; --said-ink: " .. pair(hue.text) .. "; }\n"
 		.. send .. " { background: " .. pair(hue.primary) .. " !important; color: " .. on(hue.primary) .. " !important; border-radius: 999px !important; }\n"
 		.. send .. " .kbd { background: transparent !important; border-color: transparent !important; box-shadow: none !important; color: inherit !important; }"
 end
