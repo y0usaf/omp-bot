@@ -1,0 +1,10 @@
+The star, whale, cat and octopus marks (tern/marks/star, whale, cat, octopus and their entries in
+tern/avatars.json) are derived from DS Bot's characters, ds-bot/src/client/characters.js at
+https://github.com/Fei-Craft/DS-Bot commit 75ad7f7bd.
+
+DS Bot
+Copyright 2026 Fei2411 and the DS Bot contributors
+Licensed under the Apache License, Version 2.0 (see DS-Bot-LICENSE).
+
+Changed by omp-bot: each outline is scaled into omp-bot's mark frame, drawn in black with omp-bot's
+eyes at DS Bot's eye spots, and moved frame by frame along the blob mark's flipbooks.

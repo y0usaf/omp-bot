@@ -380,41 +380,6 @@ class PhoneMarkTest(unittest.TestCase):
         finally:
             shutil.rmtree(root, ignore_errors=True)
 
-    def test_idle_phone_marks_fidget_as_one_sprite_tile(self):
-        root = tempfile.mkdtemp(prefix="omp-phone-idle-")
-        try:
-            made = self.make_phone_packages(os.path.join(root, "made"))
-            fixtures = os.path.join(root, "fixtures")
-            os.makedirs(fixtures)
-            for name, path in made.items():
-                os.symlink(path, os.path.join(fixtures, name))
-            for theme in ("light", "dark"):
-                with self.subTest(theme=theme):
-                    serve = Serve(os.path.join(root, theme), fixtures)
-                    try:
-                        for cmd in (("plugins", "fixtures"), ("size", "390", "844", "1"), ("appearance", theme), ("rename", "Lloyd"), ("wait", "1500"), ("phone", "on"), ("wait", "1000")):
-                            serve.ctl(*cmd)
-                        self.assertTrue(serve.wait_for_sheet("plugin:local:omp-bot-remote:styles"), "the phone styles did not load")
-                        marks = serve.ctl("dump", "#tn-ph-top .ph-menu .tn-dk-c:not([data-st])")
-                        self.assertEqual(len(marks["elements"]), 1, "the idle phone header has no bot tile")
-                        rect = sprite_frame(marks["elements"][0]["rect"])
-                        scale = marks["header"]["viewport"]["deviceScaleFactor"]
-                        seen = set()
-                        for ms in range(0, 29000, 250):
-                            serve.ctl("motion-at", str(ms))
-                            shot = serve.ctl("shot", "idle-" + str(ms))
-                            found = tiles(shot["png"], rect, scale)
-                            self.assertEqual(len(found), 1, "the idle phone mark shows " + str(len(found)) + " sprite tiles")
-                            seen.add(tuple(tuple(row) for row in ink_mask(shot["png"], rect, scale)))
-                        serve.ctl("thaw")
-                        self.assertGreaterEqual(len(seen), 2, "an idle phone mark never fidgets in a whole period")
-                        moving = [path for path in serve.ctl("stats")["animating"]["elements"] if "dw-tab" in path]
-                        self.assertEqual(moving, [], "the shut drawer's idle rows keep animating")
-                    finally:
-                        serve.close()
-        finally:
-            shutil.rmtree(root, ignore_errors=True)
-
 
 DRIVE = """#!/bin/sh
 printf '\\033]2;%(name)s\\a'

@@ -241,38 +241,6 @@ local function next_change(now: number): number?
 	return soon
 end
 
-local function percent(pos: string, cols: number, rows: number): string
-	local x, y = pos:match("(%-?[%d.]+)em (%-?[%d.]+)em")
-	local function pct(v: string?, n: number): string
-		return (v and n > 1) and (num(0 - (tonumber(v) :: number) * 100 / (n - 1)) .. "%") or "0%"
-	end
-	return pct(x, cols) .. " " .. pct(y, rows)
-end
-
-local function fidget_frames(shape: string, clip: string, period: number): (string?, string?, string?)
-	local manifest = deps.manifest(shape)
-	local seg = manifest.segments[clip .. ":intro"]
-	local raw = seg and body(shape, seg.name)
-	if not raw then
-		return nil, nil, nil
-	end
-	local image = raw:match('url%("([^"]+)"%)')
-	local size = raw:match("background%-size:([^;}]+)")
-	local cols, rows = (size or ""):match("([%d.]+)em ([%d.]+)em")
-	if not (image and cols and rows) then
-		return nil, nil, nil
-	end
-	local hold = 100 - (seg.frames / manifest.fps) / period * 100
-	local across, down = tonumber(cols) :: number, tonumber(rows) :: number
-	local out = { "0%{background-position:" .. percent("0em 0em", across, down) .. ";animation-timing-function:step-end}" }
-	for pct, decl in raw:sub(2, -2):gmatch("([%d.]+)%%(%b{})") do
-		local pos = decl:match("background%-position:([^;}]+)") or "0em 0em"
-		local timing = decl:match("animation%-timing%-function:([^;}]+)") or "step-end"
-		out[#out + 1] = num(hold + (tonumber(pct) :: number) * (100 - hold) / 100) .. "%{background-position:" .. percent(pos, across, down) .. ";animation-timing-function:" .. timing .. "}"
-	end
-	return "{" .. table.concat(out) .. "}", image, size
-end
-
 local function breath(shape: string, flip: boolean): string?
 	local manifest = deps.manifest(shape)
 	local seg = manifest.segments["settle:loop"]
@@ -435,27 +403,6 @@ local function rules(name: string, shape: string, card: string, now: number, res
 	return text
 end
 
-local function phone(shape: string, name: string): any
-	if STILL_ON then
-		return nil
-	end
-	local clip, period, offset = fidget(name)
-	local kf, image, size = fidget_frames(shape, clip, period)
-	if not kf then
-		return nil
-	end
-	local cols, rows = (size :: string):match("([%d.]+)em ([%d.]+)em")
-	return {
-		id = "omp-bot-remote-" .. shape .. "-fidget-" .. clip .. "-" .. period,
-		clip = clip,
-		keyframes = kf,
-		image = image,
-		size = num((tonumber(cols) :: number) * 100) .. "% " .. num((tonumber(rows) :: number) * 100) .. "%",
-		period = period,
-		offset = offset,
-	}
-end
-
 local function snapshot(now: number): { [string]: any }
 	local out = {}
 	for name, m in minds do
@@ -481,7 +428,6 @@ return {
 	greet = greet,
 	next_change = next_change,
 	rules = rules,
-	phone = phone,
 	snapshot = snapshot,
 	still = still,
 	flush = flush,

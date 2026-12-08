@@ -34,14 +34,17 @@
 	max-width: var(--rd-measure, 672px);
 	margin-inline: auto;
 }
+.tv-dock:has(> .sf-dock > .sf-col > [data-role^='omp.bot.top/']) ~ .tv-layer {
+	display: flex;
+	justify-content: center;
+	align-items: flex-start;
+}
 .tv-dock:has(> .sf-dock > .sf-col > [data-role^='omp.bot.top/']) ~ .tv-layer::before {
-	position: absolute;
+	position: relative;
 	z-index: 3;
 	top: 8px;
-	left: 50%;
-	transform: translateX(-50%);
 	height: 44px;
-	padding: 0 18px 0 48px;
+	padding: 0 18px 0 44px;
 	box-sizing: border-box;
 	line-height: 44px;
 	white-space: nowrap;
@@ -51,10 +54,26 @@
 	color: var(--t1);
 	border-radius: 22px;
 	background-color: var(--dock-ink, var(--panel, transparent));
-	background-repeat: no-repeat;
-	background-size: 28px 28px;
-	background-position: 12px 50%;
 	pointer-events: none;
+}
+.tv-dock:has(> .sf-dock > .sf-col > [data-role^='omp.bot.top/']) ~ .tv-layer::after {
+	content: '';
+	order: -1;
+	position: relative;
+	z-index: 4;
+	top: 8px;
+	left: 4px;
+	width: 1em;
+	height: 1em;
+	margin-right: -1em;
+	font-size: 44px;
+	background-repeat: no-repeat;
+	background-size: 1em 1em;
+	background-position: 0 0;
+	pointer-events: none;
+}
+:root:not(#bot):not(#mk):not(#mk2):not(#mk3) .tv-dock:has(> .sf-paused) ~ .tv-layer::after {
+	animation-play-state: paused;
 }
 .tv:has(> .tv-dock > .sf-dock > .sf-col > [data-role^='omp.bot.top/']) > .tv-grid .sf-chat-reader.sf-main > [data-role='omp.working'] {
 	display: none !important;

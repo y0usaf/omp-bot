@@ -13,7 +13,7 @@ import {
 } from "@oh-my-pi/pi-tui";
 import { renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { avatarOf, drawAvatar } from "./avatar.ts";
+import { avatarOf, drawAvatar, fnv } from "./avatar.ts";
 import { STATE } from "./paths.ts";
 
 const HOOKS = Symbol.for("finix.omp.nativeSurfaceHooks");
@@ -77,6 +77,9 @@ const SETTLE_MS = 8000;
 const MOOD_FILE = process.env.OMP_BOT_NAME && process.env.TERN_PANE ? join(STATE, "bots", process.env.OMP_BOT_NAME, "mood") : undefined;
 const POKES = ["spin", "bounce", "nod"];
 const POKE_MS = 1000;
+const CHEER_MS: Record<string, number> = { "poke-spin": 900, "poke-bounce": 650, "poke-nod": 550 };
+const FIDGET_S = [17, 23, 29];
+const STILL = !!process.env.OMP_BOT_STILL && process.env.OMP_BOT_STILL !== "0";
 const KEYS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 const TIMERS = {
 	setTimeout: (fn: () => void, ms: number) => setTimeout(fn, ms),
@@ -311,6 +314,7 @@ class Bot {
 	tui: { requestRender?: () => void } | undefined;
 	clock: { setTimeout: (fn: () => void, ms: number) => unknown; clearTimer: (timer: unknown) => void } | undefined;
 	pokeState: string | undefined;
+	cheer: string | undefined;
 	pokes: number;
 	moodAt: number;
 	awake: [string, string, number?];
@@ -359,7 +363,7 @@ class Bot {
 
 	publish() {
 		if (!MOOD_FILE) return;
-		const state = !this.active && (this.mood === "drowsy" || this.mood === "sleep") ? "sleepy" : this.liveState();
+		const state = !this.active && (this.mood === "drowsy" || this.mood === "sleep") ? "sleepy" : (this.pokeState ?? this.markState());
 		if (state === "finished" || state === "failed") this.after("publish", Math.max(0, SETTLE_MS - (Date.now() - this.moodAt)) + 50, () => this.publish());
 		if (state === this.published) return;
 		this.published = state;
@@ -381,7 +385,27 @@ class Bot {
 	}
 
 	liveState() {
-		return this.pokeState ?? this.markState();
+		if (this.pokeState) return this.pokeState;
+		if (!this.active && (this.mood === "drowsy" || this.mood === "sleep")) return "settle";
+		return this.cheer ?? this.markState();
+	}
+
+	cheerUp(state: string) {
+		if (STILL) return;
+		this.cheer = state;
+		this.after("cheer", CHEER_MS[state] ?? POKE_MS, () => {
+			this.cheer = undefined;
+			this.render();
+		});
+		this.render();
+	}
+
+	fidget() {
+		if (STILL) return;
+		this.after("fidget", FIDGET_S[fnv(this.id()) % FIDGET_S.length]! * 1000, () => {
+			if (!this.active && !this.pokeState && !this.cheer && this.mood !== "drowsy" && this.mood !== "sleep" && this.markState() === "idle") this.cheerUp((fnv(this.id()) + Math.floor(Date.now() / 1000)) % 2 ? "poke-nod" : "poke-bounce");
+			this.fidget();
+		});
 	}
 
 	after(key: string, ms: number, fn: () => void) {
@@ -413,9 +437,11 @@ class Bot {
 	wake() {
 		if (this.mood !== "sleep" && this.mood !== "drowsy") return;
 		const [mood, line, at] = this.awake;
+		const slept = this.mood === "sleep";
 		this.mood = mood;
 		this.line = line;
 		this.moodAt = at ?? Date.now();
+		if (slept) this.cheerUp("poke-nod");
 		this.render();
 	}
 
@@ -972,6 +998,8 @@ export default function ompBot(pi: ExtensionAPI) {
 		listen();
 		mount();
 		bot.nap();
+		bot.fidget();
+		if (!bot.hero) bot.cheerUp("poke-spin");
 	}
 
 	pi.on("session_start", begin);
@@ -1011,6 +1039,7 @@ export default function ompBot(pi: ExtensionAPI) {
 		bot.cancel("nap");
 		bot.cancel("poke");
 		bot.pokeState = undefined;
+		if (!bot.active) bot.cheerUp("poke-bounce");
 		bot.turnStart = bot.submitted || Date.now();
 		bot.submitted = 0;
 		bot.active = true;

@@ -7,7 +7,7 @@ local SERVED = (tern.getenv("XDG_RUNTIME_DIR") or "/tmp") .. "/omp-bot"
 local TINTS = { "purple", "teal", "orange", "pink", "blue", "green", "yellow", "red" }
 local TABS = tern.plugin.data .. "/../agent-tabs/kv.json"
 local AVATAR = tern.json.decode(tern.fs.read(tern.plugin.dir .. "/avatars.json"))
-local PARTS = { "shape", "tint" }
+local PARTS = { "shape", "tint", "shading" }
 local LOOKS_PATH = (tern.getenv("XDG_CONFIG_HOME") or ((tern.getenv("HOME") or "") .. "/.config")) .. "/omp-bot/looks.json"
 local LOOK_ZOOM = "200.124%"
 local LOOK_EDGE = "drop-shadow(0.75px 0 0 rgba(30, 34, 43, 0.85)) drop-shadow(-0.75px 0 0 rgba(30, 34, 43, 0.85)) drop-shadow(0 0.75px 0 rgba(30, 34, 43, 0.85)) drop-shadow(0 -0.75px 0 rgba(30, 34, 43, 0.85))"
@@ -61,7 +61,7 @@ local function tint(bot: Bot): Hue
 	return HUES[AVATAR.tints[t]]
 end
 
-local function look(bot: Bot): { shape: string, ink: { light: string, dark: string } }
+local function look(bot: Bot): { shape: string, ink: { light: string, dark: string }, shaded: boolean }
 	local own = type(bot.avatar) == "table" and bot.avatar or {}
 	local shape = own.shape
 	if shape ~= nil and not AVATAR.marks[shape] then
@@ -72,6 +72,7 @@ local function look(bot: Bot): { shape: string, ink: { light: string, dark: stri
 	return {
 		shape = shape or AVATAR.shapes[mix(bot.name) % #AVATAR.shapes + 1],
 		ink = { light = c[1], dark = c[2] },
+		shaded = own.shading == true,
 	}
 end
 
@@ -163,7 +164,7 @@ if LOOKS then
 	tern.css("looks", ":root { " .. table.concat(vars, " ") .. " }\n:root:not([data-theme='dark']) { --omp-look-edge: " .. LOOK_EDGE .. "; }")
 end
 
-local function placed(frame: string, ink: string, units: number, q: number, size: number): string
+local function placed(frame: string, ink: string, units: number, q: number, size: number, defs: string?): string
 	local canvas = size * 0.92 / 0.6
 	local pitch = math.ceil(canvas)
 	if (pitch - size) % 2 == 1 then
@@ -171,23 +172,56 @@ local function placed(frame: string, ink: string, units: number, q: number, size
 	end
 	local offset = num((pitch - canvas) / 2)
 	local p = num(pitch)
-	return url("<svg xmlns='http://www.w3.org/2000/svg' width='" .. p .. "' height='" .. p .. "' viewBox='0 0 " .. p .. " " .. p .. "'><g transform='translate(" .. offset .. " " .. offset .. ") scale(" .. num(canvas / (units * q)) .. ")'>" .. paths(frame, ink) .. "</g></svg>")
+	return url("<svg xmlns='http://www.w3.org/2000/svg' width='" .. p .. "' height='" .. p .. "' viewBox='0 0 " .. p .. " " .. p .. "'>" .. (defs or "") .. "<g transform='translate(" .. offset .. " " .. offset .. ") scale(" .. num(canvas / (units * q)) .. ")'>" .. paths(frame, ink) .. "</g></svg>")
 end
 
-local function still(mark: any, ink: string): string
+local function rgb(hex: string): { number }
+	return { tonumber(hex:sub(2, 3), 16) / 255, tonumber(hex:sub(4, 5), 16) / 255, tonumber(hex:sub(6, 7), 16) / 255 }
+end
+
+local function toward(hex: string, to: number, t: number): string
+	local out = "#"
+	for _, c in ipairs(rgb(hex)) do
+		out ..= string.format("%02x", math.floor((c + (to - c) * t) * 255 + 0.5))
+	end
+	return out
+end
+
+local function painted(ink: string, shaded: boolean): (string, string)
+	if not shaded then
+		return ink, ""
+	end
+	return "url(#s)", "<defs><linearGradient id='s' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='" .. toward(ink, 1, 0.3) .. "'/><stop offset='0.55' stop-color='" .. ink .. "'/><stop offset='1' stop-color='" .. toward(ink, 0, 0.2) .. "'/></linearGradient></defs>"
+end
+
+local SHADE = "box-shadow: inset 0.29em 0.25em 0.25em -0.07em rgba(255, 255, 255, 0.3), inset 0 0 0 0.72em rgba(255, 255, 255, 0.12) !important; "
+
+local function tinted(ink: string, shaded: boolean): string
+	local gain = shaded and 1.2 or 0
+	local rows = {}
+	for _, c in ipairs(rgb(ink)) do
+		rows[#rows + 1] = num(gain) .. " 0 0 0 " .. num(c - gain * 0.15)
+	end
+	rows[#rows + 1] = shaded and "0 0 0 1.667 -0.667" or "0 0 0 1 0"
+	return "filter: color-matrix(" .. table.concat(rows, " ") .. ") !important; " .. (shaded and SHADE or "")
+end
+
+local function still(mark: any, ink: string, shaded: boolean?): string
 	local b = mark.still.box
-	return url("<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='" .. num(b[1]) .. " " .. num(b[2]) .. " " .. num(b[3]) .. " " .. num(b[4]) .. "'><g transform='scale(" .. num(1 / mark.q) .. ")'>" .. paths(mark.still.frame, ink) .. "</g></svg>")
+	local fill, defs = painted(ink, shaded == true)
+	return url("<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='" .. num(b[1]) .. " " .. num(b[2]) .. " " .. num(b[3]) .. " " .. num(b[4]) .. "'>" .. defs .. "<g transform='scale(" .. num(1 / mark.q) .. ")'>" .. paths(mark.still.frame, fill) .. "</g></svg>")
 end
 
 local function face(bot: Bot, theme: string): string
 	local got = look(bot)
-	return still(AVATAR.marks[got.shape], (got.ink :: any)[theme])
+	return still(AVATAR.marks[got.shape], (got.ink :: any)[theme], got.shaded)
 end
 
 local function hero(bot: Bot, theme: string): string
 	local got = look(bot)
 	local mark = AVATAR.marks[got.shape]
-	return placed(mark.hero.frame, (got.ink :: any)[theme], mark.hero.canvas, mark.q, 72)
+	local fill, defs = painted((got.ink :: any)[theme], got.shaded)
+	return placed(mark.hero.frame, fill, mark.hero.canvas, mark.q, 72, defs)
 end
 
 local function quote(s: string): string
@@ -267,6 +301,7 @@ local MARK_STATES = {
 	"poke-spin",
 	"poke-bounce",
 	"poke-nod",
+	"settle",
 }
 local LOOKED = ":root:not(#bot):not(#mk):not(#mk3) "
 
@@ -304,7 +339,7 @@ local function state_anim(manifest: any, st: string): string?
 	end
 	for _, key in ipairs(loop) do
 		local seg = manifest.segments[key]
-		anims[#anims + 1] = seg.name .. " " .. num(seg.frames / manifest.fps) .. "s linear " .. num(at) .. "s infinite forwards"
+		anims[#anims + 1] = seg.name .. " " .. num(seg.frames / manifest.fps) .. "s linear " .. num(at) .. "s " .. (seg.frames > 1 and "infinite" or "1") .. " forwards"
 	end
 	return #anims > 0 and table.concat(anims, ",") or nil
 end
@@ -313,21 +348,35 @@ local function css_str(s: string): string
 	return "'" .. s:gsub("\\", "\\\\"):gsub("'", "\\'") .. "'"
 end
 
-local function looked_marks(img: string, still_sel: string, hero_sel: string, live_sel: string, root: string?): { string }
+local function looked_marks(img: string, still_sel: string, hero_sel: string, live_sel: string, root: string?, top: string?): { string }
 	local at = root or LOOKED
 	return {
-		at .. still_sel .. ", " .. at .. hero_sel .. "::before, " .. at .. live_sel .. "::before { background-image: " .. img .. "; }",
+		at .. still_sel .. ", " .. at .. hero_sel .. "::before, " .. at .. live_sel .. "::before" .. (top and (", " .. at .. top .. "::after") or "") .. " { background-image: " .. img .. "; }",
 		at .. still_sel .. ", " .. at .. hero_sel .. "::before { background-size: " .. LOOK_ZOOM .. " " .. LOOK_ZOOM .. "; background-position: 50% 50%; filter: var(--omp-look-edge, none); }",
 		at .. hero_sel .. "::before { left: 0; top: 0; width: 100%; height: 100%; }",
-		at .. live_sel .. "::before { left: 0 !important; filter: var(--omp-look-edge, none) !important; }",
+		at .. live_sel .. "::before" .. (top and (", " .. at .. top .. "::after") or "") .. " { left: 0 !important; animation: none !important; filter: var(--omp-look-edge, none) !important; }",
 	}
 end
+
+local TOP = ".tv-dock:has(> .sf-dock > .sf-col > [data-role^='omp.bot.top/']) ~ .tv-layer"
 
 local function bot_sels(name: string): (string, string, string, string)
 	return ":is([data-role='omp.bot.mark.still/" .. name .. "'], [data-role='omp.bot.mark.event/" .. name .. "'])",
 		"[data-role='omp.bot.mark.hero/" .. name .. "']",
 		":is([data-role='omp.bot.mark.live/" .. name .. "'], [data-role^='omp.bot.mark.live/" .. name .. "/'])",
-		".tv-dock:has(> .sf-dock > .sf-col > [data-role='omp.bot.top/" .. name .. "']) ~ .tv-layer::before"
+		".tv-dock:has(> .sf-dock > .sf-col > [data-role='omp.bot.top/" .. name .. "']) ~ .tv-layer"
+end
+
+local function in_state(names: { string }, states: { string }): (string, string)
+	local who, what = {}, {}
+	for _, name in ipairs(names) do
+		who[#who + 1] = "[data-role^='omp.bot.mark.live/" .. name .. "/']"
+	end
+	for _, st in ipairs(states) do
+		what[#what + 1] = "[data-role$='/" .. st .. "']"
+	end
+	local mark = ":is(" .. table.concat(who, ", ") .. "):is(" .. table.concat(what, ", ") .. ")"
+	return mark .. "::before", ".tv-dock:has(" .. mark .. ") ~ .tv-layer::after"
 end
 
 local function show_avatars(bots: { Bot })
@@ -336,13 +385,15 @@ local function show_avatars(bots: { Bot })
 	local rules = {}
 	local default = default_image()
 	if default then
-		table.move(looked_marks(default, ":is([data-role^='omp.bot.mark.still/'], [data-role^='omp.bot.mark.event/'])", "[data-role^='omp.bot.mark.hero/']", "[data-role^='omp.bot.mark.live/']"), 1, 4, #rules + 1, rules)
+		table.move(looked_marks(default, ":is([data-role^='omp.bot.mark.still/'], [data-role^='omp.bot.mark.event/'])", "[data-role^='omp.bot.mark.hero/']", "[data-role^='omp.bot.mark.live/']", nil, TOP), 1, 4, #rules + 1, rules)
 	else
-		rules[#rules + 1] = ":root:not(#bot):not(#mk) [data-role^='omp.bot.mark.live/']::before { background-image: url(\"marks/" .. AVATAR.fallback.shape .. "/rest.svgz\"); }"
+		rules[#rules + 1] = ":root:not(#bot):not(#mk) [data-role^='omp.bot.mark.live/']::before, :root:not(#bot):not(#mk) " .. TOP .. "::after { background-image: url(\"marks/" .. AVATAR.fallback.shape .. "/rest.svgz\"); }"
 		local nobody = { name = "", tint = AVATAR.fallback.tint, avatar = AVATAR.fallback } :: any
 		for _, theme in ipairs({ "light", "dark" }) do
 			local root = theme == "dark" and ":root[data-theme='dark']:not(#bot):not(#mk) " or ":root:not(#bot):not(#mk) "
-			rules[#rules + 1] = root .. "[data-role^='omp.bot.mark.live/'] { --mk-ink: " .. (look(nobody).ink :: any)[theme] .. "; }"
+			local ink = (look(nobody).ink :: any)[theme]
+			rules[#rules + 1] = root .. "[data-role^='omp.bot.mark.live/'] { --mk-ink: " .. ink .. "; }"
+			rules[#rules + 1] = root .. TOP .. "::after { " .. tinted(ink, false) .. "}"
 			rules[#rules + 1] = root .. ":is([data-role^='omp.bot.mark.still/'], [data-role^='omp.bot.mark.event/']) { background-image: " .. face(nobody, theme) .. "; }"
 			rules[#rules + 1] = root .. "[data-role^='omp.bot.mark.hero/']::before { background-image: " .. hero(nobody, theme) .. "; }"
 		end
@@ -350,24 +401,27 @@ local function show_avatars(bots: { Bot })
 	for _, bot in ipairs(bots) do
 		local still_sel, hero_sel, live_sel, top = bot_sels(bot.name)
 		local img = look_image(bot.name)
-		rules[#rules + 1] = ":root:not(#bot):not(#mk) " .. top .. " { content: " .. css_str(bot.name) .. "; }"
+		rules[#rules + 1] = ":root:not(#bot):not(#mk) " .. top .. "::before { content: " .. css_str(bot.name) .. "; }"
 		rules[#rules + 1] = bubble(":root:not(#bot):not(#mk) ", bot)
 		if img then
-			table.move(looked_marks(img, still_sel, hero_sel, live_sel), 1, 4, #rules + 1, rules)
-			rules[#rules + 1] = LOOKED .. top .. " { background-image: " .. img .. "; background-size: 40px 40px; background-position: 2px 50%; }"
+			table.move(looked_marks(img, still_sel, hero_sel, live_sel, nil, top), 1, 4, #rules + 1, rules)
 		else
 			local got = look(bot)
 			shapes[got.shape] = true
 			by_shape[got.shape] = by_shape[got.shape] or {}
 			table.insert(by_shape[got.shape], bot.name)
-			rules[#rules + 1] = ":root:not(#bot):not(#mk) " .. live_sel .. "::before { background-image: url(\"marks/" .. got.shape .. "/rest.svgz\"); }"
+			rules[#rules + 1] = ":root:not(#bot):not(#mk) " .. live_sel .. "::before, :root:not(#bot):not(#mk) " .. top .. "::after { background-image: url(\"marks/" .. got.shape .. "/rest.svgz\"); }"
 			for _, theme in ipairs({ "light", "dark" }) do
 				local root = theme == "dark" and ":root[data-theme='dark']:not(#bot):not(#mk) " or ":root:not(#bot):not(#mk) "
 				local own = theme == "dark" and ":root[data-theme='dark']:not(#bot):not(#mk):not(#mk3) " or ":root:not(#bot):not(#mk):not(#mk3) "
+				local ink = (got.ink :: any)[theme]
 				rules[#rules + 1] = own .. still_sel .. " { background-image: " .. face(bot, theme) .. "; }"
-				rules[#rules + 1] = own .. top .. " { background-image: " .. face(bot, theme) .. "; }"
+				rules[#rules + 1] = own .. top .. "::after { " .. tinted(ink, got.shaded) .. "}"
 				rules[#rules + 1] = own .. hero_sel .. "::before { background-image: " .. hero(bot, theme) .. "; }"
-				rules[#rules + 1] = root .. live_sel .. " { --mk-ink: " .. (got.ink :: any)[theme] .. "; }"
+				rules[#rules + 1] = root .. live_sel .. " { --mk-ink: " .. ink .. "; }"
+				if got.shaded then
+					rules[#rules + 1] = own .. live_sel .. "::before { left: 0 !important; " .. tinted(ink, true) .. "}"
+				end
 			end
 		end
 	end
@@ -380,16 +434,13 @@ local function show_avatars(bots: { Bot })
 		for _, st in ipairs(MARK_STATES) do
 			local anim = state_anim(manifest, st)
 			if anim then
-				local sels = {}
-				for _, name in ipairs(names) do
-					sels[#sels + 1] = "[data-role='omp.bot.mark.live/" .. name .. "/" .. st .. "']"
-				end
-				local target = ":is(" .. table.concat(sels, ", ") .. ")"
+				local live, pill = in_state(names, { st })
 				local still_img = manifest.static[st] or manifest.static.idle
 				local fixed = "animation: none; background-image: url(\"" .. still_img .. "\"); background-size: 1em 1em; background-position: 0 0;"
-				rules[#rules + 1] = ":root:not(#bot):not(#mk):not(#mk2) " .. target .. "::before { animation: " .. anim .. "; animation-play-state: running; }"
-				rules[#rules + 1] = ":root.sf-still:not(#bot):not(#mk):not(#mk2) " .. target .. "::before, :root:not(#bot):not(#mk):not(#mk2) .sf-still " .. target .. "::before { " .. fixed .. " }"
-				rules[#rules + 1] = "@media (prefers-reduced-motion: reduce) { :root:not(#bot):not(#mk):not(#mk2) " .. target .. "::before { " .. fixed .. " } }"
+				local at = ":root:not(#bot):not(#mk):not(#mk2) "
+				rules[#rules + 1] = at .. live .. ", " .. at .. pill .. " { " .. (moods.still() and fixed or ("animation: " .. anim .. "; animation-play-state: running;")) .. " }"
+				rules[#rules + 1] = ":root.sf-still:not(#bot):not(#mk):not(#mk2) " .. live .. ", :root.sf-still:not(#bot):not(#mk):not(#mk2) " .. pill .. ", " .. at .. ".sf-still " .. live .. " { " .. fixed .. " }"
+				rules[#rules + 1] = "@media (prefers-reduced-motion: reduce) { " .. at .. live .. ", " .. at .. pill .. " { " .. fixed .. " } }"
 			end
 		end
 	end
@@ -427,7 +478,7 @@ local REMOTE_CAP = 256 * 1024
 -- A sprite frame is twice the glyph (manifest size 28 on a 56 pitch), so it spills half a tile past each edge of the phone's tile.
 local PHONE_TILE = 200
 -- The states a phone tile carries as data-st, and the clip each plays: Tern's 'waiting' is a bot that needs you, which
--- desktop shows as blocked, settled into its closing loop. No data-st (idle) fidgets now and then; 'bell' shows the rest frame.
+-- desktop shows as blocked, settled into its closing loop. No data-st (idle) and 'bell' show the rest frame.
 local PHONE_LOOPS = {
 	{ st = "working", seg = "Working_A", still = "working", live = { "thinking", "streaming", "working", "searching", "writing", "waiting", "sending" } },
 	{ st = "waiting", seg = "blocked:after", still = "blocked", live = { "blocked" } },
@@ -558,17 +609,25 @@ local function phone_clip(shape: string, key: string): any
 	return phone_clips[id] or nil
 end
 
-local function phone_marks(shape: string, group: { Bot }): string
+local function pose(file: string): string
+	return "animation: none; background-image: " .. phone_image(file) .. "; background-size: 100% 100%; background-position: 0 0;"
+end
+
+local function phone_marks(shape: string, group: { Bot }, bare: boolean?): string
 	local manifest = shape_manifest(shape)
 	local cards = {}
 	local lives = {}
+	local names = {}
+	local tops = {}
 	local rules = {}
 	for _, bot in ipairs(group) do
 		local card = phone_card(bot.name)
-		local _, _, live = bot_sels(bot.name)
+		local _, _, live, top = bot_sels(bot.name)
 		local ink = look(bot).ink
 		cards[#cards + 1] = card
 		lives[#lives + 1] = live
+		names[#names + 1] = bot.name
+		tops[#tops + 1] = top
 		rules[#rules + 1] = PHONE_MARKS .. card .. ", " .. PHONE_MARKS .. live .. " { --mk-ink: " .. ink.light .. "; }"
 		rules[#rules + 1] = PHONE_MARKS_DARK .. card .. ", " .. PHONE_MARKS_DARK .. live .. " { --mk-ink: " .. ink.dark .. "; }"
 	end
@@ -580,16 +639,8 @@ local function phone_marks(shape: string, group: { Bot }): string
 		return table.concat(out, ", ")
 	end
 	local function both(root: string, st: string, states: { string }): string
-		local out = {}
-		for _, bot in ipairs(group) do
-			for _, s in ipairs(states) do
-				out[#out + 1] = "[data-role='omp.bot.mark.live/" .. bot.name .. "/" .. s .. "']"
-			end
-		end
-		return each(root, "[data-st='" .. st .. "']::before") .. ", " .. root .. ":is(" .. table.concat(out, ", ") .. ")::before"
-	end
-	local function pose(file: string): string
-		return "animation: none; background-image: " .. phone_image(file) .. "; background-size: 100% 100%; background-position: 0 0;"
+		local live, pill = in_state(names, states)
+		return each(root, "[data-st='" .. st .. "']::before") .. ", " .. root .. live .. ", " .. root .. pill
 	end
 	local edge = num((PHONE_TILE - 100) / 2)
 	rules[#rules + 1] = each(PHONE_MARKS, "") .. " { background: none !important; border: 0 !important; box-shadow: none !important; overflow: visible !important; }"
@@ -605,6 +656,7 @@ local function phone_marks(shape: string, group: { Bot }): string
 		.. PHONE_TILE
 		.. "% !important; margin: 0 !important; padding: 0 !important; border: 0 !important; border-radius: 0 !important; box-shadow: none !important; transform: none !important; background-color: transparent !important; background-repeat: no-repeat !important; filter: drop-shadow(1000px 0 0 var(--mk-ink, transparent)) !important; opacity: 1 !important; pointer-events: none; }"
 	rules[#rules + 1] = each(PHONE_MARKS, "::before") .. ", " .. each(PHONE_MARKS, "::before", lives) .. " { " .. pose("marks/" .. shape .. "/rest.svgz") .. " }"
+	rules[#rules + 1] = each(PHONE, "::after", tops) .. " { " .. pose("marks/" .. shape .. "/rest.svgz") .. " }"
 	for _, at in ipairs(PHONE_POSES) do
 		local file = manifest.static[at.still]
 		if file then
@@ -621,33 +673,11 @@ local function phone_marks(shape: string, group: { Bot }): string
 			rules[#rules + 1] = "@media (prefers-reduced-motion: reduce) { " .. both(PHONE_MARKS, loop.st, loop.live) .. " { " .. fixed .. " } }"
 		end
 	end
-	local idle_by: { [string]: { cards: { string }, image: string, size: string } } = {}
-	local idle_order: { string } = {}
-	local idle_kf: { [string]: boolean } = {}
-	for _, bot in ipairs(group) do
-		local f = moods.phone(shape, bot.name)
-		if f then
-			local card = phone_card(bot.name)
-			if not idle_by[f.clip] then
-				idle_by[f.clip] = { cards = {}, image = f.image, size = f.size }
-				idle_order[#idle_order + 1] = f.clip
-			end
-			table.insert(idle_by[f.clip].cards, PHONE_MARKS .. card .. ":not([data-st])::before")
-			if not idle_kf[f.id] then
-				idle_kf[f.id] = true
-				rules[#rules + 1] = "@keyframes " .. f.id .. f.keyframes
-			end
-			rules[#rules + 1] = PHONE_MARKS .. card .. ":not([data-st])::before { animation: " .. f.id .. " " .. f.period .. "s linear " .. num(-f.offset) .. "s infinite; }"
-		end
-	end
-	for _, clip in ipairs(idle_order) do
-		local entry = idle_by[clip]
-		rules[#rules + 1] = table.concat(entry.cards, ", ") .. " { background-image: " .. phone_image(entry.image) .. "; background-size: " .. entry.size .. "; }"
-	end
-	if #idle_order > 0 then
-		local rest = pose("marks/" .. shape .. "/rest.svgz")
-		rules[#rules + 1] = each(PHONE_STILL, ":not([data-st])::before") .. ", " .. each(PHONE_MARKS .. ".sf-still ", ":not([data-st])::before") .. " { " .. rest .. " }"
-		rules[#rules + 1] = "@media (prefers-reduced-motion: reduce) { " .. each(PHONE_MARKS, ":not([data-st])::before") .. " { " .. rest .. " } }"
+	local bounce = not (bare or moods.still()) and phone_clip(shape, "poke-bounce:intro")
+	if bounce then
+		local live, pill = in_state(names, { "poke-spin", "poke-bounce", "poke-nod" })
+		rules[#rules + 1] = bounce.keyframes
+		rules[#rules + 1] = PHONE_MARKS .. live .. ", " .. PHONE_MARKS .. pill .. " { background-image: " .. bounce.image .. "; background-size: " .. bounce.size .. "; animation: " .. bounce.animation:gsub("infinite$", "1 forwards") .. "; }"
 	end
 	-- The drawer stays laid out (and its rows animating) while it is shut: hold its marks still until it opens.
 	rules[#rules + 1] = each(PHONE_MARKS .. "#tn-drawer:not(.tn-dw) ", "::before") .. " { animation-play-state: paused; }"
@@ -732,6 +762,9 @@ local function show_remote_marks(bots: { Bot })
 			end
 			local text = phone_marks(shape, groups[shape])
 			if #text > REMOTE_CAP then
+				text = phone_marks(shape, groups[shape], true)
+			end
+			if #text > REMOTE_CAP then
 				print("omp bots: the phone's " .. shape .. " marks are over Tern's 256 KiB styles limit")
 				built[key(shape)] = false
 			else
@@ -758,19 +791,23 @@ local function show_remote(bots: { Bot })
 		local still_sel, hero_sel, live_sel, top = bot_sels(bot.name)
 		local paint = " { background: %s 50%% 50%% / contain no-repeat !important; border: 0 !important; box-shadow: none !important; }"
 		rules[#rules + 1] = PHONE .. card .. " > * { visibility: hidden; }"
-		rules[#rules + 1] = PHONE .. top .. " { content: " .. css_str(bot.name) .. "; }"
+		rules[#rules + 1] = PHONE .. top .. "::before { content: " .. css_str(bot.name) .. "; }"
 		rules[#rules + 1] = bubble(PHONE, bot)
 		local img = look_url(bot.name)
 		if img then
 			rules[#rules + 1] = PHONE .. card .. paint:format(img)
-			rules[#rules + 1] = PHONE .. top .. " { background-image: " .. img .. "; background-size: 40px 40px; background-position: 2px 50%; }"
-			table.move(looked_marks(img, still_sel, hero_sel, live_sel, PHONE), 1, 4, #rules + 1, rules)
+			table.move(looked_marks(img, still_sel, hero_sel, live_sel, PHONE, top), 1, 4, #rules + 1, rules)
 		else
+			local got = look(bot)
 			for _, theme in ipairs({ "light", "dark" }) do
 				local root = theme == "dark" and ":root.tn-phone[data-theme='dark']:not(#bot):not(#mk) " or PHONE
+				local ink = (got.ink :: any)[theme]
 				rules[#rules + 1] = root .. card .. ", " .. root .. still_sel .. paint:format(face(bot, theme))
-				rules[#rules + 1] = root .. top .. " { background-image: " .. face(bot, theme) .. "; }"
+				rules[#rules + 1] = root .. top .. "::after { " .. tinted(ink, got.shaded) .. "}"
 				rules[#rules + 1] = root .. hero_sel .. "::before { background-image: " .. hero(bot, theme) .. "; }"
+				if got.shaded then
+					rules[#rules + 1] = root .. live_sel .. "::before { left: 0 !important; " .. tinted(ink, true) .. "}"
+				end
 			end
 		end
 	end
@@ -924,6 +961,10 @@ local function show_faces(cx: WindowCx?, full: boolean?)
 				rules[#rules + 1] = ":root:not(#bot) " .. selector .. " { --mk-ink: " .. got.ink.light .. "; }"
 				rules[#rules + 1] = ":root[data-theme='dark']:not(#bot) " .. selector .. " { --mk-ink: " .. got.ink.dark .. "; }"
 				rules[#rules + 1] = LOOKED .. selector .. "::before { background-image: url(\"marks/" .. got.shape .. "/rest.svgz\"); left: -1000px !important; filter: drop-shadow(1000px 0 0 var(--mk-ink, transparent)) !important; }"
+				if got.shaded then
+					rules[#rules + 1] = ":root:not(#bot):not(#mk):not(#mk3):not(#mk4) " .. selector .. "::before { left: 0 !important; " .. tinted(got.ink.light, true) .. "}"
+					rules[#rules + 1] = ":root[data-theme='dark']:not(#bot):not(#mk):not(#mk3):not(#mk4) " .. selector .. "::before { left: 0 !important; " .. tinted(got.ink.dark, true) .. "}"
+				end
 				pane_bots[pane.pane] = { name = bot.name, shape = got.shape }
 				if full or not seen[pane.pane] then
 					moods.hear(bot.name, mood_path(bot.name), got.shape, now)
@@ -1330,10 +1371,10 @@ local function pick_faces(cx: WindowCx, opts: any, faces: { Bot }): any
 	return cx:pick(opts)
 end
 
-local function save_avatar(name: string, own: { [string]: string }?)
+local function save_avatar(name: string, own: { [string]: any }?)
 	local fields = {}
 	for _, kind in ipairs(PARTS) do
-		if own and own[kind] then
+		if own and own[kind] ~= nil then
 			fields[#fields + 1] = tern.json.encode(kind) .. ": " .. tern.json.encode(own[kind])
 		end
 	end
@@ -1349,29 +1390,35 @@ local function save_avatar(name: string, own: { [string]: string }?)
 	end)
 end
 
-local KIND_NAMES: { [string]: string } = { shape = "shape", tint = "colour" }
+local KIND_NAMES: { [string]: string } = { shape = "shape", tint = "colour", shading = "shading" }
 
-local function pick_part(cx: WindowCx, bot: Bot, own: { [string]: string }, step: number)
+local function pick_part(cx: WindowCx, bot: Bot, own: { [string]: any }, step: number)
 	local kind = PARTS[step]
+	local now = look({ name = bot.name, tint = own.tint, avatar = own } :: any)
 	local items, faces = {}, {}
-	local function add(item: any, try: { [string]: string }?)
+	local function add(item: any, colour: string, try: { [string]: any }?)
 		item.icon = "sparkle"
 		items[#items + 1] = item
-		faces[#faces + 1] = { name = bot.name, tint = try and try.tint or own.tint, avatar = try } :: any
+		faces[#faces + 1] = { name = bot.name, tint = colour, avatar = try } :: any
 	end
 	if kind == "shape" then
-		add({ label = "From name", detail = "shape picked from the name " .. bot.name, reset = true, current = bot.avatar == nil }, nil)
-		for _, name in ipairs(AVATAR.shapes) do
-			add({ label = name, value = name, current = own.shape == name }, { shape = name, tint = own.tint })
+		add({ label = "From name", detail = "shape picked from the name " .. bot.name, reset = true, current = bot.avatar == nil }, own.tint, nil)
+		for _, list in ipairs({ AVATAR.shapes, AVATAR.extra }) do
+			for _, name in ipairs(list) do
+				add({ label = name, value = name, current = now.shape == name }, own.tint, { shape = name, shading = own.shading })
+			end
 		end
-	else
+	elseif kind == "tint" then
 		local tints = table.clone(TINTS)
 		if own.tint and not AVATAR.tints[own.tint] then
 			table.insert(tints, 1, own.tint)
 		end
 		for _, name in ipairs(tints) do
-			add({ label = name, detail = tint({ name = bot.name, tint = name } :: any).bubble[1], value = name, current = own.tint == name }, { shape = own.shape, tint = name })
+			add({ label = name, detail = tint({ name = bot.name, tint = name } :: any).bubble[1], value = name, current = own.tint == name }, name, { shape = own.shape, shading = own.shading })
 		end
+	else
+		add({ label = "flat", value = false, current = not now.shaded }, own.tint, { shape = own.shape, shading = false })
+		add({ label = "shaded", value = true, current = now.shaded }, own.tint, { shape = own.shape, shading = true })
 	end
 	local last = step == #PARTS
 	pick_faces(cx, { items = items, placeholder = bot.name .. "'s " .. KIND_NAMES[kind], icon = "sparkle", action = last and "save" or "next" }, faces):next(function(item, _, cx2)
@@ -1408,7 +1455,8 @@ local function change_avatar(cx: WindowCx)
 	pick_faces(cx, { items = items, placeholder = "Change whose avatar?", icon = "sparkle", action = "next" }, bots):next(function(item, _, cx2)
 		tern.css("pick", "")
 		if item and cx2 then
-			pick_part(cx2, item.bot, { shape = look(item.bot).shape, tint = item.bot.tint }, 1)
+			local got = look(item.bot)
+			pick_part(cx2, item.bot, { shape = got.shape, tint = item.bot.tint, shading = got.shaded }, 1)
 		end
 	end)
 end
