@@ -75,7 +75,8 @@
 :root:not(#bot):not(#mk):not(#mk2):not(#mk3) .tv-dock:has(> .sf-paused) ~ .tv-layer::after {
 	animation-play-state: paused;
 }
-.tv:has(> .tv-dock > .sf-dock > .sf-col > [data-role^='omp.bot.top/']) > .tv-grid .sf-chat-reader.sf-main > [data-role='omp.working'] {
+.tv:has(> .tv-dock > .sf-dock > .sf-col > [data-role^='omp.bot.top/']) > .tv-grid .sf-chat-reader.sf-main > [data-role='omp.working'],
+.tv:has(> .tv-dock > .sf-dock > .sf-col > [data-role^='omp.bot.top/']) > .tv-bar {
 	display: none !important;
 }
 .tv:has(> .tv-dock > .sf-dock > .sf-col > [data-role^='omp.bot.top/']) > .tv-grid .sf-chat-reader.sf-main {
