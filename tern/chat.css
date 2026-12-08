@@ -42,17 +42,17 @@
 .tv-dock:has(> .sf-dock > .sf-col > [data-role^='omp.bot.top/']) ~ .tv-layer::before {
 	position: relative;
 	z-index: 3;
-	top: 8px;
-	height: 44px;
-	padding: 0 18px 0 44px;
+	top: calc(10em / 14);
+	height: calc(40em / 14);
+	padding: 0 calc(13.5em / 14) 0 calc(39.5em / 14);
 	box-sizing: border-box;
-	line-height: 44px;
+	line-height: calc(40em / 14);
 	white-space: nowrap;
 	font-family: var(--sans);
-	font-size: 14px;
-	font-weight: 600;
+	font-size: calc(14px * var(--tn-zoom, 1));
+	font-weight: 500;
 	color: var(--t1);
-	border-radius: 22px;
+	border-radius: 9999px;
 	background-color: var(--dock-ink, var(--panel, transparent));
 	pointer-events: none;
 }
@@ -61,12 +61,12 @@
 	order: -1;
 	position: relative;
 	z-index: 4;
-	top: 8px;
-	left: 4px;
+	top: calc(8em / 44);
+	left: calc(-2.5em / 44);
 	width: 1em;
 	height: 1em;
 	margin-right: -1em;
-	font-size: 44px;
+	font-size: calc(44px * var(--tn-zoom, 1));
 	background-repeat: no-repeat;
 	background-size: 1em 1em;
 	background-position: 0 0;
