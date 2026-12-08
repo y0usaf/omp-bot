@@ -37,15 +37,15 @@ local function num(n: number): string
 	return string.format("%.6g", n)
 end
 
-local function sheet(shape: string): string
-	if not sheets[shape] then
-		sheets[shape] = tern.fs.read(tern.plugin.dir .. "/marks/" .. shape .. ".css")
+local function sheet(file: string): string
+	if not sheets[file] then
+		sheets[file] = tern.fs.read(tern.plugin.dir .. "/marks/" .. file)
 	end
-	return sheets[shape]
+	return sheets[file]
 end
 
-local function body(shape: string, name: string): string?
-	return sheet(shape):match("@keyframes " .. name:gsub("%p", "%%%0") .. "(%b{})")
+local function body(shape: string, name: string, split: boolean?): string?
+	return sheet(shape .. (split and ".split.css" or ".css")):match("@keyframes " .. name:gsub("%p", "%%%0") .. "(%b{})")
 end
 
 local dirty: { [string]: boolean } = {}
@@ -78,7 +78,7 @@ local function twin(shape: string, name: string, flip: boolean): string
 	if not flip then
 		return name
 	end
-	local raw = body(shape, name)
+	local raw = body(shape, name, true)
 	if raw then
 		add(shape, name .. "-b", "@keyframes " .. name .. "-b" .. raw)
 	end

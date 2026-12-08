@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+import gzip, os, re, sys
+import xml.etree.ElementTree as ET
+
+ROWS = 3
+CELL = 56
+NS = "http://www.w3.org/2000/svg"
+HREF = ("href", "{http://www.w3.org/1999/xlink}href")
+ET.register_namespace("", NS)
+ET.register_namespace("xlink", "http://www.w3.org/1999/xlink")
+marks = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tern", "marks")
+
+def refs(el):
+    return {v[1:] for e in el.iter() for k in HREF for v in [e.get(k)] if v and v.startswith("#")}
+
+def split(path):
+    root = ET.fromstring(gzip.open(path).read())
+    width, height = int(root.get("width")), int(root.get("height"))
+    rows = height // CELL
+    if rows <= ROWS:
+        return 0
+    defs = {e.get("id"): e for d in root.findall("{%s}defs" % NS) for e in d}
+    cells = []
+    for el in root:
+        if el.tag == "{%s}defs" % NS:
+            continue
+        y = float(re.match(r"translate\(\S+ (\S+)\)", el.get("transform")).group(1))
+        cells.append((int(y // CELL), el))
+    for k in range(-(-rows // ROWS)):
+        top, n = k * ROWS, min(ROWS, rows - k * ROWS)
+        out = ET.Element("{%s}svg" % NS, {"width": str(width), "height": str(n * CELL), "viewBox": "0 %d %d %d" % (top * CELL, width, n * CELL)})
+        kept = [el for row, el in cells if top <= row < top + n]
+        want, seen = set().union(*[refs(el) for el in kept]) if kept else set(), set()
+        while want - seen:
+            name = (want - seen).pop()
+            seen.add(name)
+            want |= refs(defs[name])
+        if seen:
+            d = ET.SubElement(out, "{%s}defs" % NS)
+            d.extend(defs[name] for name in defs if name in seen)
+        out.extend(kept)
+        with open(path[: -len(".svgz")] + ".%d.svgz" % k, "wb") as f:
+            f.write(gzip.compress(ET.tostring(out), 9, mtime=0))
+    return -(-rows // ROWS)
+
+KEY = re.compile(r'background-image:url\("(marks/[^"]+)\.svgz"\);background-size:(\d+)em (\d+)em;background-position:(-?[\d.]+)em (-?[\d.]+)em')
+
+def place(m):
+    file, cols, rows, x, y = m.groups()
+    if int(rows) <= ROWS:
+        return m.group(0)
+    row = round(-float(y))
+    k = row // ROWS
+    return 'background-image:url("%s.%d.svgz");background-size:%sem %dem;background-position:%sem %dem' % (file, k, cols, min(ROWS, int(rows) - k * ROWS), x, k * ROWS - row)
+
+total = 0
+for name in sorted(os.listdir(marks)):
+    if name.endswith(".css") and not name.endswith(".split.css"):
+        with open(os.path.join(marks, name)) as f:
+            text = f.read()
+        with open(os.path.join(marks, name[: -len(".css")] + ".split.css"), "w") as f:
+            f.write(KEY.sub(place, text))
+for shape in sorted(os.listdir(marks)):
+    d = os.path.join(marks, shape)
+    if os.path.isdir(d):
+        for name in sorted(os.listdir(d)):
+            if name.endswith(".svgz") and not re.search(r"\.\d+\.svgz$", name):
+                total += split(os.path.join(d, name))
+print(total)

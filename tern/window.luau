@@ -464,7 +464,7 @@ local function show_avatars(bots: { Bot })
 	for shape in shapes do
 		if not keyframes[shape] then
 			keyframes[shape] = true
-			local raw_kf = tern.fs.read(tern.plugin.dir .. "/marks/" .. shape .. ".css")
+			local raw_kf = tern.fs.read(tern.plugin.dir .. "/marks/" .. shape .. ".split.css")
 			local wa = shape_manifest(shape).segments.Working_A
 			if wa then
 				local escaped = wa.name:gsub("%-", "%%-")
