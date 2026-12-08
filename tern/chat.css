@@ -153,3 +153,15 @@
 	filter: drop-shadow(-100vw 0 0 var(--said-wash, var(--carly-in, var(--panel))));
 	transform: scaleX(-1);
 }
+:root.tn-phone .sf-chat-reader:not(.sf-folded) [data-role='omp.composer.send'].sf-kbd-tap {
+	color: var(--bot-send-ink, var(--t1));
+}
+:root.tn-phone .sf-chat-reader:not(.sf-folded) [data-role='omp.composer.send'].sf-kbd-tap::before {
+	background: var(--bot-send, var(--l2));
+}
+:root.tn-phone #panel .sf-chat-reader:not(.sf-folded) .sf-col[data-role^='omp.editor'] {
+	padding-bottom: 22px;
+}
+:root.tn-phone .sf-chat-reader:not(.sf-folded) .sf-meter[data-role='omp.composer.context'] :is(.sf-mt-lbl, .sf-mt-total) {
+	top: -14px;
+}

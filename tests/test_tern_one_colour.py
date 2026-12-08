@@ -241,7 +241,7 @@ class OneColourTest(unittest.TestCase):
             self.assertTrue(settle(lambda: texts.append(phone_sheets(data)) or any("--mk-ink: " + HEX in t for t in texts[-1])), "the phone packages never took the hex")
             got = colours(texts[-1], "Wren")
             self.assertEqual(got, {"light": {HEX}, "dark": {HEX}}, "the phone draws Wren in %s" % got)
-            self.assertIn("[data-role='omp.composer.send'] { background: light-dark(%s, %s)" % (HEX, HEX), "".join(texts[-1]), "the phone's send button does not take the hex")
+            self.assertIn("--bot-send: light-dark(%s, %s)" % (HEX, HEX), "".join(texts[-1]), "the phone's send button does not take the hex")
         finally:
             serve.close()
             model.shutdown()

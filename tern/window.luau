@@ -277,9 +277,9 @@ local function bubble(root: string, bot: Bot): string
 	local send = chat .. " [data-role='omp.composer.send']"
 	local said = "[data-role='omp.bot.said/" .. bot.name .. "']"
 	local wash = { toward(c[1], 1, 0.85), toward(c[2], 0.13, 0.82) }
-	return chat .. " { --carly-out: " .. pair(c) .. "; --frost-you-ink: " .. on(c) .. "; }\n"
+	return chat .. " { --carly-out: " .. pair(c) .. "; --frost-you-ink: " .. on(c) .. "; --bot-send: " .. pair(hue.primary) .. "; --bot-send-ink: " .. on(hue.primary) .. "; }\n"
 		.. root .. said .. " { --said-wash: " .. pair(wash) .. "; --said-ink: " .. pair(hue.text) .. "; }\n"
-		.. send .. " { background: " .. pair(hue.primary) .. " !important; color: " .. on(hue.primary) .. " !important; border-radius: 999px !important; }\n"
+		.. send .. ":not(.sf-kbd-tap) { background: " .. pair(hue.primary) .. " !important; color: " .. on(hue.primary) .. " !important; border-radius: 999px !important; }\n"
 		.. send .. " .kbd { background: transparent !important; border-color: transparent !important; box-shadow: none !important; color: inherit !important; }"
 end
 
