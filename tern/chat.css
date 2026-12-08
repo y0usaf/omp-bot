@@ -62,9 +62,13 @@
 .tv:has(> .tv-dock > .sf-dock > .sf-col > [data-role^='omp.bot.top/']) > .tv-grid .sf-chat-reader.sf-main {
 	padding-top: 60px;
 }
-.sf-chat-reader.sf-dock [data-role^='omp.bot.chat.'] {
+.sf-chat-reader.sf-dock > .sf-col:not([data-role]) > [data-role^='omp.bot.chat.'] {
 	gap: 10px;
+	max-width: var(--rd-measure);
 	margin: 0 0 14px;
-	padding: 0 4px;
+	padding: 0;
 	font-family: var(--sans);
+}
+:root.tn-phone .sf-chat-reader.sf-dock > .sf-col:not([data-role]) > [data-role^='omp.bot.chat.'] {
+	padding-left: var(--tv-px);
 }
