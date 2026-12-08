@@ -35,24 +35,24 @@ local function mix(text: string): number
 	return bit32.bxor(h, bit32.rshift(h, 16))
 end
 
-type Hue = { bubble: { string }, primary: { string }, hover: { string }, text: { string } }
+type Hue = { bubble: { string }, primary: { string }, text: { string } }
 
 local HUES: { [string]: Hue } = {
-	red = { bubble = { "#c82532", "#cf2b35" }, primary = { "#e72e3b", "#cf2b35" }, hover = { "#c82532", "#f73643" }, text = { "#cd2834", "#ff6463" } },
-	orange = { bubble = { "#d2550a", "#cd5309" }, primary = { "#ee620d", "#cd5309" }, hover = { "#d2550a", "#f4650e" }, text = { "#c14c00", "#fe6600" } },
-	yellow = { bubble = { "#c2730b", "#c8770c" }, primary = { "#da830e", "#c8770c" }, hover = { "#c2730b", "#ea8c10" }, text = { "#aa6300", "#e28600" } },
-	green = { bubble = { "#0d9655", "#0e9f5a" }, primary = { "#10ab61", "#0e9f5a" }, hover = { "#0d9655", "#13bb6b" }, text = { "#00854a", "#00ba69" } },
-	cyan = { bubble = { "#0d9381", "#0e9886" }, primary = { "#10a693", "#0e9886" }, hover = { "#0d9381", "#12b39f" }, text = { "#008273", "#00b7a2" } },
-	blue = { bubble = { "#126fd4", "#116dd2" }, primary = { "#1680f3", "#116dd2" }, hover = { "#126fd4", "#1784fb" }, text = { "#0b6dd3", "#4d9bff" } },
-	violet = { bubble = { "#7442d1", "#7845d7" }, primary = { "#8351e4", "#7845d7" }, hover = { "#7442d1", "#8e59f8" }, text = { "#7547d0", "#a582ff" } },
-	magenta = { bubble = { "#c82779", "#cf297e" }, primary = { "#e52f8b", "#cf297e" }, hover = { "#c82779", "#f63397" }, text = { "#c62378", "#ff55a4" } },
+	red = { bubble = { "#c82532", "#cf2b35" }, primary = { "#e72e3b", "#cf2b35" }, text = { "#cd2834", "#ff6463" } },
+	orange = { bubble = { "#d2550a", "#cd5309" }, primary = { "#ee620d", "#cd5309" }, text = { "#c14c00", "#fe6600" } },
+	yellow = { bubble = { "#c2730b", "#c8770c" }, primary = { "#da830e", "#c8770c" }, text = { "#aa6300", "#e28600" } },
+	green = { bubble = { "#0d9655", "#0e9f5a" }, primary = { "#10ab61", "#0e9f5a" }, text = { "#00854a", "#00ba69" } },
+	cyan = { bubble = { "#0d9381", "#0e9886" }, primary = { "#10a693", "#0e9886" }, text = { "#008273", "#00b7a2" } },
+	blue = { bubble = { "#126fd4", "#116dd2" }, primary = { "#1680f3", "#116dd2" }, text = { "#0b6dd3", "#4d9bff" } },
+	violet = { bubble = { "#7442d1", "#7845d7" }, primary = { "#8351e4", "#7845d7" }, text = { "#7547d0", "#a582ff" } },
+	magenta = { bubble = { "#c82779", "#cf297e" }, primary = { "#e52f8b", "#cf297e" }, text = { "#c62378", "#ff55a4" } },
 }
 
 local function tint(bot: Bot): Hue
 	local t = type(bot.tint) == "string" and bot.tint or ""
 	if t:match("^#%x%x%x%x%x%x$") then
 		local c = { t, t }
-		return { bubble = c, primary = c, hover = c, text = c }
+		return { bubble = c, primary = c, text = c }
 	end
 	if not AVATAR.tints[t] then
 		print("omp bots: " .. bot.name .. " has no colour " .. tostring(bot.tint) .. ", so it is drawn in " .. AVATAR.fallback.tint)
@@ -273,18 +273,6 @@ local function bubble(root: string, bot: Bot): string
 		.. root .. said .. " { --said-wash: " .. pair(wash) .. "; --said-ink: " .. pair(hue.text) .. "; }\n"
 		.. send .. " { background: " .. pair(hue.primary) .. " !important; color: " .. on(hue.primary) .. " !important; border-radius: 999px !important; }\n"
 		.. send .. " .kbd { background: transparent !important; border-color: transparent !important; box-shadow: none !important; color: inherit !important; }"
-end
-
-local function accent_vars(hue: Hue): string
-	return "--sand-fill-bubble-user: " .. pair(hue.bubble)
-		.. "; --sand-transcript-bubble-user-text: " .. on(hue.bubble)
-		.. "; --sand-accent: " .. pair(hue.bubble)
-		.. "; --sand-bg-accent-primary: " .. pair(hue.primary)
-		.. "; --sand-bg-accent-primary-hover: " .. pair(hue.hover)
-		.. "; --sand-text-accent-primary: " .. pair(hue.text)
-		.. "; --sand-prompt-cta-fill: " .. pair(hue.primary)
-		.. "; --sand-prompt-cta-text: " .. on(hue.primary)
-		.. "; --sand-focus: " .. pair(hue.bubble) .. ";"
 end
 
 local current: { Bot } = {}
@@ -1001,9 +989,6 @@ local function show_faces(cx: WindowCx?, full: boolean?)
 					local held = "animation: none; " .. (moods.frame(got.shape, "Working_A", 0) or "")
 					rules[#rules + 1] = LOOKED .. working .. " { " .. (moods.still() and held or ("animation: " .. anim .. "; animation-play-state: running;")) .. " }"
 					rules[#rules + 1] = ":root.sf-still:not(#bot):not(#mk):not(#mk3) " .. working .. " { " .. held .. " }"
-				end
-				if not LOOKS then
-					rules[#rules + 1] = ":root:not(#bot) .tn-pane[data-pane='" .. pane.pane .. "'], :root:not(#bot) .tn-pane[data-pane='" .. pane.pane .. "'] .sf-chat-reader { " .. accent_vars(tint(bot)) .. " }"
 				end
 			end
 		end
