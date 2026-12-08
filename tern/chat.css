@@ -81,6 +81,7 @@
 }
 .tv:has(> .tv-dock > .sf-dock > .sf-col > [data-role^='omp.bot.top/']) > .tv-grid .sf-chat-reader.sf-main {
 	padding-top: 60px;
+	padding-bottom: 12px;
 }
 .tv-dock:has(> .sf-dock > .sf-col > [data-role^='omp.bot.chat.']) > .sf-chat-reader.sf-dock {
 	--bot-gap: max(7px, 1vh);
