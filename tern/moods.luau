@@ -44,8 +44,27 @@ local function sheet(file: string): string
 	return sheets[file]
 end
 
+local bodies: { [string]: string | false } = {}
+
 local function body(shape: string, name: string, split: boolean?): string?
-	return sheet(shape .. (split and ".split.css" or ".css")):match("@keyframes " .. name:gsub("%p", "%%%0") .. "(%b{})")
+	local file = shape .. (split and ".split.css" or ".css")
+	local id = file .. " " .. name
+	if bodies[id] == nil then
+		local text = sheet(file)
+		local needle = "@keyframes " .. name
+		local found: string | false = false
+		local s, e = text:find(needle, 1, true)
+		while s do
+			local kf = text:match("^%b{}", e + 1)
+			if kf then
+				found = kf
+				break
+			end
+			s, e = text:find(needle, s + 1, true)
+		end
+		bodies[id] = found
+	end
+	return bodies[id] or nil
 end
 
 local dirty: { [string]: boolean } = {}
@@ -432,4 +451,5 @@ return {
 	still = still,
 	flush = flush,
 	frame = frame,
+	body = body,
 }

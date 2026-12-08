@@ -80,26 +80,34 @@ local function num(n: number): string
 	return string.format("%.6g", n)
 end
 
+local layers: { [string]: { string } } = {}
+
 local function paths(frame: string, ink: string): string
-	local out = {}
-	for layer in string.gmatch(frame, "[^;]+") do
-		local op, body = string.match(layer, "^([^~]*)~(.*)$")
-		local d = {}
-		for ring in string.gmatch(body :: string, "[^|]+") do
-			local x, y, rest = string.match(ring, "^(%S+) (%S+) ?(.*)$")
-			d[#d + 1] = "M" .. x .. " " .. y .. (rest ~= "" and ("l" .. rest) or "") .. "z"
+	local tails = layers[frame]
+	if not tails then
+		tails = {}
+		for layer in string.gmatch(frame, "[^;]+") do
+			local op, body = string.match(layer, "^([^~]*)~(.*)$")
+			local d = {}
+			for ring in string.gmatch(body :: string, "[^|]+") do
+				local x, y, rest = string.match(ring, "^(%S+) (%S+) ?(.*)$")
+				d[#d + 1] = "M" .. x .. " " .. y .. (rest ~= "" and ("l" .. rest) or "") .. "z"
+			end
+			tails[#tails + 1] = "' fill-rule='evenodd'" .. (op ~= "" and (" fill-opacity='" .. op .. "'") or "") .. " d='" .. table.concat(d) .. "'/>"
 		end
-		out[#out + 1] = "<path fill='" .. ink .. "' fill-rule='evenodd'" .. (op ~= "" and (" fill-opacity='" .. op .. "'") or "") .. " d='" .. table.concat(d) .. "'/>"
+		layers[frame] = tails
+	end
+	local out = {}
+	for i, tail in ipairs(tails) do
+		out[i] = "<path fill='" .. ink .. tail
 	end
 	return table.concat(out)
 end
 
+local ESCAPE = { ["%"] = "%25", ["<"] = "%3C", [">"] = "%3E", ["#"] = "%23" }
+
 local function url(svg: string): string
-	local esc = svg:gsub("%%", "%%25")
-	esc = esc:gsub("<", "%%3C")
-	esc = esc:gsub(">", "%%3E")
-	esc = esc:gsub("#", "%%23")
-	return "url(\"data:image/svg+xml," .. esc .. "\")"
+	return "url(\"data:image/svg+xml," .. svg:gsub("[%%<>#]", ESCAPE) .. "\")"
 end
 
 local function read_looks(): { default: string?, bots: { [string]: string } }?
@@ -454,12 +462,9 @@ local function show_avatars(bots: { Bot })
 			keyframes[shape] = true
 			local raw_kf = tern.fs.read(tern.plugin.dir .. "/marks/" .. shape .. ".split.css")
 			local wa = shape_manifest(shape).segments.Working_A
-			if wa then
-				local escaped = wa.name:gsub("%-", "%%-")
-				local line = raw_kf:match("@keyframes " .. escaped .. "[^\n]+")
-				if line then
-					raw_kf = raw_kf .. "\n" .. line:gsub("^@keyframes " .. escaped, "@keyframes " .. wa.name .. "-b", 1)
-				end
+			local kf = wa and moods.body(shape, wa.name, true)
+			if kf then
+				raw_kf = raw_kf .. "\n@keyframes " .. wa.name .. "-b" .. kf
 			end
 			tern.css("marks-" .. shape, raw_kf)
 		end
@@ -579,8 +584,7 @@ local function phone_clip(shape: string, key: string): any
 		phone_clips[id] = false
 		local manifest = shape_manifest(shape)
 		local seg = manifest.segments[key]
-		local sheet = tern.fs.read(tern.plugin.dir .. "/marks/" .. shape .. ".css")
-		local body = seg and sheet:match("@keyframes " .. (seg.name:gsub("%-", "%%-")) .. "(%b{})")
+		local body = seg and moods.body(shape, seg.name)
 		local file = body and body:match('url%("([^"]+)"%)')
 		local cols, rows = (body or ""):match("background%-size:(%d+)em (%d+)em")
 		if not (file and cols and rows) or (body :: string):gsub('url%("' .. file:gsub("%p", "%%%0") .. '"%)', ""):find("url%(") then
@@ -1112,16 +1116,24 @@ local function forced(bots: { Bot }, shading: boolean?): { Bot }
 	return out
 end
 
+local remote_queued = false
+
 local function show(bots: { Bot })
 	current = bots
 	drawn_shading = shading_all()
 	drawn = forced(bots, drawn_shading)
 	show_avatars(drawn)
-	local ok, err = pcall(show_remote, drawn)
-	if not ok then
-		print("omp bots: remote avatars: " .. tostring(err))
-	end
 	register(bots)
+	if not remote_queued then
+		remote_queued = true
+		tern.timer(0, function()
+			remote_queued = false
+			local ok, err = pcall(show_remote, drawn)
+			if not ok then
+				print("omp bots: remote avatars: " .. tostring(err))
+			end
+		end)
+	end
 end
 
 local function open(cx: WindowCx, bot: Bot, new: boolean?)
