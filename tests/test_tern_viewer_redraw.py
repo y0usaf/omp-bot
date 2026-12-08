@@ -1,0 +1,92 @@
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_tern_side_mark import ROOT, TERN, Serve
+
+DTACH = shutil.which("dtach")
+BOT = "CU-Bot"
+FAKE = """import fcntl, signal, struct, sys, termios
+last = None
+def draw(*_):
+    global last
+    now = struct.unpack("hhhh", fcntl.ioctl(1, termios.TIOCGWINSZ, bytes(8)))[:2]
+    if now != last:
+        last = now
+        sys.stdout.write("\\033[H\\033[2J" + sys.argv[1] + " is drawn\\r\\n")
+        sys.stdout.flush()
+signal.signal(signal.SIGWINCH, draw)
+draw()
+while True:
+    signal.pause()
+"""
+
+
+def wrapped_root(base):
+    root = os.path.join(base, "root")
+    os.makedirs(os.path.join(root, "bin"))
+    os.makedirs(os.path.join(root, "tern"))
+    for name in os.listdir(os.path.join(ROOT, "tern")):
+        src = os.path.join(ROOT, "tern", name)
+        if os.path.isdir(src):
+            os.symlink(src, os.path.join(root, "tern", name))
+        else:
+            shutil.copy(src, os.path.join(root, "tern", name))
+    os.symlink(os.path.join(ROOT, "bots.json"), os.path.join(root, "bots.json"))
+    for name in os.listdir(os.path.join(ROOT, "bin")):
+        if name != "omp-bot":
+            os.symlink(os.path.join(ROOT, "bin", name), os.path.join(root, "bin", name))
+    tools = sorted({os.path.dirname(shutil.which(cmd)) for cmd in ("dtach", "pgrep", "jq", "flock", "stty", "sleep")})
+    bot = os.path.join(root, "bin", "omp-bot")
+    with open(bot, "w", encoding="utf-8") as fh:
+        fh.write("#!/bin/sh\nPATH=" + ":".join(tools) + ":$PATH exec " + os.path.join(ROOT, "bin", "omp-bot") + ' "$@"\n')
+    os.chmod(bot, 0o755)
+    return root
+
+
+@unittest.skipUnless(TERN and DTACH, "tern or dtach is not on PATH")
+class ViewerRedrawTest(unittest.TestCase):
+    def test_served_bot_draws_in_a_viewer_typed_into_a_plain_tab(self):
+        base = tempfile.mkdtemp(prefix="omp-viewer-redraw-")
+        run = os.path.join(base, "run")
+        os.makedirs(os.path.join(run, "omp-bot"), mode=0o700)
+        root = wrapped_root(base)
+        fake = os.path.join(base, "fake.py")
+        with open(fake, "w", encoding="utf-8") as fh:
+            fh.write(FAKE)
+        sock = os.path.join(run, "omp-bot", BOT + ".sock")
+        open(sock + ".served", "w").close()
+        bot = subprocess.Popen([DTACH, "-N", sock, "-E", "-z", sys.executable, fake, BOT], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        serve = None
+        drawn = '"' + BOT + ' is drawn"'
+        try:
+            deadline = time.time() + 10
+            while not os.path.exists(sock):
+                self.assertLess(time.time(), deadline, "the stand-in bot never served its socket")
+                time.sleep(0.1)
+            serve = Serve(base, fixtures=root, env={"XDG_RUNTIME_DIR": run})
+            with open(os.path.join(base, "state/bots.json"), "w", encoding="utf-8") as fh:
+                fh.write('[{"name": "Lloyd", "tint": "red", "cwd": "~"}, {"name": "' + BOT + '", "tint": "yellow", "cwd": "~"}]')
+            for cmd in (("plugins", "fixtures"), ("size", "1440", "900"), ("ready",), ("palette", "Bots: Open bot"), ("wait", "300"), ("key", "Enter"), ("wait", "300"), ("type", '"' + BOT + '"'), ("wait", "200"), ("key", "Enter"), ("wait", "1500"), ("expect", drawn)):
+                serve.ctl(*cmd)
+            for cmd in (("close",), ("wait", "1000"), ("tab", "new"), ("ready",), ("run", '"' + os.path.join(root, "bin/omp-bot") + " " + BOT + '"')):
+                serve.ctl(*cmd)
+            try:
+                serve.ctl("expect", drawn)
+            except RuntimeError:
+                self.fail("a viewer typed into a plain tab the size of the last one stays blank")
+        finally:
+            if serve:
+                serve.close()
+            bot.kill()
+            bot.wait()
+            shutil.rmtree(base, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    unittest.main()
