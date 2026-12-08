@@ -433,30 +433,72 @@ local PHONE_LOOPS = {
 }
 local PHONE_POSES = { { st = "done", still = "finished", live = { "finished" } }, { st = "failed", still = "failed", live = { "failed" } } }
 local remote_css = ""
-local remote_changed = false
 local phone_images: { [string]: string } = {}
 local phone_clips: { [string]: any } = {}
+local RELOADS = tern.plugin.data .. "/remote.reloads"
+local RELOAD_TRIES = 3
 
 local function write_if(path: string, text: string)
 	if not (tern.fs.exists(path) and tern.fs.read(path) == text) then
 		tern.fs.write(path, text)
-		remote_changed = true
 	end
 end
 
-local function reload_remote()
-	if not remote_changed then
-		return
-	end
-	remote_changed = false
-	local ok, err = pcall(tern.process.run, { "tern", "plugin", "reload" }, { timeout_ms = 60000 }, function(result: any)
+local function tern_cli(args: { string }, done: (result: any) -> ())
+	local argv = { "tern" }
+	table.move(args, 1, #args, 2, argv)
+	local ok, err = pcall(tern.process.run, argv, { timeout_ms = 60000 }, function(result: any)
 		if result.status ~= 0 then
-			print("omp bots: tern plugin reload after the phone packages changed: " .. result.stdout .. result.stderr)
+			print("omp bots: tern " .. table.concat(args, " ") .. ": " .. result.stdout .. result.stderr)
 		end
+		done(result)
 	end)
 	if not ok then
-		print("omp bots: tern plugin reload after the phone packages changed: " .. tostring(err))
+		print("omp bots: tern " .. table.concat(args, " ") .. ": " .. tostring(err))
 	end
+end
+
+local function sync_remote(want: { [string]: string })
+	tern_cli({ "plugin", "list", "--json" }, function(result: any)
+		local ok, list = pcall(tern.json.decode, result.stdout)
+		if result.status ~= 0 or not ok or type(list) ~= "table" then
+			return
+		end
+		local served: { [string]: string } = {}
+		for _, p in ipairs(list.plugins or {}) do
+			if type(p.id) == "string" and p.id:match("^omp%-bot%-remote") then
+				served[p.id] = p.css or ""
+			end
+		end
+		local stale = false
+		local sizes = {}
+		for id, text in pairs(want) do
+			stale = stale or served[id] ~= text
+			sizes[#sizes + 1] = id .. "=" .. #text
+		end
+		for id in pairs(served) do
+			stale = stale or want[id] == nil
+		end
+		if not stale then
+			if tern.fs.exists(RELOADS) then
+				tern.fs.remove(RELOADS)
+			end
+			return
+		end
+		table.sort(sizes)
+		local key = tern.plugin.dir .. " " .. table.concat(sizes, " ")
+		local last = tern.fs.exists(RELOADS) and tern.fs.read(RELOADS) or ""
+		local count, last_key = last:match("^(%d+) (.*)$")
+		local tries = last_key == key and tonumber(count) or 0
+		if tries >= RELOAD_TRIES then
+			print("omp bots: the daemon still serves other phone packages than these after " .. tries .. " reloads")
+			return
+		end
+		tern.fs.write(RELOADS, (tries + 1) .. " " .. key)
+		tern_cli({ "plugin", "reload" }, function()
+			sync_remote(want)
+		end)
+	end)
 end
 
 local function look_url(name: string): string?
@@ -585,8 +627,8 @@ end
 
 -- One styles-only package per shape in use, as each carries its clips inline and a package's styles stop at 256 KiB.
 -- Building a shape's sheet takes a few ms, so it runs one shape per timer, off the load hook's 50 ms budget, and
--- the packages are written together at the end. The daemon that serves them to phones watches only the plugins
--- directory, not these files, so once they are all on disk a change reloads its plugins.
+-- the packages are written together at the end. The daemon that serves them to phones does not watch these files,
+-- so once they are on disk it is asked what it serves, and its plugins are reloaded when that differs.
 local marks_run = 0
 
 local function show_remote_marks(bots: { Bot })
@@ -607,6 +649,7 @@ local function show_remote_marks(bots: { Bot })
 	local texts: { string } = {}
 	local function write_all()
 		local kept: { [string]: boolean } = {}
+		local want: { [string]: string } = { ["omp-bot-remote"] = remote_css }
 		for i, shape in ipairs(shapes) do
 			local text = texts[i]
 			if text then
@@ -617,19 +660,19 @@ local function show_remote_marks(bots: { Bot })
 				write_if(dir .. "/marks.css", text)
 				write_if(PLUGINS .. "/omp-bot-remote-" .. shape .. ".path", dir .. "\n")
 				kept[shape] = true
+				want["omp-bot-remote-" .. shape] = text
 			end
 		end
 		for _, entry in ipairs(tern.fs.list(PLUGINS)) do
 			local shape = entry:match("^omp%-bot%-remote%-(.+)%.path$")
 			if shape and not kept[shape] then
 				tern.fs.remove(PLUGINS .. "/" .. entry)
-				remote_changed = true
 				if tern.fs.exists(REMOTE .. "-" .. shape) then
 					tern.fs.remove(REMOTE .. "-" .. shape)
 				end
 			end
 		end
-		reload_remote()
+		sync_remote(want)
 	end
 	local function step(i: number)
 		if run ~= marks_run then
@@ -653,7 +696,6 @@ local function show_remote_marks(bots: { Bot })
 		end)
 		if not ok then
 			print("omp bots: phone marks: " .. tostring(err))
-			reload_remote()
 		end
 	end
 	tern.timer(0, function()

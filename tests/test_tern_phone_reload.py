@@ -98,10 +98,7 @@ class PhonePackagesReloadTest(unittest.TestCase):
             time.sleep(0.25)
         self.fail("omp-bot never rewrote the phone packages")
 
-    def test_daemon_reloads_after_phone_packages_are_rewritten(self):
-        self.assertEqual(self.served(), {pkg: STALE for pkg, _, _ in PACKAGES}, "the daemon did not load the stale packages first")
-        self.start_window()
-        self.wait_rewritten()
+    def assert_daemon_serves_disk(self):
         deadline = time.time() + 30
         while time.time() < deadline:
             disk = self.on_disk()
@@ -112,14 +109,36 @@ class PhonePackagesReloadTest(unittest.TestCase):
             time.sleep(0.5)
         self.assertGreaterEqual(last + 0.001, newest, "the daemon's last plugin reload is older than the phone packages on disk")
         self.assertEqual(self.served(), {pkg: text for pkg, (text, _) in disk.items()}, "the daemon serves phone packages that differ from the files on disk")
+        return disk
+
+    def test_daemon_reloads_after_phone_packages_are_rewritten(self):
+        self.assertEqual(self.served(), {pkg: STALE for pkg, _, _ in PACKAGES}, "the daemon did not load the stale packages first")
+        self.start_window()
+        self.wait_rewritten()
+        disk = self.assert_daemon_serves_disk()
+
+        self.serves.pop().close()
+        paths = {}
+        for pkg, sub, css in PACKAGES:
+            paths[pkg] = os.path.join(self.data, sub, css)
+            with open(paths[pkg], "w", encoding="utf-8") as fh:
+                fh.write(STALE)
+        self.tern("plugin", "reload")
+        self.assertEqual(self.served(), {pkg: STALE for pkg, _, _ in PACKAGES})
+        for pkg, path in paths.items():
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(disk[pkg][0])
+        self.start_window()
+        time.sleep(2)
+        self.assertEqual({pkg: text for pkg, (text, _) in self.on_disk().items()}, {pkg: text for pkg, (text, _) in disk.items()})
+        disk = self.assert_daemon_serves_disk()
 
         count = len(self.reloads())
         self.serves.pop().close()
         self.start_window()
         time.sleep(8)
         self.assertEqual(self.on_disk(), disk, "a second load rewrote unchanged phone packages")
-        self.assertEqual(len(self.reloads()), count, "the daemon reloaded its plugins though the phone packages had not changed")
-
+        self.assertEqual(len(self.reloads()), count, "the daemon reloaded its plugins though it already served the phone packages on disk")
 
 if __name__ == "__main__":
     unittest.main()
