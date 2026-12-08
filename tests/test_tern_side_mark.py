@@ -4,12 +4,15 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 import zlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TERN = os.environ.get("TERN_BIN") or shutil.which("tern")
+OMP = os.environ.get("OMP_BIN") or shutil.which("omp")
 KEEP = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "XDG_RUNTIME_DIR")
 MIN_TILE = 40
 
@@ -91,6 +94,38 @@ def tiles(path, rect, scale):
                         stack.append(c)
             sizes.append(n)
     return sorted((n for n in sizes if n >= MIN_TILE), reverse=True)
+
+
+class FakeModel(ThreadingHTTPServer):
+    def __init__(self):
+        self.gate = threading.Event()
+        super().__init__(("127.0.0.1", 0), FakeModelHandler)
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+
+class FakeModelHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def send(self, kind, body):
+        self.send_response(200)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.send("application/json", json.dumps({"data": [{"id": "fake-1", "object": "model"}]}).encode())
+
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        said = json.dumps([m.get("content") for m in req.get("messages", []) if m.get("role") == "user"][-1:])
+        if "hold" in said and "composer-prediction" not in said:
+            self.server.gate.wait(120)
+        text = "NO_PREDICTION" if "composer-prediction" in said else "All set."
+        chunks = [{"role": "assistant", "content": text}, {}]
+        body = "".join("data: " + json.dumps({"id": "c1", "object": "chat.completion.chunk", "created": 0, "model": "fake-1", "choices": [{"index": 0, "delta": delta, "finish_reason": None if delta else "stop"}]}) + "\n\n" for delta in chunks)
+        self.send("text/event-stream", (body + "data: [DONE]\n\n").encode())
 
 
 def sprite_frame(tile):
@@ -213,6 +248,88 @@ class PhoneMarkTest(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(data, "remote/remote.css")), "omp-bot wrote no phone styles")
         return {name: os.path.join(data, name) for name in os.listdir(data) if name.startswith("remote")}
 
+    def phone_fixtures(self, root):
+        made = self.make_phone_packages(os.path.join(root, "made"))
+        fixtures = os.path.join(root, "fixtures")
+        styles = os.path.join(fixtures, "omp-bot")
+        os.makedirs(styles)
+        for name, path in made.items():
+            os.symlink(path, os.path.join(fixtures, name))
+        shutil.copy(os.path.join(ROOT, "tern/plugin.toml"), styles)
+        open(os.path.join(styles, "window.luau"), "w").close()
+        for name in os.listdir(os.path.join(ROOT, "tern")):
+            if name.endswith(".css"):
+                os.symlink(os.path.join(ROOT, "tern", name), os.path.join(styles, name))
+        return fixtures
+
+    def wait_for(self, serve, sel):
+        deadline = time.time() + 40
+        while not serve.ctl("dump", sel)["elements"]:
+            if time.time() > deadline:
+                return False
+            time.sleep(0.25)
+        return True
+
+    def omp_bot(self, base, model):
+        agent = os.path.join(base, "home/.omp/agent")
+        os.makedirs(agent)
+        with open(os.path.join(agent, "models.yml"), "w", encoding="utf-8") as fh:
+            fh.write("providers:\n  fake:\n    baseUrl: http://127.0.0.1:%d/v1\n    apiKey: fake\n    api: openai-completions\n    models:\n      - id: fake-1\n        name: Fake\n        contextWindow: 128000\n        maxTokens: 4096\n        input: [text]\n" % model.server_address[1])
+        with open(os.path.join(agent, "config.yml"), "w", encoding="utf-8") as fh:
+            fh.write("setupVersion: 3\nstartup:\n  checkUpdate: false\n")
+        bot = os.path.join(base, "bot.sh")
+        with open(bot, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nexport HOME=%s OMP_BOT_NAME=Lloyd OMP_BOT_TINT=red\ncd \"$HOME\"\nexec %s -e %s --model fake/fake-1\n" % (os.path.join(base, "home"), OMP, os.path.join(ROOT, "omp/omp-bot.ts")))
+        os.chmod(bot, 0o755)
+        return bot
+
+    def assert_chat_mark(self, serve, state, moving):
+        sel = "[data-role='omp.bot.mark.live/Lloyd/" + state + "']"
+        self.assertTrue(self.wait_for(serve, sel), "the chat never showed its bot " + state)
+        marks = serve.ctl("dump", sel)
+        x, y, w, h = marks["elements"][0]["rect"]
+        left = max(x, 3)
+        rect = [left, y, x + w - left, h]
+        scale = marks["header"]["viewport"]["deviceScaleFactor"]
+        seen = set()
+        for ms in range(0, 8000, 1000) if moving else (0,):
+            serve.ctl("motion-at", str(ms))
+            shot = serve.ctl("shot", "chat-" + state + "-" + str(ms))
+            found = tiles(shot["png"], rect, scale)
+            self.assertEqual(len(found), 1, "the chat's " + state + " bot shows " + str(len(found)) + " sprite tiles at " + str(ms) + " ms " + str(found))
+            seen.add(tuple(map(tuple, ink_mask(shot["png"], rect, scale))))
+        serve.ctl("thaw")
+        if moving:
+            self.assertGreaterEqual(len(seen), 4, "the chat's " + state + " bot holds " + str(len(seen)) + " poses over 8 s")
+
+    @unittest.skipUnless(OMP, "omp is not on PATH")
+    def test_phone_chat_mark_shows_one_sprite_tile(self):
+        root = tempfile.mkdtemp(prefix="omp-phone-chat-")
+        model = FakeModel()
+        try:
+            fixtures = self.phone_fixtures(root)
+            for theme in ("light", "dark"):
+                with self.subTest(theme=theme):
+                    model.gate.clear()
+                    base = os.path.join(root, theme)
+                    serve = Serve(base, fixtures)
+                    try:
+                        for cmd in (("plugins", "fixtures"), ("size", "390", "844"), ("appearance", theme), ("rename", "Lloyd"), ("run", self.omp_bot(base, model))):
+                            serve.ctl(*cmd)
+                        self.assertTrue(self.wait_for(serve, "textarea.tv-input"), "omp never showed its composer")
+                        for cmd in (("phone", "on"), ("click", "textarea.tv-input"), ("type", '"hold on"'), ("key", "Enter")):
+                            serve.ctl(*cmd)
+                        self.assert_chat_mark(serve, "thinking", True)
+                        model.gate.set()
+                        self.assert_chat_mark(serve, "finished", False)
+                    finally:
+                        serve.close()
+        finally:
+            model.gate.set()
+            model.shutdown()
+            model.server_close()
+            shutil.rmtree(root, ignore_errors=True)
+
     def assert_moving_sprite(self, serve, sel, what):
         marks = serve.ctl("dump", sel)
         self.assertEqual(len(marks["elements"]), 1, what + " has no bot tile")
@@ -232,11 +349,7 @@ class PhoneMarkTest(unittest.TestCase):
     def test_working_phone_marks_move_as_one_sprite_tile(self):
         root = tempfile.mkdtemp(prefix="omp-phone-mark-")
         try:
-            made = self.make_phone_packages(os.path.join(root, "made"))
-            fixtures = os.path.join(root, "fixtures")
-            os.makedirs(fixtures)
-            for name, path in made.items():
-                os.symlink(path, os.path.join(fixtures, name))
+            fixtures = self.phone_fixtures(root)
             for theme in ("light", "dark"):
                 with self.subTest(theme=theme):
                     base = os.path.join(root, theme)
