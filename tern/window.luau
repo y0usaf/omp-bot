@@ -1610,7 +1610,7 @@ for _, event in ipairs({ "tab_created", "tab_closed", "pane_created", "pane_clos
 	end)
 end
 
-for _, event in ipairs({ "focus", "agent_state", "agent_finished", "command_started", "command_finished" }) do
+for _, event in ipairs({ "agent_state", "agent_finished", "command_started", "command_finished" }) do
 	tern.on(event, function(ev, cx: WindowCx)
 		mood_event(event, ev)
 		resync(cx)
