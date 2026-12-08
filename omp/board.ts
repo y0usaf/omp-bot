@@ -5,6 +5,7 @@ import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { jsx, type UiNode } from "@oh-my-pi/pi-tui";
+import { drawAvatar } from "./avatar.ts";
 import { ROSTER, STATE } from "./paths";
 
 const ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -371,19 +372,34 @@ function stub(mentions) {
 	].join("\n");
 }
 
-function renderMention(message) {
+const SAID_LINES = 6;
+
+function said(mention, open) {
+	const author = value(mention.author) || "a bot";
+	const body = value(mention.body).trim();
+	const long = body.split("\n").length > SAID_LINES || body.length > SAID_LINES * 90;
+	return jsx("row", {
+		role: `omp.bot.said/${author}`,
+		gap: "sm",
+		align: "start",
+		children: [
+			drawAvatar("live", author, false),
+			jsx("card", {
+				role: "omp.bot.said.card",
+				variant: "bare",
+				head: [{ t: author, s: "strong" }, { t: value(mention.topic), s: "muted" }],
+				collapsible: long,
+				collapsed: long && !open,
+				preview: long ? { lines: SAID_LINES } : undefined,
+				children: [jsx("md", { text: body || `_Not loaded: board_read id=${value(mention.id)} shows it._` })],
+			}),
+		],
+	});
+}
+
+function renderMention(message, options) {
 	const mentions = Array.isArray(message?.details?.mentions) ? message.details.mentions : [];
-	const head = mentions.length === 1 ? `Board mention from ${value(mentions[0]?.author) || "a bot"}` : `${mentions.length} board mentions`;
-	const body = mentions
-		.slice(0, 6)
-		.map(mention => `${value(mention.author)} · ${value(mention.topic)} · hop ${Number(mention.hop) || 0}${mention.chain_cap ? " · chain limit" : ""}`)
-		.join("\n");
-	return jsx("card", {
-		role: "omp.custom",
-		variant: "bare",
-		head: [{ t: head, s: "muted" }],
-		children: [jsx("md", { text: body })],
-	}) as UiNode;
+	return jsx("col", { role: "omp.bot.said", gap: "sm", children: mentions.map(mention => said(mention, options?.expanded === true)) }) as UiNode;
 }
 
 async function tick() {
@@ -395,11 +411,12 @@ async function tick() {
 		const answer = await call({ op: "wake", action: "pull", limit: 50 });
 		const mentions = Array.isArray(answer?.mentions) ? answer.mentions : [];
 		if (!answer.ok || mentions.length === 0) return;
+		const bodies = await Promise.all(mentions.map(mention => call({ op: "read", id: value(mention.id) }).then(answer => value(answer?.posts?.[0]?.body), () => "")));
 		if (!session.isIdle() || session.hasPendingMessages()) return;
 		fresh = mentions;
 		awaiting = Date.now();
 		unacked = mentions.map(mention => Number(mention.seq)).filter(seq => seq > 0);
-		pi.sendMessage({ customType: "board-mention", content: stub(mentions), display: true, attribution: "agent", details: { mentions } }, { triggerTurn: true });
+		pi.sendMessage({ customType: "board-mention", content: stub(mentions), display: true, attribution: "agent", details: { mentions: mentions.map((mention, at) => ({ ...mention, body: bodies[at] })) } }, { triggerTurn: true });
 	} catch {
 	} finally {
 		pulling = false;
@@ -603,7 +620,7 @@ let pi;
 export default function board(api) {
 	pi = api;
 	if (!token()) return;
-	pi.registerMessageRenderer?.("board-mention", message => renderMention(message));
+	pi.registerMessageRenderer?.("board-mention", renderMention);
 	pi.on("session_start", (_event, ctx) => {
 		if (ctx.agent?.name === "goldfish") return;
 		register(pi);

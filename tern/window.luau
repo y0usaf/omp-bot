@@ -268,6 +268,7 @@ local function bubble(root: string, bot: Bot): string
 	local chat = root .. ".tv:has(> .tv-dock > .sf-dock > .sf-col > [data-role='omp.bot.top/" .. bot.name .. "']) .sf-chat-reader"
 	local send = chat .. " [data-role='omp.composer.send']"
 	return chat .. " { --carly-out: " .. pair(c) .. "; --frost-you-ink: " .. on(c) .. "; }\n"
+		.. root .. "[data-role='omp.bot.said/" .. bot.name .. "'] { --said-ink: " .. pair(hue.text) .. "; }\n"
 		.. send .. " { background: " .. pair(hue.primary) .. " !important; color: " .. on(hue.primary) .. " !important; border-radius: 999px !important; }\n"
 		.. send .. " .kbd { background: transparent !important; border-color: transparent !important; box-shadow: none !important; color: inherit !important; }"
 end
