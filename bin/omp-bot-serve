@@ -15,6 +15,7 @@ dir=$state/bots/$name
 mkdir -p "$dir" "$run"
 chmod 700 "$run"
 : >"$run/$name.sock.served"
+: >"$dir/served"
 said=
 until flock -n "$dir/lock" true 2>/dev/null; do
 	[ -n "$said" ] || { echo "omp-bot-serve: $name is open in a terminal; serving it once that ends"; said=1; }

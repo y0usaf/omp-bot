@@ -3,6 +3,7 @@
 local ROOT = tern.plugin.dir .. "/.."
 local STATE = tern.getenv("OMP_BOT_STATE") or ((tern.getenv("XDG_STATE_HOME") or ((tern.getenv("HOME") or "") .. "/.local/state")) .. "/omp-bot")
 local ROSTER = STATE .. "/bots.json"
+local SERVED = (tern.getenv("XDG_RUNTIME_DIR") or "/tmp") .. "/omp-bot"
 local TINTS = { "purple", "teal", "orange", "pink", "blue", "green", "yellow", "red" }
 local TABS = tern.plugin.data .. "/../agent-tabs/kv.json"
 local AVATAR = tern.json.decode(tern.fs.read(tern.plugin.dir .. "/avatars.json"))
@@ -866,10 +867,16 @@ local function parked_pane(cx: WindowCx, name: string): number?
 	return nil
 end
 
+local function served(name: string): boolean
+	return tern.fs.exists(STATE .. "/bots/" .. name .. "/served") or tern.fs.exists(SERVED .. "/" .. name .. ".sock.served")
+end
+
 local function register(bots: { Bot })
 	local tabs = {}
 	for _, bot in ipairs(bots) do
-		tabs[bot.name] = { command = command(bot.name), owner = owner_file(bot.name) }
+		if not served(bot.name) then
+			tabs[bot.name] = { command = command(bot.name), owner = owner_file(bot.name) }
+		end
 	end
 	local text = tern.json.encode(tabs)
 	if text ~= registered then
