@@ -224,6 +224,31 @@ local function pair(p: { string }): string
 	return "light-dark(" .. p[1] .. ", " .. p[2] .. ")"
 end
 
+local function tint(bot: Bot): { string }?
+	if type(bot.tint) == "string" and bot.tint:match("^#%x%x%x%x%x%x$") then
+		return { bot.tint, bot.tint }
+	end
+	local hue = HUES[AVATAR.tints[bot.tint or ""] or ""]
+	return hue and hue.bubble
+end
+
+local function ink(hex: string): string
+	local l = 0
+	for i, w in ipairs({ 0.2126, 0.7152, 0.0722 }) do
+		local c = tonumber(hex:sub(2 * i, 2 * i + 1), 16) / 255
+		l += w * (if c <= 0.04045 then c / 12.92 else ((c + 0.055) / 1.055) ^ 2.4)
+	end
+	return if l > 0.3 then "#1c1c1e" else "#ffffff"
+end
+
+local function bubble(root: string, bot: Bot): string
+	local c = tint(bot)
+	if not c then
+		return ""
+	end
+	return root .. ".tv:has(> .tv-dock > .sf-dock > .sf-col > [data-role='omp.bot.top/" .. bot.name .. "']) .sf-chat-reader { --carly-out: " .. pair(c) .. "; --frost-you-ink: light-dark(" .. ink(c[1]) .. ", " .. ink(c[2]) .. "); }"
+end
+
 local function accent_vars(color: string?): string?
 	if not color then
 		return nil
@@ -351,6 +376,7 @@ local function show_avatars(bots: { Bot })
 		local still_sel, hero_sel, live_sel, top = bot_sels(bot.name)
 		local img = look_image(bot.name)
 		rules[#rules + 1] = ":root:not(#bot):not(#mk) " .. top .. " { content: " .. css_str(bot.name) .. "; }"
+		rules[#rules + 1] = bubble(":root:not(#bot):not(#mk) ", bot)
 		if img then
 			table.move(looked_marks(img, still_sel, hero_sel, live_sel), 1, 4, #rules + 1, rules)
 			rules[#rules + 1] = LOOKED .. top .. " { background-image: " .. img .. "; background-size: 40px 40px; background-position: 2px 50%; }"
@@ -711,6 +737,7 @@ local function show_remote(bots: { Bot })
 		local paint = " { background: %s 50%% 50%% / contain no-repeat !important; border: 0 !important; box-shadow: none !important; }"
 		rules[#rules + 1] = PHONE .. card .. " > * { visibility: hidden; }"
 		rules[#rules + 1] = PHONE .. top .. " { content: " .. css_str(bot.name) .. "; }"
+		rules[#rules + 1] = bubble(PHONE, bot)
 		local img = look_url(bot.name)
 		if img then
 			rules[#rules + 1] = PHONE .. card .. paint:format(img)

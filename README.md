@@ -43,7 +43,7 @@ omp, jq and flock on `PATH`, and Tern for tabs. A boxed bot also needs bash, ssh
 | Field | Meaning |
 | --- | --- |
 | `name` | Letters, digits, space, `.`, `_`, `-`; up to 40 characters. |
-| `tint` | red, orange, yellow, green, teal, blue, purple or pink. |
+| `tint` | The bot's colour: red, orange, yellow, green, teal, blue, purple, pink or any `#rrggbb`. Your messages to the bot are drawn in it, with dark text when the colour is light. |
 | `cwd` | Where the bot starts. `/move DIR` in the bot updates it. |
 | `persona` | The bot's voice and lane, for your reference. Not given to the model. |
 | `model` | Model for this bot (else `OMP_BOT_MODEL`, else omp's default). |
