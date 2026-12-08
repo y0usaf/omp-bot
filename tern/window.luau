@@ -7,7 +7,7 @@ local SERVED = (tern.getenv("XDG_RUNTIME_DIR") or "/tmp") .. "/omp-bot"
 local TINTS = { "purple", "teal", "orange", "pink", "blue", "green", "yellow", "red" }
 local TABS = tern.plugin.data .. "/../agent-tabs/kv.json"
 local AVATAR = tern.json.decode(tern.fs.read(tern.plugin.dir .. "/avatars.json"))
-local PARTS = { "shape", "color" }
+local PARTS = { "shape", "tint" }
 local LOOKS_PATH = (tern.getenv("XDG_CONFIG_HOME") or ((tern.getenv("HOME") or "") .. "/.config")) .. "/omp-bot/looks.json"
 local LOOK_ZOOM = "200.124%"
 local LOOK_EDGE = "drop-shadow(0.75px 0 0 rgba(30, 34, 43, 0.85)) drop-shadow(-0.75px 0 0 rgba(30, 34, 43, 0.85)) drop-shadow(0 0.75px 0 rgba(30, 34, 43, 0.85)) drop-shadow(0 -0.75px 0 rgba(30, 34, 43, 0.85))"
@@ -34,31 +34,43 @@ local function mix(text: string): number
 	return bit32.bxor(h, bit32.rshift(h, 16))
 end
 
-local function first_draw(seed: number): number
-	local t = (seed + 0x6d2b79f5) % 4294967296
-	local e = mul32(bit32.bxor(t, bit32.rshift(t, 15)), bit32.bor(t, 1))
-	e = bit32.bxor(e, (e + mul32(bit32.bxor(e, bit32.rshift(e, 7)), bit32.bor(e, 61))) % 4294967296)
-	return bit32.bxor(e, bit32.rshift(e, 14)) / 4294967296
+type Hue = { bubble: { string }, primary: { string }, hover: { string }, text: { string } }
+
+local HUES: { [string]: Hue } = {
+	red = { bubble = { "#c82532", "#cf2b35" }, primary = { "#e72e3b", "#cf2b35" }, hover = { "#c82532", "#f73643" }, text = { "#cd2834", "#ff6463" } },
+	orange = { bubble = { "#d2550a", "#cd5309" }, primary = { "#ee620d", "#cd5309" }, hover = { "#d2550a", "#f4650e" }, text = { "#c14c00", "#fe6600" } },
+	yellow = { bubble = { "#c2730b", "#c8770c" }, primary = { "#da830e", "#c8770c" }, hover = { "#c2730b", "#ea8c10" }, text = { "#aa6300", "#e28600" } },
+	green = { bubble = { "#0d9655", "#0e9f5a" }, primary = { "#10ab61", "#0e9f5a" }, hover = { "#0d9655", "#13bb6b" }, text = { "#00854a", "#00ba69" } },
+	cyan = { bubble = { "#0d9381", "#0e9886" }, primary = { "#10a693", "#0e9886" }, hover = { "#0d9381", "#12b39f" }, text = { "#008273", "#00b7a2" } },
+	blue = { bubble = { "#126fd4", "#116dd2" }, primary = { "#1680f3", "#116dd2" }, hover = { "#126fd4", "#1784fb" }, text = { "#0b6dd3", "#4d9bff" } },
+	violet = { bubble = { "#7442d1", "#7845d7" }, primary = { "#8351e4", "#7845d7" }, hover = { "#7442d1", "#8e59f8" }, text = { "#7547d0", "#a582ff" } },
+	magenta = { bubble = { "#c82779", "#cf297e" }, primary = { "#e52f8b", "#cf297e" }, hover = { "#c82779", "#f63397" }, text = { "#c62378", "#ff55a4" } },
+}
+
+local function tint(bot: Bot): Hue
+	local t = type(bot.tint) == "string" and bot.tint or ""
+	if t:match("^#%x%x%x%x%x%x$") then
+		local c = { t, t }
+		return { bubble = c, primary = c, hover = c, text = c }
+	end
+	if not AVATAR.tints[t] then
+		print("omp bots: " .. bot.name .. " has no colour " .. tostring(bot.tint) .. ", so it is drawn in " .. AVATAR.fallback.tint)
+		t = AVATAR.fallback.tint
+	end
+	return HUES[AVATAR.tints[t]]
 end
 
-local function look(bot: Bot): { shape: string, color: string }
+local function look(bot: Bot): { shape: string, ink: { light: string, dark: string } }
 	local own = type(bot.avatar) == "table" and bot.avatar or {}
 	local shape = own.shape
 	if shape ~= nil and not AVATAR.marks[shape] then
 		print("omp bots: " .. bot.name .. "'s avatar has no shape " .. tostring(shape))
 		shape = nil
 	end
-	local color = own.color
-	if color ~= nil and not AVATAR.inks[color] then
-		print("omp bots: " .. bot.name .. "'s avatar has no colour " .. tostring(color))
-		color = nil
-	end
-	if not color and AVATAR.identity == "tint" and bot.tint then
-		color = AVATAR.tints[bot.tint]
-	end
+	local c = tint(bot).bubble
 	return {
 		shape = shape or AVATAR.shapes[mix(bot.name) % #AVATAR.shapes + 1],
-		color = color or AVATAR.palette[math.floor(first_draw(fnv(bot.name)) * #AVATAR.palette) + 1],
+		ink = { light = c[1], dark = c[2] },
 	}
 end
 
@@ -166,19 +178,15 @@ local function still(mark: any, ink: string): string
 	return url("<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='" .. num(b[1]) .. " " .. num(b[2]) .. " " .. num(b[3]) .. " " .. num(b[4]) .. "'><g transform='scale(" .. num(1 / mark.q) .. ")'>" .. paths(mark.still.frame, ink) .. "</g></svg>")
 end
 
-local function inks(color: string): { light: string, dark: string }
-	return AVATAR.inks[color] or AVATAR.inks.gray
-end
-
 local function face(bot: Bot, theme: string): string
 	local got = look(bot)
-	return still(AVATAR.marks[got.shape], (inks(got.color) :: any)[theme])
+	return still(AVATAR.marks[got.shape], (got.ink :: any)[theme])
 end
 
 local function hero(bot: Bot, theme: string): string
 	local got = look(bot)
 	local mark = AVATAR.marks[got.shape]
-	return placed(mark.hero.frame, (inks(got.color) :: any)[theme], mark.hero.canvas, mark.q, 72)
+	return placed(mark.hero.frame, (got.ink :: any)[theme], mark.hero.canvas, mark.q, 72)
 end
 
 local function quote(s: string): string
@@ -202,34 +210,8 @@ local function owner_file(name: string): string
 	return STATE .. "/bots/" .. name .. "/owner"
 end
 
-local HUES: { [string]: { bubble: { string }, primary: { string }, hover: { string }, text: { string } } } = {
-	brown = { bubble = { "#86592e", "#8c5d31" }, primary = { "#9d6937", "#8c5d31" }, hover = { "#86592e", "#aa723d" }, text = { "#996b42", "#c59e7d" } },
-	red = { bubble = { "#c82532", "#cf2b35" }, primary = { "#e72e3b", "#cf2b35" }, hover = { "#c82532", "#f73643" }, text = { "#cd2834", "#ff6463" } },
-	orange = { bubble = { "#d2550a", "#cd5309" }, primary = { "#ee620d", "#cd5309" }, hover = { "#d2550a", "#f4650e" }, text = { "#c14c00", "#fe6600" } },
-	yellow = { bubble = { "#c2730b", "#c8770c" }, primary = { "#da830e", "#c8770c" }, hover = { "#c2730b", "#ea8c10" }, text = { "#aa6300", "#e28600" } },
-	green = { bubble = { "#0d9655", "#0e9f5a" }, primary = { "#10ab61", "#0e9f5a" }, hover = { "#0d9655", "#13bb6b" }, text = { "#00854a", "#00ba69" } },
-	cyan = { bubble = { "#0d9381", "#0e9886" }, primary = { "#10a693", "#0e9886" }, hover = { "#0d9381", "#12b39f" }, text = { "#008273", "#00b7a2" } },
-	blue = { bubble = { "#126fd4", "#116dd2" }, primary = { "#1680f3", "#116dd2" }, hover = { "#126fd4", "#1784fb" }, text = { "#0b6dd3", "#4d9bff" } },
-	violet = { bubble = { "#7442d1", "#7845d7" }, primary = { "#8351e4", "#7845d7" }, hover = { "#7442d1", "#8e59f8" }, text = { "#7547d0", "#a582ff" } },
-	magenta = { bubble = { "#c82779", "#cf297e" }, primary = { "#e52f8b", "#cf297e" }, hover = { "#c82779", "#f63397" }, text = { "#c62378", "#ff55a4" } },
-}
-local NEUTRAL = {
-	bubble = { "#1c1c1c", "#f5f5f52e" },
-	ink = { "#ffffff", "#f5f5f5" },
-	cta = { "#1c1c1c", "#f5f5f5" },
-	cta_ink = { "#fcfcfc", "#121212" },
-}
-
 local function pair(p: { string }): string
 	return "light-dark(" .. p[1] .. ", " .. p[2] .. ")"
-end
-
-local function tint(bot: Bot): { string }?
-	if type(bot.tint) == "string" and bot.tint:match("^#%x%x%x%x%x%x$") then
-		return { bot.tint, bot.tint }
-	end
-	local hue = HUES[AVATAR.tints[bot.tint or ""] or ""]
-	return hue and hue.bubble
 end
 
 local function ink(hex: string): string
@@ -241,35 +223,27 @@ local function ink(hex: string): string
 	return if l > 0.3 then "#1c1c1e" else "#ffffff"
 end
 
-local function bubble(root: string, bot: Bot): string
-	local c = tint(bot)
-	if not c then
-		return ""
-	end
-	return root .. ".tv:has(> .tv-dock > .sf-dock > .sf-col > [data-role='omp.bot.top/" .. bot.name .. "']) .sf-chat-reader { --carly-out: " .. pair(c) .. "; --frost-you-ink: light-dark(" .. ink(c[1]) .. ", " .. ink(c[2]) .. "); }"
+local function on(p: { string }): string
+	return "light-dark(" .. ink(p[1]) .. ", " .. ink(p[2]) .. ")"
 end
 
-local function accent_vars(color: string?): string?
-	if not color then
-		return nil
-	end
-	local hue = HUES[color]
-	if not hue then
-		return "--sand-fill-bubble-user: " .. pair(NEUTRAL.bubble)
-			.. "; --sand-transcript-bubble-user-text: " .. pair(NEUTRAL.ink)
-			.. "; --sand-prompt-cta-fill: " .. pair(NEUTRAL.cta)
-			.. "; --sand-prompt-cta-text: " .. pair(NEUTRAL.cta_ink) .. ";"
-	end
+local function bubble(root: string, bot: Bot): string
+	local c = tint(bot).bubble
+	return root .. ".tv:has(> .tv-dock > .sf-dock > .sf-col > [data-role='omp.bot.top/" .. bot.name .. "']) .sf-chat-reader { --carly-out: " .. pair(c) .. "; --frost-you-ink: " .. on(c) .. "; }"
+end
+
+local function accent_vars(hue: Hue): string
 	return "--sand-fill-bubble-user: " .. pair(hue.bubble)
-		.. "; --sand-transcript-bubble-user-text: light-dark(#ffffff, #f5f5f5)"
+		.. "; --sand-transcript-bubble-user-text: " .. on(hue.bubble)
 		.. "; --sand-accent: " .. pair(hue.bubble)
 		.. "; --sand-bg-accent-primary: " .. pair(hue.primary)
 		.. "; --sand-bg-accent-primary-hover: " .. pair(hue.hover)
 		.. "; --sand-text-accent-primary: " .. pair(hue.text)
 		.. "; --sand-prompt-cta-fill: " .. pair(hue.primary)
-		.. "; --sand-prompt-cta-text: light-dark(#ffffff, #f5f5f5)"
+		.. "; --sand-prompt-cta-text: " .. on(hue.primary)
 		.. "; --sand-focus: " .. pair(hue.bubble) .. ";"
 end
+
 local current: { Bot } = {}
 local faces = ""
 local EPOCH = tern.now()
@@ -357,17 +331,16 @@ end
 local function show_avatars(bots: { Bot })
 	local shapes: { [string]: boolean } = {}
 	local by_shape: { [string]: { string } } = {}
-	local fallback = AVATAR.inks[AVATAR.fallback.color]
 	local rules = {}
 	local default = default_image()
 	if default then
 		table.move(looked_marks(default, ":is([data-role^='omp.bot.mark.still/'], [data-role^='omp.bot.mark.event/'])", "[data-role^='omp.bot.mark.hero/']", "[data-role^='omp.bot.mark.live/']"), 1, 4, #rules + 1, rules)
 	else
 		rules[#rules + 1] = ":root:not(#bot):not(#mk) [data-role^='omp.bot.mark.live/']::before { background-image: url(\"marks/" .. AVATAR.fallback.shape .. "/rest.svgz\"); }"
-		local nobody = { name = "", avatar = AVATAR.fallback } :: any
+		local nobody = { name = "", tint = AVATAR.fallback.tint, avatar = AVATAR.fallback } :: any
 		for _, theme in ipairs({ "light", "dark" }) do
 			local root = theme == "dark" and ":root[data-theme='dark']:not(#bot):not(#mk) " or ":root:not(#bot):not(#mk) "
-			rules[#rules + 1] = root .. "[data-role^='omp.bot.mark.live/'] { --mk-ink: " .. (fallback :: any)[theme] .. "; }"
+			rules[#rules + 1] = root .. "[data-role^='omp.bot.mark.live/'] { --mk-ink: " .. (look(nobody).ink :: any)[theme] .. "; }"
 			rules[#rules + 1] = root .. ":is([data-role^='omp.bot.mark.still/'], [data-role^='omp.bot.mark.event/']) { background-image: " .. face(nobody, theme) .. "; }"
 			rules[#rules + 1] = root .. "[data-role^='omp.bot.mark.hero/']::before { background-image: " .. hero(nobody, theme) .. "; }"
 		end
@@ -392,7 +365,7 @@ local function show_avatars(bots: { Bot })
 				rules[#rules + 1] = own .. still_sel .. " { background-image: " .. face(bot, theme) .. "; }"
 				rules[#rules + 1] = own .. top .. " { background-image: " .. face(bot, theme) .. "; }"
 				rules[#rules + 1] = own .. hero_sel .. "::before { background-image: " .. hero(bot, theme) .. "; }"
-				rules[#rules + 1] = root .. live_sel .. " { --mk-ink: " .. (inks(got.color) :: any)[theme] .. "; }"
+				rules[#rules + 1] = root .. live_sel .. " { --mk-ink: " .. (got.ink :: any)[theme] .. "; }"
 			end
 		end
 	end
@@ -591,7 +564,7 @@ local function phone_marks(shape: string, group: { Bot }): string
 	for _, bot in ipairs(group) do
 		local card = phone_card(bot.name)
 		local _, _, live = bot_sels(bot.name)
-		local ink = inks(look(bot).color) :: any
+		local ink = look(bot).ink
 		cards[#cards + 1] = card
 		lives[#lives + 1] = live
 		rules[#rules + 1] = PHONE_MARKS .. card .. ", " .. PHONE_MARKS .. live .. " { --mk-ink: " .. ink.light .. "; }"
@@ -888,8 +861,8 @@ local function show_faces(cx: WindowCx?)
 				rules[#rules + 1] = LOOKED .. selector .. "::before { background-image: " .. img .. "; left: 0 !important; filter: var(--omp-look-edge, none) !important; }"
 			else
 				local got = look(bot)
-				rules[#rules + 1] = ":root:not(#bot) " .. selector .. " { --mk-ink: " .. inks(got.color).light .. "; }"
-				rules[#rules + 1] = ":root[data-theme='dark']:not(#bot) " .. selector .. " { --mk-ink: " .. inks(got.color).dark .. "; }"
+				rules[#rules + 1] = ":root:not(#bot) " .. selector .. " { --mk-ink: " .. got.ink.light .. "; }"
+				rules[#rules + 1] = ":root[data-theme='dark']:not(#bot) " .. selector .. " { --mk-ink: " .. got.ink.dark .. "; }"
 				rules[#rules + 1] = LOOKED .. selector .. "::before { background-image: url(\"marks/" .. got.shape .. "/rest.svgz\"); left: -1000px !important; filter: drop-shadow(1000px 0 0 var(--mk-ink, transparent)) !important; }"
 				local manifest = shape_manifest(got.shape)
 				local seg = manifest.segments.Working_A
@@ -901,9 +874,8 @@ local function show_faces(cx: WindowCx?)
 					rules[#rules + 1] = LOOKED .. working .. " { animation: " .. anim .. "; animation-play-state: running; }"
 					rules[#rules + 1] = ":root.sf-still:not(#bot):not(#mk):not(#mk3) " .. working .. " { animation: none; background-image: url(\"" .. (manifest.static.working or manifest.static.idle) .. "\"); }"
 				end
-				local vars = accent_vars(got.color)
-				if vars and not LOOKS then
-					rules[#rules + 1] = ":root:not(#bot) .tn-pane[data-pane='" .. pane.pane .. "'], :root:not(#bot) .tn-pane[data-pane='" .. pane.pane .. "'] .sf-chat-reader { " .. vars .. " }"
+				if not LOOKS then
+					rules[#rules + 1] = ":root:not(#bot) .tn-pane[data-pane='" .. pane.pane .. "'], :root:not(#bot) .tn-pane[data-pane='" .. pane.pane .. "'] .sf-chat-reader { " .. accent_vars(tint(bot)) .. " }"
 				end
 			end
 		end
@@ -1290,33 +1262,28 @@ local function save_avatar(name: string, own: { [string]: string }?)
 	end)
 end
 
-local KIND_NAMES: { [string]: string } = { shape = "shape", color = "colour" }
-
-local function colors(): { string }
-	local out = { "black" }
-	for _, name in ipairs(AVATAR.palette) do
-		out[#out + 1] = name
-	end
-	return out
-end
+local KIND_NAMES: { [string]: string } = { shape = "shape", tint = "colour" }
 
 local function pick_part(cx: WindowCx, bot: Bot, own: { [string]: string }, step: number)
 	local kind = PARTS[step]
-	local now = look({ name = bot.name, tint = bot.tint, avatar = own } :: any)
 	local items, faces = {}, {}
 	local function add(item: any, try: { [string]: string }?)
 		item.icon = "sparkle"
 		items[#items + 1] = item
-		faces[#faces + 1] = { name = bot.name, tint = bot.tint, avatar = try } :: any
+		faces[#faces + 1] = { name = bot.name, tint = try and try.tint or own.tint, avatar = try } :: any
 	end
 	if kind == "shape" then
-		add({ label = "From name", detail = "shape and colour picked from the name " .. bot.name, reset = true, current = bot.avatar == nil }, nil)
+		add({ label = "From name", detail = "shape picked from the name " .. bot.name, reset = true, current = bot.avatar == nil }, nil)
 		for _, name in ipairs(AVATAR.shapes) do
-			add({ label = name, value = name, current = now.shape == name }, { shape = name, color = now.color })
+			add({ label = name, value = name, current = own.shape == name }, { shape = name, tint = own.tint })
 		end
 	else
-		for _, name in ipairs(colors()) do
-			add({ label = name, detail = inks(name).light, value = name, current = now.color == name }, { shape = now.shape, color = name })
+		local tints = table.clone(TINTS)
+		if own.tint and not AVATAR.tints[own.tint] then
+			table.insert(tints, 1, own.tint)
+		end
+		for _, name in ipairs(tints) do
+			add({ label = name, detail = tint({ name = bot.name, tint = name } :: any).bubble[1], value = name, current = own.tint == name }, { shape = own.shape, tint = name })
 		end
 	end
 	local last = step == #PARTS
@@ -1354,7 +1321,7 @@ local function change_avatar(cx: WindowCx)
 	pick_faces(cx, { items = items, placeholder = "Change whose avatar?", icon = "sparkle", action = "next" }, bots):next(function(item, _, cx2)
 		tern.css("pick", "")
 		if item and cx2 then
-			pick_part(cx2, item.bot, look(item.bot), 1)
+			pick_part(cx2, item.bot, { shape = look(item.bot).shape, tint = item.bot.tint }, 1)
 		end
 	end)
 end
@@ -1413,3 +1380,14 @@ for _, event in ipairs({ "focus", "agent_state", "agent_finished", "command_star
 end
 
 tern.timer(0, resync)
+
+local function watch(cx: WindowCx?)
+	tern.timer(1000, watch)
+	local ok, bots = pcall(roster)
+	if ok and bots ~= current then
+		show(bots)
+		show_faces(cx)
+	end
+end
+
+tern.timer(1000, watch)

@@ -22,7 +22,7 @@ jq -e --arg n "$name" 'any(.[]; .name == $n)' "$state/bots.json" >/dev/null || {
 (
 	flock 9
 	tmp=$(mktemp "$state/bots.json.XXXXXX")
-	jq --arg n "$name" --argjson a "$avatar" 'map(if .name == $n then if $a == null then del(.avatar) else .avatar = $a end else . end)' "$state/bots.json" >"$tmp"
+	jq --arg n "$name" --argjson a "$avatar" 'map(if .name == $n then if $a == null then del(.avatar) else .tint = ($a.tint // .tint) | .avatar = ($a | del(.tint)) end else . end)' "$state/bots.json" >"$tmp"
 	chmod 644 "$tmp"
 	mv -f "$tmp" "$state/bots.json"
 ) 9>"$state/bots.lock"

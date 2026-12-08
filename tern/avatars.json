@@ -1,8 +1,7 @@
 {
-	"identity": "hash",
 	"fallback": {
 		"shape": "blob",
-		"color": "blue"
+		"tint": "blue"
 	},
 	"shapes": [
 		"blob",
@@ -14,64 +13,6 @@
 		"cloud",
 		"teardrop"
 	],
-	"palette": [
-		"brown",
-		"red",
-		"orange",
-		"yellow",
-		"green",
-		"cyan",
-		"blue",
-		"violet",
-		"magenta",
-		"gray"
-	],
-	"inks": {
-		"black": {
-			"light": "#000000",
-			"dark": "#ffffff"
-		},
-		"brown": {
-			"light": "#a06b39",
-			"dark": "#a16b39"
-		},
-		"red": {
-			"light": "#fb2b3e",
-			"dark": "#fc2c3e"
-		},
-		"orange": {
-			"light": "#fd690f",
-			"dark": "#f9670e"
-		},
-		"yellow": {
-			"light": "#f59312",
-			"dark": "#f69412"
-		},
-		"green": {
-			"light": "#14c16f",
-			"dark": "#14c370"
-		},
-		"cyan": {
-			"light": "#13b7a2",
-			"dark": "#13b8a3"
-		},
-		"blue": {
-			"light": "#1e86fc",
-			"dark": "#1884fc"
-		},
-		"violet": {
-			"light": "#8f59f9",
-			"dark": "#905afb"
-		},
-		"magenta": {
-			"light": "#f93498",
-			"dark": "#fb3499"
-		},
-		"gray": {
-			"light": "#959595",
-			"dark": "#777777"
-		}
-	},
 	"tints": {
 		"red": "red",
 		"orange": "orange",
