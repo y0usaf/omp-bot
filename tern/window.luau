@@ -412,7 +412,20 @@ local PLUGINS = (tern.getenv("TERN_CONFIG_DIR") or ((tern.getenv("XDG_CONFIG_HOM
 local REMOTE = tern.plugin.data .. "/remote"
 local REMOTE_TOML = 'schema = 1\nid = "omp-bot-remote"\nname = "omp bots remote"\nversion = "0.1.0"\ndescription = "Bot avatars for windows attached to this machine from a phone, written by omp-bot from bots.json."\nwindow = "window.luau"\nstyles = ["remote.css"]\n'
 local PHONE = ":root.tn-phone:not(#bot):not(#mk) "
+local PHONE_MARKS = ":root.tn-phone:not(#bot):not(#mk):not(#mk2) "
+local PHONE_MARKS_DARK = ":root.tn-phone[data-theme='dark']:not(#bot):not(#mk):not(#mk2) "
+local PHONE_STILL = ":root.tn-phone.sf-still:not(#bot):not(#mk):not(#mk2) "
+local REMOTE_MARK_TOML = 'schema = 1\nid = "omp-bot-remote-%s"\nname = "omp bots remote %s"\nversion = "0.1.0"\ndescription = "The %s bots\' moving marks for windows attached to this machine from a phone, written by omp-bot from bots.json."\nwindow = "window.luau"\nstyles = ["marks.css"]\n'
+local REMOTE_CAP = 256 * 1024
+-- A sprite frame is twice the glyph (manifest size 28 on a 56 pitch), so it spills half a tile past each edge of the phone's tile.
+local PHONE_TILE = 200
+-- The states a phone tile carries as data-st, and the clip each plays: Tern's 'waiting' is a bot that needs you, which
+-- desktop shows as blocked, settled into its closing loop. No data-st (idle) and 'bell' show the rest frame.
+local PHONE_LOOPS = { { st = "working", seg = "Working_A", still = "working" }, { st = "waiting", seg = "blocked:after", still = "blocked" } }
+local PHONE_POSES = { { st = "done", still = "finished" }, { st = "failed", still = "failed" } }
 local remote_css = ""
+local phone_images: { [string]: string } = {}
+local phone_clips: { [string]: any } = {}
 
 local function write_if(path: string, text: string)
 	if not (tern.fs.exists(path) and tern.fs.read(path) == text) then
@@ -426,11 +439,192 @@ local function look_url(name: string): string?
 	return n and image_urls[n :: number] or nil
 end
 
+local function phone_card(name: string): string
+	local row = "[aria-label^=" .. css_str(name .. ", ") .. "]"
+	return ":is(:is(.pw-row, .dw-tab, .dw-tcard)" .. row .. ", #tn-ph-top:has(.ph-head[title^=" .. css_str(name .. " · ") .. "]) .ph-menu) .tn-dk-c"
+end
+
+-- A phone fetches no files from this machine, so every sprite travels inside the sheet; Tern decodes gzipped SVG data URLs.
+local function phone_image(file: string): string
+	if not phone_images[file] then
+		phone_images[file] = 'url("data:image/svg+xml;base64,' .. tern.base64.encode(tern.fs.read(tern.plugin.dir .. "/" .. file)) .. '")'
+	end
+	return phone_images[file]
+end
+
+-- One clip of marks/<shape>.css restated for the phone: the sheet's em offsets become percentages of the tile,
+-- and its image and size move onto the rule, so the large data URL is written once rather than in every keyframe.
+local function phone_clip(shape: string, key: string): any
+	local id = shape .. "/" .. key
+	if phone_clips[id] == nil then
+		phone_clips[id] = false
+		local manifest = shape_manifest(shape)
+		local seg = manifest.segments[key]
+		local sheet = tern.fs.read(tern.plugin.dir .. "/marks/" .. shape .. ".css")
+		local body = seg and sheet:match("@keyframes " .. (seg.name:gsub("%-", "%%-")) .. "(%b{})")
+		local file = body and body:match('url%("([^"]+)"%)')
+		local cols, rows = (body or ""):match("background%-size:(%d+)em (%d+)em")
+		if not (file and cols and rows) or (body :: string):gsub('url%("' .. file:gsub("%p", "%%%0") .. '"%)', ""):find("url%(") then
+			print("omp bots: no phone clip " .. key .. " for " .. shape)
+			return nil
+		end
+		local across, down = tonumber(cols) :: number, tonumber(rows) :: number
+		local function pct(v: string, n: number): string
+			return n > 1 and (num(0 - (tonumber(v) :: number) * 100 / (n - 1)) .. "%") or "0%"
+		end
+		local frames = (body :: string)
+			:gsub('background%-image:url%("[^"]*"%);', "")
+			:gsub("background%-size:[^;]*;", "")
+			:gsub("background%-position:(%-?[%d.]+)em (%-?[%d.]+)em", function(x, y)
+				return "background-position:" .. pct(x, across) .. " " .. pct(y, down)
+			end)
+		local name = "omp-bot-remote-" .. shape .. "-" .. (seg.name:gsub("^mk%-" .. shape:gsub("%-", "%%-") .. "%-", ""))
+		phone_clips[id] = {
+			keyframes = "@keyframes " .. name .. frames,
+			image = phone_image(file),
+			size = num(across * 100) .. "% " .. num(down * 100) .. "%",
+			animation = name .. " " .. num(seg.frames / manifest.fps) .. "s linear infinite",
+		}
+	end
+	return phone_clips[id] or nil
+end
+
+local function phone_marks(shape: string, group: { Bot }): string
+	local manifest = shape_manifest(shape)
+	local cards = {}
+	local rules = {}
+	for _, bot in ipairs(group) do
+		local card = phone_card(bot.name)
+		local ink = inks(look(bot).color) :: any
+		cards[#cards + 1] = card
+		rules[#rules + 1] = PHONE_MARKS .. card .. " { --mk-ink: " .. ink.light .. "; }"
+		rules[#rules + 1] = PHONE_MARKS_DARK .. card .. " { --mk-ink: " .. ink.dark .. "; }"
+	end
+	local function each(root: string, tail: string): string
+		local out = {}
+		for _, card in ipairs(cards) do
+			out[#out + 1] = root .. card .. tail
+		end
+		return table.concat(out, ", ")
+	end
+	local function pose(file: string): string
+		return "animation: none; background-image: " .. phone_image(file) .. "; background-size: 100% 100%; background-position: 0 0;"
+	end
+	local edge = num((PHONE_TILE - 100) / 2)
+	rules[#rules + 1] = each(PHONE_MARKS, "") .. " { background: none !important; border: 0 !important; box-shadow: none !important; overflow: visible !important; }"
+	rules[#rules + 1] = each(PHONE_MARKS, " > *") .. ", " .. each(PHONE_MARKS, "::after") .. " { display: none !important; }"
+	rules[#rules + 1] = each(PHONE_MARKS, "::before")
+		.. " { content: '' !important; display: block !important; position: absolute !important; left: calc(-"
+		.. edge
+		.. "% - 1000px) !important; top: -"
+		.. edge
+		.. "% !important; width: "
+		.. PHONE_TILE
+		.. "% !important; height: "
+		.. PHONE_TILE
+		.. "% !important; margin: 0 !important; padding: 0 !important; border: 0 !important; border-radius: 0 !important; box-shadow: none !important; transform: none !important; background-color: transparent !important; background-repeat: no-repeat !important; filter: drop-shadow(1000px 0 0 var(--mk-ink, transparent)) !important; opacity: 1 !important; pointer-events: none; "
+		.. pose("marks/" .. shape .. "/rest.svgz")
+		.. " }"
+	for _, at in ipairs(PHONE_POSES) do
+		local file = manifest.static[at.still]
+		if file then
+			rules[#rules + 1] = each(PHONE_MARKS, "[data-st='" .. at.st .. "']::before") .. " { " .. pose(file) .. " }"
+		end
+	end
+	for _, loop in ipairs(PHONE_LOOPS) do
+		local clip = phone_clip(shape, loop.seg)
+		if clip then
+			local target = "[data-st='" .. loop.st .. "']::before"
+			local fixed = pose(manifest.static[loop.still] or manifest.static.idle)
+			rules[#rules + 1] = clip.keyframes
+			rules[#rules + 1] = each(PHONE_MARKS, target) .. " { background-image: " .. clip.image .. "; background-size: " .. clip.size .. "; animation: " .. clip.animation .. "; }"
+			rules[#rules + 1] = each(PHONE_STILL, target) .. ", " .. each(PHONE_MARKS .. ".sf-still ", target) .. " { " .. fixed .. " }"
+			rules[#rules + 1] = "@media (prefers-reduced-motion: reduce) { " .. each(PHONE_MARKS, target) .. " { " .. fixed .. " } }"
+		end
+	end
+	-- The drawer stays laid out (and its rows animating) while it is shut: hold its marks still until it opens.
+	rules[#rules + 1] = each(PHONE_MARKS .. "#tn-drawer:not(.tn-dw) ", "::before") .. " { animation-play-state: paused; }"
+	return table.concat(rules, "\n") .. "\n"
+end
+
+-- One styles-only package per shape in use, as each carries its clips inline and a package's styles stop at 256 KiB.
+-- Building a shape's sheet takes a few ms, so it runs one shape per timer, off the load hook's 50 ms budget, and
+-- the packages are written together at the end, so Tern's plugin watch reloads once for all of them.
+local marks_run = 0
+
+local function show_remote_marks(bots: { Bot })
+	local groups: { [string]: { Bot } } = {}
+	local shapes: { string } = {}
+	for _, bot in ipairs(bots) do
+		if not look_url(bot.name) then
+			local shape = look(bot).shape
+			if not groups[shape] then
+				groups[shape] = {}
+				shapes[#shapes + 1] = shape
+			end
+			table.insert(groups[shape], bot)
+		end
+	end
+	marks_run += 1
+	local run = marks_run
+	local texts: { string } = {}
+	local function write_all()
+		local kept: { [string]: boolean } = {}
+		for i, shape in ipairs(shapes) do
+			local text = texts[i]
+			if text then
+				local dir = REMOTE .. "-" .. shape
+				tern.fs.mkdir(dir)
+				write_if(dir .. "/window.luau", "")
+				write_if(dir .. "/plugin.toml", REMOTE_MARK_TOML:format(shape, shape, shape))
+				write_if(dir .. "/marks.css", text)
+				write_if(PLUGINS .. "/omp-bot-remote-" .. shape .. ".path", dir .. "\n")
+				kept[shape] = true
+			end
+		end
+		for _, entry in ipairs(tern.fs.list(PLUGINS)) do
+			local shape = entry:match("^omp%-bot%-remote%-(.+)%.path$")
+			if shape and not kept[shape] then
+				tern.fs.remove(PLUGINS .. "/" .. entry)
+				if tern.fs.exists(REMOTE .. "-" .. shape) then
+					tern.fs.remove(REMOTE .. "-" .. shape)
+				end
+			end
+		end
+	end
+	local function step(i: number)
+		if run ~= marks_run then
+			return
+		end
+		local ok, err = pcall(function()
+			local shape = shapes[i]
+			if not shape then
+				write_all()
+				return
+			end
+			local text = phone_marks(shape, groups[shape])
+			if #text > REMOTE_CAP then
+				print("omp bots: the phone's " .. shape .. " marks are over Tern's 256 KiB styles limit")
+			else
+				texts[i] = text
+			end
+			tern.timer(0, function()
+				step(i + 1)
+			end)
+		end)
+		if not ok then
+			print("omp bots: phone marks: " .. tostring(err))
+		end
+	end
+	tern.timer(0, function()
+		step(1)
+	end)
+end
+
 local function show_remote(bots: { Bot })
 	local rules = {}
 	for _, bot in ipairs(bots) do
-		local row = "[aria-label^=" .. css_str(bot.name .. ", ") .. "]"
-		local card = ":is(:is(.pw-row, .dw-tab, .dw-tcard)" .. row .. ", #tn-ph-top:has(.ph-head[title^=" .. css_str(bot.name .. " · ") .. "]) .ph-menu) .tn-dk-c"
+		local card = phone_card(bot.name)
 		local paint = " { background: %s 50%% 50%% / contain no-repeat !important; border: 0 !important; box-shadow: none !important; }"
 		rules[#rules + 1] = PHONE .. card .. " > * { visibility: hidden; }"
 		local img = look_url(bot.name)
@@ -451,6 +645,7 @@ local function show_remote(bots: { Bot })
 	write_if(REMOTE .. "/remote.css", text)
 	write_if(PLUGINS .. "/omp-bot-remote.path", REMOTE .. "\n")
 	remote_css = text
+	show_remote_marks(bots)
 end
 
 local function local_sets(cx: WindowCx): ({ [number]: boolean }?, { [number]: boolean }?)

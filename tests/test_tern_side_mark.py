@@ -57,7 +57,7 @@ def read_png(path):
     return width, height, bpp, rows
 
 
-def tiles(path, rect, scale):
+def ink_mask(path, rect, scale):
     _, _, bpp, rows = read_png(path)
     x, y, w, h = [round(v * scale) for v in rect]
 
@@ -67,7 +67,12 @@ def tiles(path, rect, scale):
 
     ring = [px(x - 3, j) for j in range(y, y + h)] + [px(x + w + 2, j) for j in range(y, y + h)]
     bg = tuple(sorted(c[k] for c in ring)[len(ring) // 2] for k in range(3))
-    ink = [[sum((a - b) ** 2 for a, b in zip(px(x + i, y + j), bg)) > 3600 for i in range(w)] for j in range(h)]
+    return [[sum((a - b) ** 2 for a, b in zip(px(x + i, y + j), bg)) > 3600 for i in range(w)] for j in range(h)]
+
+
+def tiles(path, rect, scale):
+    ink = ink_mask(path, rect, scale)
+    h, w = len(ink), len(ink[0])
     seen = set()
     sizes = []
     for j in range(h):
@@ -88,12 +93,26 @@ def tiles(path, rect, scale):
     return sorted((n for n in sizes if n >= MIN_TILE), reverse=True)
 
 
+def sprite_frame(tile):
+    x, y, w, h = tile
+    return [x - w / 2, y - h / 2, w * 2, h * 2]
+
+
+def outline_clear_of_status_dot(path, tile, scale):
+    frame = sprite_frame(tile)
+    ink = ink_mask(path, frame, scale)
+    x, y, w, h = tile
+    left, top = round((x + w / 4) * scale) - round(frame[0] * scale), round((y + h / 4) * scale) - round(frame[1] * scale)
+    size = round(w / 2 * scale)
+    return tuple(tuple(row[left:left + size]) for row in ink[top:top + size])
+
+
 class Serve:
-    def __init__(self, base):
+    def __init__(self, base, fixtures=ROOT):
         self.base = base
-        for sub in ("cfg", "state", "xdg/state", "xdg/cache", "xdg/data", "xdg/config", "tmp", "out", "fx/tern", "fx/plugins"):
+        for sub in ("cfg", "cfg/plugins", "state", "xdg/state", "xdg/cache", "xdg/data", "xdg/config", "tmp", "out", "fx/tern", "fx/plugins"):
             os.makedirs(os.path.join(base, sub), exist_ok=True)
-        os.symlink(ROOT, os.path.join(base, "fx/plugins/fixtures"))
+        os.symlink(fixtures, os.path.join(base, "fx/plugins/fixtures"))
         with open(os.path.join(base, "cfg/settings.json"), "w", encoding="utf-8") as fh:
             json.dump({"plugins_disabled": ["chime", "agent-tabs"], "tabs": "Vertical", "tabs_autohide": False, "layout": "Dock", "ui_font_size": 18, "font_size": 22}, fh)
         with open(os.path.join(base, "state/bots.json"), "w", encoding="utf-8") as fh:
@@ -175,6 +194,70 @@ class SideMarkTest(unittest.TestCase):
                 finally:
                     serve.close()
                     shutil.rmtree(base, ignore_errors=True)
+
+
+@unittest.skipUnless(TERN, "tern is not on PATH")
+class PhoneMarkTest(unittest.TestCase):
+    def make_phone_packages(self, base):
+        serve = Serve(base)
+        data = os.path.join(base, "cfg/plugin-data/omp-bot")
+        try:
+            for cmd in (("plugins", "fixtures"), ("size", "390", "844"), ("rename", "Lloyd"), ("run", serve.work)):
+                serve.ctl(*cmd)
+            for _ in range(40):
+                if any(name.startswith("omp-bot-remote-") for name in os.listdir(os.path.join(base, "cfg/plugins"))):
+                    break
+                serve.ctl("wait", "250")
+        finally:
+            serve.close()
+        self.assertTrue(os.path.isfile(os.path.join(data, "remote/remote.css")), "omp-bot wrote no phone styles")
+        return {name: os.path.join(data, name) for name in os.listdir(data) if name.startswith("remote")}
+
+    def assert_moving_sprite(self, serve, sel, what):
+        marks = serve.ctl("dump", sel)
+        self.assertEqual(len(marks["elements"]), 1, what + " has no bot tile")
+        tile = marks["elements"][0]["rect"]
+        rect = sprite_frame(tile)
+        scale = marks["header"]["viewport"]["deviceScaleFactor"]
+        seen = set()
+        for ms in range(0, 8000, 1000):
+            serve.ctl("motion-at", str(ms))
+            shot = serve.ctl("shot", "phone-" + str(ms))
+            found = tiles(shot["png"], rect, scale)
+            self.assertEqual(len(found), 1, what + " shows " + str(len(found)) + " sprite tiles at " + str(ms) + " ms " + str(found))
+            seen.add(outline_clear_of_status_dot(shot["png"], tile, scale))
+        serve.ctl("thaw")
+        self.assertGreaterEqual(len(seen), 4, what + " holds " + str(len(seen)) + " poses over 8 s while its bot works")
+
+    def test_working_phone_marks_move_as_one_sprite_tile(self):
+        root = tempfile.mkdtemp(prefix="omp-phone-mark-")
+        try:
+            made = self.make_phone_packages(os.path.join(root, "made"))
+            fixtures = os.path.join(root, "fixtures")
+            os.makedirs(fixtures)
+            for name, path in made.items():
+                os.symlink(path, os.path.join(fixtures, name))
+            for theme in ("light", "dark"):
+                with self.subTest(theme=theme):
+                    base = os.path.join(root, theme)
+                    serve = Serve(base, fixtures)
+                    try:
+                        for cmd in (("plugins", "fixtures"), ("size", "390", "844"), ("appearance", theme), ("rename", "Lloyd"), ("run", serve.work), ("wait", "1500"), ("phone", "on"), ("wait", "1000")):
+                            serve.ctl(*cmd)
+                        self.assertEqual(serve.ctl("dump", "html")["header"]["theme"], theme)
+                        self.assertTrue(serve.wait_for_sheet("plugin:local:omp-bot-remote:styles"), "the phone styles did not load")
+                        self.assert_moving_sprite(serve, "#tn-ph-top .ph-menu .tn-dk-c[data-st='working']", "the phone header's mark")
+                        serve.ctl("click", ".ph-menu")
+                        serve.ctl("wait", "900")
+                        self.assert_moving_sprite(serve, ".dw-tab[aria-label^='Lloyd, '] .tn-dk-c[data-st='working']", "the phone drawer row's mark")
+                        serve.ctl("click", ".ph-menu")
+                        serve.ctl("wait", "900")
+                        moving = [path for path in serve.ctl("stats")["animating"]["elements"] if "dw-tab" in path]
+                        self.assertEqual(moving, [], "the shut drawer's rows keep animating")
+                    finally:
+                        serve.close()
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
 
 
 if __name__ == "__main__":

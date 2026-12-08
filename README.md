@@ -28,6 +28,8 @@ In Tern, the `tern/` plugin adds **Bots: Open all**, **Bots: Open bot**, **Bots:
 
 A phone attached to this machine runs none of the plugin's Lua and only receives plugins' static `styles`, so the plugin also writes a styles-only package, `omp-bot-remote`, into its Tern data folder (`remote/plugin.toml`, `remote/remote.css`) and links it as `omp-bot-remote.path` in Tern's plugins folder. Its sheet gives each bot in `bots.json` its still avatar in the phone's tab switcher, side drawer (list and cards) and header, matched by the tab's name, and is rewritten only when the roster or `looks.json` changes it.
 
+The drawn marks move on the phone too. Tern's own tile carries the pane's state as `data-st`, so for each shape in use the plugin writes one more package, `omp-bot-remote-<shape>` (`remote-<shape>/marks.css`, linked as `omp-bot-remote-<shape>.path`), holding that shape's flipbooks as gzipped SVG data URLs, since a phone cannot fetch this machine's files, and kept to Tern's 256 KiB per package: `working` plays the working loop the desktop tab plays, `waiting` (a bot that needs you) the loop the blocked program settles into, `done` and `failed` their end poses, and an idle tile its rest frame. They hold still under `.sf-still`, and the drawer's marks pause while the drawer is shut. Building them takes a few milliseconds a shape, so it runs on timers after load rather than in it.
+
 To try prompts safely, set `OMP_BOT_NO_TOOLS=1` and a throwaway `OMP_BOT_STATE`. A separate state folder isolates memory, not access to the machine.
 
 ## Dependencies
