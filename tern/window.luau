@@ -1381,8 +1381,10 @@ end
 
 tern.timer(0, resync)
 
-local function watch(cx: WindowCx?)
-	tern.timer(1000, watch)
+local watcher: any = nil
+local unloading = false
+
+local function changed(_data: string, cx: WindowCx?)
 	local ok, bots = pcall(roster)
 	if ok and bots ~= current then
 		show(bots)
@@ -1390,4 +1392,30 @@ local function watch(cx: WindowCx?)
 	end
 end
 
-tern.timer(1000, watch)
+local function watch()
+	local ok, child = pcall(tern.process.spawn, { "sh", "-c", 'exec tail -n 1 -F --pid="$PPID" -- "$0"', ROSTER }, {
+		split = "chunks",
+		stdout = changed,
+		stderr = changed,
+		exit = function()
+			watcher = nil
+			if not unloading then
+				tern.timer(1000, watch)
+			end
+		end,
+	})
+	if ok then
+		watcher = child
+	else
+		print("omp bots: cannot watch " .. ROSTER .. ": " .. tostring(child))
+	end
+end
+
+watch()
+
+tern.on("unload", function()
+	unloading = true
+	if watcher then
+		watcher:kill()
+	end
+end)

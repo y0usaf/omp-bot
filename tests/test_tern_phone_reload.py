@@ -140,5 +140,30 @@ class PhonePackagesReloadTest(unittest.TestCase):
         self.assertEqual(self.on_disk(), disk, "a second load rewrote unchanged phone packages")
         self.assertEqual(len(self.reloads()), count, "the daemon reloaded its plugins though it already served the phone packages on disk")
 
+    def test_a_tint_change_reaches_the_phone_packages_within_two_seconds(self):
+        self.start_window()
+        self.wait_rewritten()
+        self.assert_daemon_serves_disk()
+        time.sleep(3)
+        tint = "#2a6f3b"
+        bots = os.path.join(self.base, "state/bots.json")
+        tmp = bots + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump([{"name": "Lloyd", "tint": tint, "cwd": "~"}], fh)
+        start = time.time()
+        os.replace(tmp, bots)
+        written = served = None
+        while time.time() - start < 10:
+            if written is None and any(tint in text for text, _ in self.on_disk().values()):
+                written = time.time() - start
+            if written is not None and any(tint in css for css in self.served().values()):
+                served = time.time() - start
+                break
+            time.sleep(0.05)
+        self.assertIsNotNone(written, "the phone packages never took the new tint")
+        self.assertLess(written, 2, "the phone packages took the new tint after %.1fs" % written)
+        self.assertIsNotNone(served, "the daemon never served the new tint")
+        self.assertLess(served, 2, "the daemon served the new tint after %.1fs" % served)
+
 if __name__ == "__main__":
     unittest.main()
