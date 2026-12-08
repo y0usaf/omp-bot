@@ -374,16 +374,23 @@ local function bot_sels(name: string): (string, string, string, string)
 		".tv-dock:has(> .sf-dock > .sf-col > [data-role='omp.bot.top/" .. name .. "']) ~ .tv-layer"
 end
 
+local DOCK_MARK = "> .sf-dock > .sf-col > [data-role^='omp.bot.chat.'] > "
+
 local function in_state(names: { string }, states: { string }): (string, string)
-	local who, what = {}, {}
+	local who, what, each = {}, {}, {}
 	for _, name in ipairs(names) do
 		who[#who + 1] = "[data-role^='omp.bot.mark.live/" .. name .. "/']"
 	end
 	for _, st in ipairs(states) do
 		what[#what + 1] = "[data-role$='/" .. st .. "']"
 	end
+	for _, w in ipairs(who) do
+		for _, s in ipairs(what) do
+			each[#each + 1] = DOCK_MARK .. w .. s
+		end
+	end
 	local mark = ":is(" .. table.concat(who, ", ") .. "):is(" .. table.concat(what, ", ") .. ")"
-	return mark .. "::before", ".tv-dock:has(" .. mark .. ") ~ .tv-layer::after"
+	return mark .. "::before", ".tv-dock:has(" .. table.concat(each, ", ") .. ") ~ .tv-layer::after"
 end
 
 local function show_avatars(bots: { Bot })
