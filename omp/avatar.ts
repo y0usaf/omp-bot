@@ -19,8 +19,8 @@ function roster(name: string) {
 }
 
 export function avatarOf(name: string, tint?: string): { tint: string } {
-	const shade = tint ?? roster(name).tint;
-	return { tint: TINTS.includes(shade) ? shade : TINTS[fnv(name) % TINTS.length] };
+	const shade = String(tint ?? roster(name).tint ?? "").toLowerCase();
+	return { tint: TINTS.includes(shade) || /^#[0-9a-f]{6}$/.test(shade) ? shade : TINTS[fnv(name) % TINTS.length] };
 }
 
 export type Kind = "live" | "still" | "hero" | "event";

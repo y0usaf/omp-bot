@@ -263,8 +263,13 @@ local function on(p: { string }): string
 end
 
 local function bubble(root: string, bot: Bot): string
-	local c = tint(bot).bubble
-	return root .. ".tv:has(> .tv-dock > .sf-dock > .sf-col > [data-role='omp.bot.top/" .. bot.name .. "']) .sf-chat-reader { --carly-out: " .. pair(c) .. "; --frost-you-ink: " .. on(c) .. "; }"
+	local hue = tint(bot)
+	local c = hue.bubble
+	local chat = root .. ".tv:has(> .tv-dock > .sf-dock > .sf-col > [data-role='omp.bot.top/" .. bot.name .. "']) .sf-chat-reader"
+	local send = chat .. " [data-role='omp.composer.send']"
+	return chat .. " { --carly-out: " .. pair(c) .. "; --frost-you-ink: " .. on(c) .. "; }\n"
+		.. send .. " { background: " .. pair(hue.primary) .. " !important; color: " .. on(hue.primary) .. " !important; border-radius: 999px !important; }\n"
+		.. send .. " .kbd { background: transparent !important; border-color: transparent !important; box-shadow: none !important; color: inherit !important; }"
 end
 
 local function accent_vars(hue: Hue): string
@@ -1392,7 +1397,28 @@ end
 
 local KIND_NAMES: { [string]: string } = { shape = "shape", tint = "colour", shading = "shading" }
 
-local function pick_part(cx: WindowCx, bot: Bot, own: { [string]: any }, step: number)
+local pick_part: (WindowCx, Bot, { [string]: any }, number) -> ()
+
+local function pick_hex(cx: WindowCx, bot: Bot, own: { [string]: any }, step: number, value: string)
+	cx:prompt({ value = value, placeholder = bot.name .. "'s colour, #rrggbb", icon = "sparkle", action = "next" }):next(function(text, _, cx2)
+		if not text or not cx2 then
+			return
+		end
+		local hex = text:lower():gsub("%s", "")
+		if not hex:match("^#") then
+			hex = "#" .. hex
+		end
+		if not hex:match("^#%x%x%x%x%x%x$") then
+			cx2:toast("error", text .. " is not a colour", "Type six hex digits, like #1e88e5")
+			pick_hex(cx2, bot, own, step, text)
+			return
+		end
+		own.tint = hex
+		pick_part(cx2, bot, own, step + 1)
+	end)
+end
+
+function pick_part(cx: WindowCx, bot: Bot, own: { [string]: any }, step: number)
 	local kind = PARTS[step]
 	local now = look({ name = bot.name, tint = own.tint, avatar = own } :: any)
 	local items, faces = {}, {}
@@ -1416,6 +1442,7 @@ local function pick_part(cx: WindowCx, bot: Bot, own: { [string]: any }, step: n
 		for _, name in ipairs(tints) do
 			add({ label = name, detail = tint({ name = bot.name, tint = name } :: any).bubble[1], value = name, current = own.tint == name }, name, { shape = own.shape, shading = own.shading })
 		end
+		add({ label = "Custom hex…", detail = "any #rrggbb", custom = true }, own.tint, { shape = own.shape, shading = own.shading })
 	else
 		add({ label = "flat", value = false, current = not now.shaded }, own.tint, { shape = own.shape, shading = false })
 		add({ label = "shaded", value = true, current = now.shaded }, own.tint, { shape = own.shape, shading = true })
@@ -1428,6 +1455,10 @@ local function pick_part(cx: WindowCx, bot: Bot, own: { [string]: any }, step: n
 		end
 		if item.reset then
 			save_avatar(bot.name, nil)
+			return
+		end
+		if item.custom then
+			pick_hex(cx2, bot, own, step, if own.tint and own.tint:match("^#%x%x%x%x%x%x$") then own.tint else "#")
 			return
 		end
 		own[kind] = item.value
