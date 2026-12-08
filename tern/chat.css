@@ -98,6 +98,9 @@
 	width: calc(100% - 32px);
 	padding-left: var(--tv-px);
 }
+:root:not(#bot):not(#mk) .sf-chat-reader.sf-dock > .sf-col:not([data-role]) > [data-role^='omp.bot.chat.'] > [data-role^='omp.bot.mark.live/'] {
+	margin-left: calc(var(--mk-overhang, 0px) - 14px);
+}
 .sf-chat-reader.sf-dock > .sf-col:not([data-role]):has(> [data-role^='omp.bot.chat.']) + [data-role='omp.hud.activity'] {
 	min-height: 28px;
 	margin-top: calc(-28px - var(--bot-gap));

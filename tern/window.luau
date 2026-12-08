@@ -424,6 +424,7 @@ local function show_avatars(bots: { Bot })
 			by_shape[got.shape] = by_shape[got.shape] or {}
 			table.insert(by_shape[got.shape], bot.name)
 			rules[#rules + 1] = ":root:not(#bot):not(#mk) " .. live_sel .. "::before, :root:not(#bot):not(#mk) " .. top .. "::after { background-image: url(\"marks/" .. got.shape .. "/rest.svgz\"); }"
+			rules[#rules + 1] = ":root:not(#bot):not(#mk) " .. live_sel .. " { --mk-overhang: " .. num(shape_manifest(got.shape).overhang or 0) .. "px; }"
 			for _, theme in ipairs({ "light", "dark" }) do
 				local root = theme == "dark" and ":root[data-theme='dark']:not(#bot):not(#mk) " or ":root:not(#bot):not(#mk) "
 				local own = theme == "dark" and ":root[data-theme='dark']:not(#bot):not(#mk):not(#mk3) " or ":root:not(#bot):not(#mk):not(#mk3) "
@@ -646,6 +647,7 @@ local function phone_marks(shape: string, group: { Bot }, bare: boolean?): strin
 		return each(root, "[data-st='" .. st .. "']::before") .. ", " .. root .. live .. ", " .. root .. pill
 	end
 	local edge = num((PHONE_TILE - 100) / 2)
+	rules[#rules + 1] = each(PHONE_MARKS, "", lives) .. " { --mk-overhang: " .. num(manifest.overhang or 0) .. "px; }"
 	rules[#rules + 1] = each(PHONE_MARKS, "") .. " { background: none !important; border: 0 !important; box-shadow: none !important; overflow: visible !important; }"
 	rules[#rules + 1] = each(PHONE_MARKS, " > *") .. ", " .. each(PHONE_MARKS, "::after") .. " { display: none !important; }"
 	rules[#rules + 1] = each(PHONE_MARKS, "::before")

@@ -1,0 +1,49 @@
+#!/usr/bin/env python3
+import gzip, json, os, re, sys
+import xml.etree.ElementTree as ET
+
+NS = "{http://www.w3.org/2000/svg}"
+HREF = ("href", "{http://www.w3.org/1999/xlink}href")
+
+
+def lefts(d):
+    out = []
+    for ring in re.findall(r"M([^Mz]*)", d):
+        n = [float(v) for v in re.findall(r"-?[\d.]+", ring)]
+        out.append(n[0] + min([0.0] + [sum(n[2:k + 1:2]) for k in range(2, len(n), 2)]))
+    return out
+
+
+def frames(path, pitch):
+    root = ET.fromstring(gzip.open(path).read())
+    defs = {e.get("id"): e for d in root.iter(NS + "defs") for e in d}
+    for cell in root:
+        if cell.tag == NS + "defs":
+            continue
+        tx, ty, k = map(float, re.match(r"translate\((\S+) (\S+)\) scale\((\S+)\)", cell.get("transform")).groups())
+        xs = []
+        for e in cell.iter():
+            ref = next((e.get(h) for h in HREF if e.get(h)), None)
+            for p in (defs[ref[1:]].iter(NS + "path") if ref else [e] if e.tag == NS + "path" else []):
+                xs += lefts(p.get("d"))
+        yield tx % pitch + k * min(xs), tx // pitch * pitch, ty // pitch * pitch, cell, defs
+
+
+def widest(marks, shape, pitch):
+    d = os.path.join(marks, shape)
+    sheets = [os.path.join(d, n) for n in sorted(os.listdir(d)) if n.endswith(".svgz") and not re.search(r"\.\d+\.svgz$", n)]
+    return min(((f[0], path) + f[1:] for path in sheets for f in frames(path, pitch)), key=lambda f: f[0])
+
+
+if __name__ == "__main__":
+    marks = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tern", "marks")
+    for name in sorted(os.listdir(marks)):
+        if not os.path.isdir(os.path.join(marks, name)):
+            continue
+        with open(os.path.join(marks, name + ".json")) as f:
+            manifest = json.load(f)
+        pitch, size = manifest["pitch"], manifest["size"]
+        manifest["overhang"] = round((pitch - size) / 2 - widest(marks, name, pitch)[0], 2)
+        with open(os.path.join(marks, name + ".json"), "w") as f:
+            f.write(json.dumps(manifest, separators=(",", ":")))
+        print(name, manifest["overhang"])
