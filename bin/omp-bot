@@ -49,7 +49,6 @@ if [ -z "${OMP_BOT_SERVED:-}" ] && { [ -S "$sock" ] || [ -e "$sock.served" ]; };
 				stty cols $((cols - 1)) </dev/tty
 				(sleep 0.5; stty cols "$cols" </dev/tty) &
 			fi
-			(sleep 1; ! pgrep -P $$ -x dtach >/dev/null || : >"$dir/restart") &
 			began=$(date +%s)
 			dtach -a "$sock" -E -z -r winch || failed=$?
 			case $failed in 126 | 127) break ;; esac

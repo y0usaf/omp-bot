@@ -11,19 +11,23 @@ from test_tern_side_mark import ROOT, TERN, Serve
 
 DTACH = shutil.which("dtach")
 BOT = "CU-Bot"
-FAKE = """import fcntl, signal, struct, sys, termios
+FAKE = """import fcntl, os, signal, struct, sys, termios, time
+name, pids, restart = sys.argv[1:4]
+with open(pids, "a") as fh:
+    fh.write(str(os.getpid()) + "\\n")
 last = None
 def draw(*_):
     global last
     now = struct.unpack("hhhh", fcntl.ioctl(1, termios.TIOCGWINSZ, bytes(8)))[:2]
     if now != last:
         last = now
-        sys.stdout.write("\\033[H\\033[2J" + sys.argv[1] + " is drawn\\r\\n")
+        sys.stdout.write("\\033[H\\033[2J" + name + " is drawn\\r\\n")
         sys.stdout.flush()
 signal.signal(signal.SIGWINCH, draw)
 draw()
-while True:
-    signal.pause()
+while not os.path.exists(restart):
+    time.sleep(0.1)
+os.remove(restart)
 """
 
 
@@ -44,14 +48,14 @@ def wrapped_root(base):
     tools = sorted({os.path.dirname(shutil.which(cmd)) for cmd in ("dtach", "pgrep", "jq", "flock", "stty", "sleep")})
     bot = os.path.join(root, "bin", "omp-bot")
     with open(bot, "w", encoding="utf-8") as fh:
-        fh.write("#!/bin/sh\nPATH=" + ":".join(tools) + ":$PATH exec " + os.path.join(ROOT, "bin", "omp-bot") + ' "$@"\n')
+        fh.write("#!/bin/sh\nPATH=" + ":".join(tools) + ":$PATH OMP_BOT_STATE=" + os.path.join(base, "state") + " XDG_CONFIG_HOME=" + os.path.join(base, "xdg/config") + " XDG_RUNTIME_DIR=" + os.path.join(base, "run") + " exec " + os.path.join(ROOT, "bin", "omp-bot") + ' "$@"\n')
     os.chmod(bot, 0o755)
     return root
 
 
 @unittest.skipUnless(TERN and DTACH, "tern or dtach is not on PATH")
 class ViewerRedrawTest(unittest.TestCase):
-    def test_served_bot_draws_in_a_viewer_typed_into_a_plain_tab(self):
+    def test_served_bot_draws_in_every_viewer_without_a_relaunch(self):
         base = tempfile.mkdtemp(prefix="omp-viewer-redraw-")
         run = os.path.join(base, "run")
         os.makedirs(os.path.join(run, "omp-bot"), mode=0o700)
@@ -59,32 +63,52 @@ class ViewerRedrawTest(unittest.TestCase):
         fake = os.path.join(base, "fake.py")
         with open(fake, "w", encoding="utf-8") as fh:
             fh.write(FAKE)
+        pids = os.path.join(base, "pids")
+        restart = os.path.join(base, "state/bots", BOT, "restart")
         sock = os.path.join(run, "omp-bot", BOT + ".sock")
         open(sock + ".served", "w").close()
-        bot = subprocess.Popen([DTACH, "-N", sock, "-E", "-z", sys.executable, fake, BOT], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        loop = 'while :; do "$0" "$@"; done'
+        bot = subprocess.Popen([DTACH, "-N", sock, "-E", "-z", "/bin/sh", "-c", loop, sys.executable, fake, BOT, pids, restart], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         serve = None
         drawn = '"' + BOT + ' is drawn"'
+
+        def started():
+            with open(pids, encoding="utf-8") as fh:
+                return fh.read().split()
+
+        def same_bot(viewer):
+            time.sleep(2.5)
+            self.assertEqual(started(), first, "the bot was relaunched when a viewer " + viewer + " attached")
         try:
             deadline = time.time() + 10
-            while not os.path.exists(sock):
+            while not (os.path.exists(sock) and os.path.exists(pids) and started()):
                 self.assertLess(time.time(), deadline, "the stand-in bot never served its socket")
                 time.sleep(0.1)
+            first = started()
+            self.assertEqual(len(first), 1)
             serve = Serve(base, fixtures=root, env={"XDG_RUNTIME_DIR": run})
             with open(os.path.join(base, "state/bots.json"), "w", encoding="utf-8") as fh:
                 fh.write('[{"name": "Lloyd", "tint": "red", "cwd": "~"}, {"name": "' + BOT + '", "tint": "yellow", "cwd": "~"}]')
             for cmd in (("plugins", "fixtures"), ("size", "1440", "900"), ("ready",), ("palette", "Bots: Open bot"), ("wait", "300"), ("key", "Enter"), ("wait", "300"), ("type", '"' + BOT + '"'), ("wait", "200"), ("key", "Enter"), ("wait", "1500"), ("expect", drawn)):
                 serve.ctl(*cmd)
+            same_bot("opened with Bots: Open bot")
             for cmd in (("close",), ("wait", "1000"), ("tab", "new"), ("ready",), ("run", '"' + os.path.join(root, "bin/omp-bot") + " " + BOT + '"')):
                 serve.ctl(*cmd)
             try:
                 serve.ctl("expect", drawn)
             except RuntimeError:
                 self.fail("a viewer typed into a plain tab the size of the last one stays blank")
+            same_bot("typed into a plain tab")
         finally:
             if serve:
                 serve.close()
             bot.kill()
             bot.wait()
+            for pid in started() if os.path.exists(pids) else ():
+                try:
+                    os.kill(int(pid), 9)
+                except ProcessLookupError:
+                    pass
             shutil.rmtree(base, ignore_errors=True)
 
 
