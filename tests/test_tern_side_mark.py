@@ -390,6 +390,7 @@ while :; do
 		case "$line" in
 		"mood "*) m=${line#mood }; printf '%%s\\n' "$m" >"$dir/mood.tmp"; mv -f "$dir/mood.tmp" "$dir/mood"; printf '\\033]1;%%s\\a' "$m" ;;
 		"tern "*) printf '\\033]7501;%%s\\a' "${line#tern }" ;;
+		bye) exit ;;
 		esac
 	done <"%(fifo)s"
 done
@@ -436,8 +437,21 @@ class Driven(Serve):
         time.sleep(0.2)
         self.ctl("wait", "50")
 
+    def close(self):
+        try:
+            fd = os.open(self.fifo, os.O_WRONLY | os.O_NONBLOCK)
+            os.write(fd, b"bye\n")
+            os.close(fd)
+        except OSError:
+            pass
+        super().close()
+
     def lloyd(self):
         return self.moods().get("Lloyd", {})
+
+    def shot(self, shot, then):
+        now = self.lloyd()
+        return now["mood"] == shot or (now["mood"] == then and now["at"] > now["since"])
 
     def pause(self, ms):
         time.sleep(ms / 1000)
@@ -532,17 +546,18 @@ class MoodTest(unittest.TestCase):
 
     def test_greeting_reaction_and_wake_come_from_their_events(self):
         serve = self.serve("light")
-        self.assertEqual(serve.lloyd()["mood"], "greet", "a bot's tab opening did not greet")
+        self.assertTrue(serve.shot("greet", "idle"), "a bot's tab opening did not greet")
         serve.pause(1000)
         serve.away_and_back()
         self.assertEqual(serve.lloyd()["mood"], "idle", "the greeting did not end")
         serve.say("mood thinking", "thinking")
-        self.assertEqual(serve.lloyd()["mood"], "react", "a new turn after idle did not react")
+        self.assertTrue(serve.shot("react", "thinking"), "a new turn after idle did not react")
         serve.pause(1000)
         serve.away_and_back()
         self.assertEqual(serve.lloyd()["mood"], "thinking", "the reaction did not hand over to thinking")
         serve.say("mood working", "working")
-        self.assertEqual(serve.lloyd()["mood"], "working", "a tool start mid-turn reacted again")
+        self.assertEqual(serve.lloyd()["base"], "working")
+        self.assertFalse(serve.shot("react", "working"), "a tool start mid-turn reacted again")
         serve.say("mood blocked", "blocked")
         self.assertEqual(serve.lloyd()["mood"], "blocked")
         serve.say("mood sleepy", "sleepy")
@@ -550,7 +565,8 @@ class MoodTest(unittest.TestCase):
         serve.say("mood idle", "idle")
         self.assertEqual(serve.lloyd()["mood"], "idle", "typing to a sleepy bot did not wake it")
         serve.say("mood blocked", "blocked")
-        self.assertEqual(serve.lloyd()["mood"], "blocked", "a bot that needs you reacted instead")
+        self.assertEqual(serve.lloyd()["base"], "blocked")
+        self.assertFalse(serve.shot("react", "blocked"), "a bot that needs you reacted instead")
 
     def test_idle_fidgets_by_name_and_holds_still_in_still_mode(self):
         serve = self.serve("light", roster=["Lloyd", "Robert"])
