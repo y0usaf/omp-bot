@@ -10,6 +10,8 @@ import unittest
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import live_guard
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TERN = os.environ.get("TERN_BIN") or shutil.which("tern")
 OMP = os.environ.get("OMP_BIN") or shutil.which("omp")
@@ -153,6 +155,7 @@ def serve_env(base):
         XDG_DATA_HOME=os.path.join(base, "xdg/data"),
         XDG_CONFIG_HOME=os.path.join(base, "xdg/config"),
         OMP_BOT_STATE=os.path.join(base, "state"),
+        XDG_RUNTIME_DIR=os.path.join(base, "run"),
         STENCIL_FIXTURE_ROOT=os.path.join(base, "fx/tern"),
         DBUS_SESSION_BUS_ADDRESS="disabled:",
         SHELL=shutil.which("sh") or "/bin/sh",
@@ -163,7 +166,7 @@ def serve_env(base):
 class Serve:
     def __init__(self, base, fixtures=ROOT, env=None):
         self.base = base
-        for sub in ("cfg", "cfg/plugins", "state", "xdg/state", "xdg/cache", "xdg/data", "xdg/config", "tmp", "out", "fx/tern", "fx/plugins"):
+        for sub in ("cfg", "cfg/plugins", "state", "run", "xdg/state", "xdg/cache", "xdg/data", "xdg/config", "tmp", "out", "fx/tern", "fx/plugins"):
             os.makedirs(os.path.join(base, sub), exist_ok=True)
         if not os.path.lexists(os.path.join(base, "fx/plugins/fixtures")):
             os.symlink(fixtures, os.path.join(base, "fx/plugins/fixtures"))
@@ -286,7 +289,7 @@ class PhoneMarkTest(unittest.TestCase):
             fh.write("setupVersion: 3\nstartup:\n  checkUpdate: false\n")
         bot = os.path.join(base, "bot.sh")
         with open(bot, "w", encoding="utf-8") as fh:
-            fh.write("#!/bin/sh\nexport HOME=%s OMP_BOT_NAME=Lloyd OMP_BOT_TINT=red\ncd \"$HOME\"\nexec %s -e %s --model fake/fake-1\n" % (os.path.join(base, "home"), OMP, os.path.join(ROOT, "omp/omp-bot.ts")))
+            fh.write("#!/bin/sh\nexport HOME=%s OMP_BOT_STATE=%s XDG_RUNTIME_DIR=%s OMP_BOT_NAME=Lloyd OMP_BOT_TINT=red\ncd \"$HOME\"\nexec %s -e %s --model fake/fake-1\n" % (os.path.join(base, "home"), os.path.join(base, "state"), os.path.join(base, "run"), OMP, os.path.join(ROOT, "omp/omp-bot.ts")))
         os.chmod(bot, 0o755)
         return bot
 

@@ -77,13 +77,14 @@ def omp_bot(base, model, board):
     home = os.path.join(base, "home")
     agent = os.path.join(home, ".omp/agent")
     os.makedirs(agent, exist_ok=True)
+    os.makedirs(os.path.join(home, "run"), exist_ok=True)
     with open(os.path.join(agent, "models.yml"), "w", encoding="utf-8") as fh:
         fh.write("providers:\n  fake:\n    baseUrl: http://127.0.0.1:%d/v1\n    apiKey: fake\n    api: openai-completions\n    models:\n      - id: fake-1\n        name: Fake\n        contextWindow: 128000\n        maxTokens: 4096\n        input: [text]\n" % model.server_address[1])
     with open(os.path.join(agent, "config.yml"), "w", encoding="utf-8") as fh:
         fh.write("setupVersion: 3\nstartup:\n  checkUpdate: false\n")
     bot = os.path.join(base, "bot.sh")
     with open(bot, "w", encoding="utf-8") as fh:
-        fh.write("#!/bin/sh\nexport HOME=%s XDG_DATA_HOME=%s/.local/share XDG_STATE_HOME=%s/.local/state XDG_CONFIG_HOME=%s/.config XDG_CACHE_HOME=%s/.cache OMP_BOT_NAME=Lloyd OMP_BOT_TINT=teal OMP_BOARD_TOKEN=%s OMP_BOARD_SOCK=%s\ncd \"$HOME\"\nexec %s -e %s -e %s --model fake/fake-1\n" % (home, home, home, home, home, board.tokens["Lloyd"], board.sock, OMP, os.path.join(ROOT, "omp/omp-bot.ts"), os.path.join(ROOT, "omp/board.ts")))
+        fh.write("#!/bin/sh\nexport HOME=%s XDG_DATA_HOME=%s/.local/share XDG_STATE_HOME=%s/.local/state XDG_CONFIG_HOME=%s/.config XDG_CACHE_HOME=%s/.cache XDG_RUNTIME_DIR=%s/run OMP_BOT_NAME=Lloyd OMP_BOT_TINT=teal OMP_BOARD_TOKEN=%s OMP_BOARD_SOCK=%s\ncd \"$HOME\"\nexec %s -e %s -e %s --model fake/fake-1\n" % (home, home, home, home, home, home, board.tokens["Lloyd"], board.sock, OMP, os.path.join(ROOT, "omp/omp-bot.ts"), os.path.join(ROOT, "omp/board.ts")))
     os.chmod(bot, 0o755)
     return bot
 

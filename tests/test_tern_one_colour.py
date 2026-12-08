@@ -61,7 +61,7 @@ def omp_bot(base, model, name, tint):
         fh.write("setupVersion: 3\nstartup:\n  checkUpdate: false\n")
     bot = os.path.join(base, "bot.sh")
     with open(bot, "w", encoding="utf-8") as fh:
-        fh.write("#!/bin/sh\nexport HOME=%s OMP_BOT_NAME=%s OMP_BOT_TINT='%s'\ncd \"$HOME\"\nexec %s -e %s --model fake/fake-1\n" % (os.path.join(base, "home"), name, tint, OMP, os.path.join(ROOT, "omp/omp-bot.ts")))
+        fh.write("#!/bin/sh\nexport HOME=%s OMP_BOT_STATE=%s XDG_RUNTIME_DIR=%s OMP_BOT_NAME=%s OMP_BOT_TINT='%s'\ncd \"$HOME\"\nexec %s -e %s --model fake/fake-1\n" % (os.path.join(base, "home"), os.path.join(base, "state"), os.path.join(base, "run"), name, tint, OMP, os.path.join(ROOT, "omp/omp-bot.ts")))
     os.chmod(bot, 0o755)
     return bot
 

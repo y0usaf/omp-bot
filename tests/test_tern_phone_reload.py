@@ -20,7 +20,7 @@ class PhonePackagesReloadTest(unittest.TestCase):
     def setUp(self):
         self.base = tempfile.mkdtemp(prefix="omp-bot-reload-")
         self.env = serve_env(self.base)
-        for sub in ("cfg/plugins", "state", "xdg/state", "xdg/cache", "xdg/data", "xdg/config", "tmp"):
+        for sub in ("cfg/plugins", "state", "run", "xdg/state", "xdg/cache", "xdg/data", "xdg/config", "tmp"):
             os.makedirs(os.path.join(self.base, sub), exist_ok=True)
         self.data = os.path.join(self.base, "cfg/plugin-data/omp-bot")
         for pkg, sub, css in PACKAGES:

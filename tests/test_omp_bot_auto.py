@@ -9,6 +9,8 @@ import time
 import unittest
 from datetime import datetime, timezone
 
+import live_guard
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.environ.get("OMP_BOT_AUTO_BIN") or os.path.join(ROOT, "bin", "omp-bot-auto")
 CMD_PREFIX = [BIN] if os.environ.get("OMP_BOT_AUTO_BIN") else [sys.executable, BIN]

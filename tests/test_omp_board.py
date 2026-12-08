@@ -11,6 +11,8 @@ import tempfile
 import time
 import unittest
 
+import live_guard
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DAEMON = os.environ.get("OMP_BOARD_DAEMON") or os.path.join(ROOT, "bin", "omp-boardd")
 CMD_PREFIX = [DAEMON] if os.environ.get("OMP_BOARD_DAEMON") else [sys.executable, DAEMON]
