@@ -285,6 +285,8 @@ local function accent_vars(hue: Hue): string
 end
 
 local current: { Bot } = {}
+local drawn: { Bot } = {}
+local drawn_shading: boolean? = nil
 local faces = ""
 local EPOCH = tern.now()
 local phase = 0
@@ -923,7 +925,7 @@ local function show_faces(cx: WindowCx?, full: boolean?)
 	local local_sessions, local_panes = local_sets(cx)
 	clear_tints(cx, local_sessions, local_panes)
 	local by_name: { [string]: Bot } = {}
-	for _, bot in ipairs(current) do
+	for _, bot in ipairs(drawn) do
 		by_name[bot.name] = bot
 	end
 	local owner: { [number]: Bot } = {}
@@ -936,7 +938,7 @@ local function show_faces(cx: WindowCx?, full: boolean?)
 		end
 	end
 	local pane_owner: { [number]: Bot } = {}
-	for _, bot in ipairs(current) do
+	for _, bot in ipairs(drawn) do
 		local path = owner_file(bot.name)
 		if tern.fs.exists(path) then
 			local id = tonumber((tern.fs.read(path):match("^%s*(%d+)")))
@@ -1106,10 +1108,32 @@ local function register(bots: { Bot })
 	end
 end
 
+local function shading_all(): boolean?
+	local ok, value = pcall(tern.kv.get, "shading")
+	return if ok and type(value) == "boolean" then value else nil
+end
+
+local function forced(bots: { Bot }, shading: boolean?): { Bot }
+	if shading == nil then
+		return bots
+	end
+	local out = {}
+	for i, bot in ipairs(bots) do
+		local own = type(bot.avatar) == "table" and table.clone(bot.avatar) or {}
+		own.shading = shading
+		local copy = table.clone(bot :: any)
+		copy.avatar = own
+		out[i] = copy
+	end
+	return out
+end
+
 local function show(bots: { Bot })
 	current = bots
-	show_avatars(bots)
-	local ok, err = pcall(show_remote, bots)
+	drawn_shading = shading_all()
+	drawn = forced(bots, drawn_shading)
+	show_avatars(drawn)
+	local ok, err = pcall(show_remote, drawn)
 	if not ok then
 		print("omp bots: remote avatars: " .. tostring(err))
 	end
@@ -1501,6 +1525,31 @@ tern.command({ id = "open_all", title = "Bots: Open all", icon = "sparkle", run 
 tern.command({ id = "stage", title = "Bots: Stage demo", available = function()
 	return false
 end, run = stage })
+
+local function shade_all(cx: WindowCx)
+	local now = shading_all()
+	cx:pick({
+		items = {
+			{ label = "On", detail = "every bot shaded", icon = "sparkle", value = true, current = now == true },
+			{ label = "Off", detail = "every bot flat", icon = "sparkle", value = false, current = now == false },
+			{ label = "Each bot's own", detail = "the shading set in Bots: Change avatar", icon = "sparkle", current = now == nil },
+		},
+		placeholder = "Shading for all bots",
+		icon = "sparkle",
+		action = "set",
+	}):next(function(item, _, cx2)
+		if not item then
+			return
+		end
+		tern.kv.set("shading", item.value)
+		show(roster())
+		show_faces(cx2)
+	end)
+end
+
+tern.command({ id = "shading", title = "Bots: Shading for all", icon = "sparkle", available = function()
+	return default_image() == nil
+end, run = shade_all })
 inbox.init({ state = STATE, focus_bot = focus_bot })
 
 local legacy = tern.kv.get("open")
@@ -1567,14 +1616,14 @@ local unloading = false
 
 local function changed(_data: string, cx: WindowCx?)
 	local ok, bots = pcall(roster)
-	if ok and bots ~= current then
+	if ok and (bots ~= current or shading_all() ~= drawn_shading) then
 		show(bots)
 		show_faces(cx)
 	end
 end
 
 local function watch()
-	local ok, child = pcall(tern.process.spawn, { "sh", "-c", 'exec tail -n 1 -F --pid="$PPID" -- "$0"', ROSTER }, {
+	local ok, child = pcall(tern.process.spawn, { "sh", "-c", 'exec tail -n 1 -F --pid="$PPID" -- "$0" "$1"', ROSTER, tern.plugin.data .. "/kv.json" }, {
 		split = "chunks",
 		stdout = changed,
 		stderr = changed,
