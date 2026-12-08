@@ -629,6 +629,7 @@ end
 -- the packages are written together at the end. The daemon that serves them to phones does not watch these files,
 -- so once they are on disk it is asked what it serves, and its plugins are reloaded when that differs.
 local marks_run = 0
+local marks_built: { [string]: string | false } = {}
 
 local function show_remote_marks(bots: { Bot })
 	local groups: { [string]: { Bot } } = {}
@@ -646,7 +647,17 @@ local function show_remote_marks(bots: { Bot })
 	marks_run += 1
 	local run = marks_run
 	local texts: { string } = {}
+	local built: { [string]: string | false } = {}
+	local function key(shape: string): string
+		local parts = { shape }
+		for _, bot in ipairs(groups[shape]) do
+			local ink = look(bot).ink
+			parts[#parts + 1] = bot.name .. " " .. ink.light .. " " .. ink.dark
+		end
+		return table.concat(parts, "\n")
+	end
 	local function write_all()
+		marks_built = built
 		local kept: { [string]: boolean } = {}
 		local want: { [string]: string } = { ["omp-bot-remote"] = remote_css }
 		for i, shape in ipairs(shapes) do
@@ -678,6 +689,12 @@ local function show_remote_marks(bots: { Bot })
 			return
 		end
 		local ok, err = pcall(function()
+			while shapes[i] and marks_built[key(shapes[i])] ~= nil do
+				local k = key(shapes[i])
+				built[k] = marks_built[k]
+				texts[i] = marks_built[k] or nil
+				i += 1
+			end
 			local shape = shapes[i]
 			if not shape then
 				write_all()
@@ -686,8 +703,10 @@ local function show_remote_marks(bots: { Bot })
 			local text = phone_marks(shape, groups[shape])
 			if #text > REMOTE_CAP then
 				print("omp bots: the phone's " .. shape .. " marks are over Tern's 256 KiB styles limit")
+				built[key(shape)] = false
 			else
 				texts[i] = text
+				built[key(shape)] = text
 			end
 			tern.timer(0, function()
 				step(i + 1)
