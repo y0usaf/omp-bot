@@ -294,8 +294,9 @@ class PhoneMarkTest(unittest.TestCase):
         self.assertTrue(self.wait_for(serve, sel), "the chat never showed its bot " + state)
         marks = serve.ctl("dump", sel)
         x, y, w, h = marks["elements"][0]["rect"]
+        composer = serve.ctl("dump", "[data-role^='omp.editor']")["elements"][0]["rect"][1]
         left = max(x, 3)
-        rect = [left, y, x + w - left, h]
+        rect = [left, y, x + w - left, min(h, composer - 1 - y)]
         scale = marks["header"]["viewport"]["deviceScaleFactor"]
         seen = set()
         for ms in range(0, 8000, 1000) if moving else (0,):

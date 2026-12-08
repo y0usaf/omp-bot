@@ -62,13 +62,26 @@
 .tv:has(> .tv-dock > .sf-dock > .sf-col > [data-role^='omp.bot.top/']) > .tv-grid .sf-chat-reader.sf-main {
 	padding-top: 60px;
 }
+.tv-dock:has(> .sf-dock > .sf-col > [data-role^='omp.bot.chat.']) > .sf-chat-reader.sf-dock {
+	--bot-gap: max(7px, 1vh);
+	padding-top: 0;
+}
 .sf-chat-reader.sf-dock > .sf-col:not([data-role]) > [data-role^='omp.bot.chat.'] {
 	gap: 10px;
 	max-width: var(--rd-measure);
-	margin: 0 0 14px;
+	margin: 0 0 calc(var(--bot-gap) - 4px);
 	padding: 0;
 	font-family: var(--sans);
 }
 :root.tn-phone .sf-chat-reader.sf-dock > .sf-col:not([data-role]) > [data-role^='omp.bot.chat.'] {
 	padding-left: var(--tv-px);
+}
+.sf-chat-reader.sf-dock > .sf-col:not([data-role]):has(> [data-role^='omp.bot.chat.']) + [data-role='omp.hud.activity'] {
+	min-height: 28px;
+	margin-top: calc(-28px - var(--bot-gap));
+	margin-bottom: calc(var(--bot-gap) - 4px);
+	pointer-events: none;
+}
+.sf-chat-reader.sf-dock > .sf-col:not([data-role]):has(> [data-role^='omp.bot.chat.']) + [data-role='omp.hud.activity'] > * {
+	pointer-events: auto;
 }
