@@ -10,8 +10,7 @@
 	border-radius: 0;
 	box-shadow: none;
 }
-:root:not(#bot):not(#mk) [data-role^='omp.bot.mark.live/']::before,
-:root:not(#bot):not(#mk) [data-role^='omp.bot.mark.live/']::after {
+:root:not(#bot):not(#mk) [data-role^='omp.bot.mark.live/']::before {
 	content: '' !important;
 	display: block;
 	position: absolute !important;
