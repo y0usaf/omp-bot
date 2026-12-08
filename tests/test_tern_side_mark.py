@@ -182,10 +182,14 @@ class Serve:
         self.env = serve_env(base)
         self.env.update(env or {})
         self.log = open(os.path.join(base, "tern.log"), "w", encoding="utf-8")
-        self.proc = subprocess.Popen([TERN, "serve", "--control", self.sock, "--out", os.path.join(base, "out")], env=self.env, stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True)
+        self.proc = subprocess.Popen([TERN, "serve", "--control", self.sock, "--out", os.path.join(base, "out")], cwd="/", env=self.env, stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True)
         deadline = time.time() + 20
         while not os.path.exists(self.sock):
             if time.time() > deadline or self.proc.poll() is not None:
+                if self.proc.poll() is None:
+                    os.killpg(self.proc.pid, 9)
+                    self.proc.wait()
+                self.log.close()
                 raise RuntimeError("tern serve did not start")
             time.sleep(0.1)
 
@@ -405,10 +409,17 @@ BODIES = ("streaming", "working", "blocked", "failed", "finished", "sleepy")
 class Driven(Serve):
     def __init__(self, base, theme, extra=(), roster=None, still=False, size=("420", "320", "1")):
         super().__init__(base, env={"OMP_BOT_STILL": "1"} if still else None)
+        self.fifo = os.path.join(base, "drive.fifo")
+        try:
+            self.drive(base, theme, extra, roster, size)
+        except BaseException:
+            self.close()
+            raise
+
+    def drive(self, base, theme, extra, roster, size):
         if roster:
             with open(os.path.join(base, "state/bots.json"), "w", encoding="utf-8") as fh:
                 json.dump([{"name": name, "tint": "red", "cwd": "~"} for name in roster], fh)
-        self.fifo = os.path.join(base, "drive.fifo")
         os.mkfifo(self.fifo)
         self.script = os.path.join(base, "drive.sh")
         with open(self.script, "w", encoding="utf-8") as fh:
@@ -492,6 +503,21 @@ class MoodTest(unittest.TestCase):
         serve = Driven(base, theme, **kw)
         self.addCleanup(serve.close)
         return serve
+
+    def test_a_setup_that_fails_stops_its_tern(self):
+        base = tempfile.mkdtemp(prefix="omp-mood-")
+        self.addCleanup(shutil.rmtree, base, True)
+        with self.assertRaises(RuntimeError):
+            Driven(base, "light", extra=(("no-such-command",),))
+        left = []
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                with open("/proc/%s/cmdline" % pid, "rb") as fh:
+                    if base.encode() in fh.read():
+                        left.append(pid)
+            except OSError:
+                pass
+        self.assertEqual(left, [], "a Driven whose setup failed left its tern serve running")
 
     def test_each_mood_enters_and_leaves_from_its_event(self):
         for theme in ("light", "dark"):
