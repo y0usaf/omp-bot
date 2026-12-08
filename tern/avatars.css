@@ -45,6 +45,10 @@
 	content: '';
 	display: block;
 	position: absolute;
+	left: -20px;
+	top: -20px;
+	width: 112px;
+	height: 112px;
 	background-repeat: no-repeat;
 	background-size: auto;
 	background-position: 0 0;
@@ -64,12 +68,6 @@
 	min-width: 72px;
 	min-height: 72px;
 	cursor: default;
-}
-:root:not(#bot):not(#mk) [data-role^='omp.bot.mark.hero/']::before {
-	left: -20px;
-	top: -20px;
-	width: 112px;
-	height: 112px;
 }
 :root:not(#bot):not(#mk) [data-role^='omp.bot.mark.still/'] {
 	width: 24px;
