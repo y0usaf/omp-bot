@@ -8,9 +8,11 @@ import tempfile
 import threading
 import time
 import unittest
+from http.server import ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_tern_side_mark import ROOT, TERN, Serve, read_png
+import test_tern_side_mark as side
+from test_tern_side_mark import OMP, ROOT, TERN, FakeModelHandler, Serve, read_png
 
 SHAPES = sorted(name[: -len(".json")] for name in os.listdir(os.path.join(ROOT, "tern", "marks")) if name.endswith(".json"))
 STATES = ("idle", "thinking", "streaming", "working", "searching", "writing", "waiting", "sending", "blocked", "finished", "failed", "poke-spin", "poke-bounce", "poke-nod", "settle")
@@ -187,6 +189,16 @@ class Driven(Serve):
         super().close()
 
 
+class CutShort(FakeModelHandler):
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        said = json.dumps([m.get("content") for m in req.get("messages", []) if m.get("role") == "user"][-1:])
+        short = "composer-prediction" not in said
+        chunks = [({"role": "assistant", "content": "Here is a long" if short else "NO_PREDICTION"}, None), ({}, "length" if short else "stop")]
+        body = "".join("data: " + json.dumps({"id": "c1", "object": "chat.completion.chunk", "created": 0, "model": "fake-1", "choices": [{"index": 0, "delta": delta, "finish_reason": end}]}) + "\n\n" for delta, end in chunks)
+        self.send("text/event-stream", (body + "data: [DONE]\n\n").encode())
+
+
 def roster():
     tints = ("red", "orange", "yellow", "green", "teal", "blue", "purple", "pink")
     return [{"name": "Mk-" + shape, "tint": tints[i % len(tints)], "cwd": "~", "avatar": {"shape": shape, "shading": i % 2 == 0}} for i, shape in enumerate(SHAPES)]
@@ -270,6 +282,35 @@ class MarkTransitionTest(unittest.TestCase):
         self.assertFalse(swaps, "%d state changes swap instead of easing: %s" % (len(swaps), "; ".join(swaps[:24])))
         still = [name for name, n in moved.items() if n < len(STATES)]
         self.assertEqual(still, [], "marks that never show their new state")
+
+    @unittest.skipUnless(OMP, "omp is not on PATH")
+    def test_a_failed_turn_settles_to_idle_with_the_sidebar(self):
+        base = tempfile.mkdtemp(prefix="omp-mark-settle-")
+        self.addCleanup(shutil.rmtree, base, True)
+        model = ThreadingHTTPServer(("127.0.0.1", 0), CutShort)
+        threading.Thread(target=model.serve_forever, daemon=True).start()
+        self.addCleanup(model.shutdown)
+        serve = Driven(base)
+        self.addCleanup(serve.close)
+        bot = side.PhoneMarkTest().omp_bot(base, model)
+        for cmd in (("plugins", "fixtures"), ("size", "1440", "900", "1"), ("layout", "dock"), ("rename", "Lloyd"), ("run", bot)):
+            serve.ctl(*cmd)
+        deadline = time.time() + 60
+        while not serve.ctl("dump", "textarea.tv-input")["elements"]:
+            self.assertLess(time.time(), deadline, "the bot never showed its composer")
+            time.sleep(0.25)
+        for cmd in (("click", "textarea.tv-input"), ("type", '"hello there"'), ("key", "Enter")):
+            serve.ctl(*cmd)
+        mark = "[data-role^='omp.bot.mark.live/Lloyd/'][data-role$='/%s']"
+        deadline = time.time() + 60
+        while not serve.ctl("dump", mark % "failed")["elements"]:
+            self.assertLess(time.time(), deadline, "the bot never showed its failed turn")
+            time.sleep(0.05)
+        failed = time.time()
+        while not serve.ctl("dump", mark % "idle")["elements"]:
+            self.assertLess(time.time() - failed, 11, "the bot under the chat and its pill still show the failed turn 11 s on, though the sidebar settled at 8 s")
+            time.sleep(0.05)
+        self.assertGreater(time.time() - failed, 6, "the failed turn settled before its 8 s")
 
     def phone_packages(self, base):
         serve = Driven(base, ROOT)

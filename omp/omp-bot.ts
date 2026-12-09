@@ -401,6 +401,7 @@ class Bot {
 		const want = this.liveState();
 		const now = Date.now();
 		const shown = this.shown;
+		if (want === "finished" || want === "failed") this.after("settled", Math.max(0, SETTLE_MS - (now - this.moodAt)) + 50, () => this.render());
 		if (!shown.state || STILL || !this.clock) {
 			shown.state = want;
 			shown.at = now;
