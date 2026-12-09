@@ -40,6 +40,7 @@ if [ -z "${OMP_BOT_SERVED:-}" ] && { [ -S "$sock" ] || [ -e "$sock.served" ]; };
 	waited=0
 	cd "$dir"
 	tern=${TERN_PANE:-${TERN_WINDOW_PANE:-}}
+	[ -n "$tern" ] || [ "${TERM_PROGRAM:-}" != tern ] || tern=1
 	[ -z "$tern" ] || printf '\033]7;file://%s%s\033\\' "$(uname -n)" "$dir"
 	while [ "$waited" -lt 30 ]; do
 		if [ -S "$sock" ]; then
@@ -49,6 +50,7 @@ if [ -z "${OMP_BOT_SERVED:-}" ] && { [ -S "$sock" ] || [ -e "$sock.served" ]; };
 				stty cols $((cols - 1)) </dev/tty
 				(sleep 0.5; stty cols "$cols" </dev/tty) &
 			fi
+			[ -z "$tern" ] || (sleep 1; ! pgrep -P $$ -x dtach >/dev/null || : >"$dir/restart") &
 			began=$(date +%s)
 			failed=0
 			dtach -a "$sock" -E -z -r winch || failed=$?
