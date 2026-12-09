@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import subprocess
@@ -110,6 +111,66 @@ class ViewerRedrawTest(unittest.TestCase):
                 except ProcessLookupError:
                     pass
             shutil.rmtree(base, ignore_errors=True)
+
+
+    def test_short_attach_restarts_the_retry_window(self):
+        with tempfile.TemporaryDirectory(prefix="omp-reattach-") as base:
+            run = os.path.join(base, "run")
+            sockets = os.path.join(run, "omp-bot")
+            os.makedirs(sockets, mode=0o700)
+            root = wrapped_root(base)
+            sock = os.path.join(sockets, BOT + ".sock")
+            open(sock + ".served", "w").close()
+            serve = Serve(base, fixtures=root, env={"XDG_RUNTIME_DIR": run, "HOME": base})
+            masters, children = [], []
+
+            def start(label, duration):
+                pidfile = os.path.join(base, label + ".pid")
+                children.append(pidfile)
+                fake = (
+                    "import os, sys, time\n"
+                    "open(sys.argv[1], 'w').write(str(os.getpid()))\n"
+                    "while not os.get_terminal_size(1).columns: time.sleep(0.05)\n"
+                    "print(sys.argv[2], flush=True)\n"
+                    "time.sleep(float(sys.argv[3]))\n"
+                )
+                proc = subprocess.Popen(
+                    [DTACH, "-N", sock, "-E", "-z", sys.executable, "-c", fake, pidfile, label, duration],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, start_new_session=True,
+                )
+                masters.append(proc)
+                return proc
+
+            try:
+                with open(os.path.join(base, "state/bots.json"), "w", encoding="utf-8") as fh:
+                    json.dump([{"name": BOT, "tint": "yellow", "cwd": "~", "memory": "none"}], fh)
+                viewer = os.path.join(root, "bin/omp-bot")
+                serve.ctl("ready")
+                serve.ctl("run", f'"OMP_BIN=/bin/false {viewer} {BOT}"')
+                time.sleep(25)
+                # Connect near the end of the first window, then immediately lose the service.
+                first = start("first-attach", "0.2")
+                self.assertEqual(first.wait(timeout=5), 0, "the first master did not serve an actual viewer")
+                time.sleep(8)
+                start("reattached", "100")
+                serve.ctl("wait", "2500")
+                try:
+                    serve.ctl("expect", '"reattached"')
+                except RuntimeError:
+                    self.fail("a successful short attach did not start a fresh retry window")
+            finally:
+                serve.close()
+                for proc in masters:
+                    if proc.poll() is None:
+                        proc.kill()
+                    proc.wait()
+                for pidfile in children:
+                    try:
+                        with open(pidfile, encoding="utf-8") as fh:
+                            os.kill(int(fh.read()), 9)
+                    except (FileNotFoundError, ProcessLookupError):
+                        pass
 
 
 if __name__ == "__main__":
