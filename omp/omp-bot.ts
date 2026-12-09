@@ -778,6 +778,14 @@ export default function ompBot(pi: ExtensionAPI) {
 	let unregisterHook: (() => void) | undefined;
 
 	pi.setLabel("Bot mode");
+	let unregisterPresenter: (() => void) | undefined =
+		typeof pi.registerTranscriptPresenter === "function"
+			? pi.registerTranscriptPresenter(block => {
+					if (!state.on) return undefined;
+					if (block.type === "toolCall" && block.toolName !== "ask") return { compact: {} };
+					return undefined;
+				})
+			: undefined;
 
 	const replies = new WeakMap<UiNode, ReplyEntry>();
 	const wrapped = new WeakMap<UiNode, { entry: WrappedEntry; questions?: readonly AskedQuestion[] }>();
@@ -1046,6 +1054,8 @@ export default function ompBot(pi: ExtensionAPI) {
 		unlisten = undefined;
 		unregisterHook?.();
 		unregisterHook = undefined;
+		unregisterPresenter?.();
+		unregisterPresenter = undefined;
 	});
 
 	pi.registerCommand("bot", {

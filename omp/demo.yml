@@ -1,3 +1,5 @@
 advisor:
   enabled: false
 personality: none
+extensionRenderers:
+  transcriptPresenters: true
