@@ -120,7 +120,7 @@ class PhoneComposerTest(unittest.TestCase):
             self.assertTrue(phone.wait_for(serve, "textarea.tv-input"), "the phone never showed the bot's chat")
             for cmd in (("rename", "Lloyd"), ("click", "textarea.tv-input"), ("type", '"hello there, please answer"'), ("key", "Enter")):
                 serve.ctl(*cmd)
-            self.assertTrue(phone.wait_for(serve, "[data-role='omp.bot.mark.live/Lloyd/finished']"), "the phone never finished the bot's turn")
+            self.assertTrue(phone.wait_for(serve, "[data-role^='omp.bot.mark.live/Lloyd/'][data-role$='/finished']"), "the phone never finished the bot's turn")
             self.assertTrue(phone.wait_for(serve, ROLES["cost"]), "the composer never showed the session cost")
             serve.ctl("wait", "1500")
             sheets = [s["name"] for s in serve.ctl("css")["sheets"]]

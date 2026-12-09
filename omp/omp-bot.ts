@@ -74,6 +74,8 @@ const MARK_STATE: Record<string, string> = {
 	error: "thinking",
 };
 const SETTLE_MS = 8000;
+const MORPH_MS = 200;
+const PHONE_LOOKS: Record<string, string> = { thinking: "working", streaming: "working", working: "working", searching: "working", writing: "working", waiting: "working", sending: "working", blocked: "blocked", finished: "finished", failed: "failed", "poke-spin": "poke", "poke-bounce": "poke", "poke-nod": "poke" };
 const MOOD_FILE = process.env.OMP_BOT_NAME && process.env.TERN_PANE ? join(STATE, "bots", process.env.OMP_BOT_NAME, "mood") : undefined;
 const POKES = ["spin", "bounce", "nod"];
 const POKE_MS = 1000;
@@ -271,6 +273,10 @@ class Clock {
 	}
 }
 
+function phoneLook(state: string): string {
+	return PHONE_LOOKS[state] ?? "rest";
+}
+
 function pick<T>(list: readonly T[], seed: number): T {
 	return list[Math.abs(seed) % list.length];
 }
@@ -320,6 +326,7 @@ class Bot {
 	awake: [string, string, number?];
 	timers: Record<string, unknown>;
 	published = "";
+	shown = { state: "", layer: "a", prev: "", phone: "c", phonePrev: "", at: 0 };
 	tick = signal(0);
 
 	constructor() {
@@ -388,6 +395,33 @@ class Bot {
 		if (this.pokeState) return this.pokeState;
 		if (!this.active && (this.mood === "drowsy" || this.mood === "sleep")) return "settle";
 		return this.cheer ?? this.markState();
+	}
+
+	liveRole() {
+		const want = this.liveState();
+		const now = Date.now();
+		const shown = this.shown;
+		if (!shown.state || STILL || !this.clock) {
+			shown.state = want;
+			shown.at = now;
+		} else if (want !== shown.state) {
+			const wait = shown.at + MORPH_MS - now;
+			if (wait <= 0) {
+				if (phoneLook(want) !== phoneLook(shown.state)) {
+					shown.phonePrev = phoneLook(shown.state);
+					shown.phone = shown.phone === "c" ? "d" : "c";
+				} else shown.phonePrev = "";
+				shown.prev = shown.state;
+				shown.state = want;
+				shown.layer = shown.layer === "a" ? "b" : "a";
+				shown.at = now;
+				this.after("morph", MORPH_MS, () => this.render());
+			} else this.after("morph", wait, () => this.render());
+		} else if (shown.prev && now - shown.at >= MORPH_MS) {
+			shown.prev = "";
+			shown.phonePrev = "";
+		}
+		return `${shown.layer}${shown.prev ? `.${shown.prev}` : ""}/${shown.phone}${shown.phonePrev ? `:${shown.phonePrev}` : ""}/${shown.state}`;
 	}
 
 	cheerUp(state: string) {
@@ -497,7 +531,7 @@ function buildStatusNode(bot: Bot): UiNode {
 			},
 			children: () => {
 				bot.tick();
-				return [drawAvatar("live", bot.id(), true, bot.liveState()) as UiNode, jsx("text", { text: "\u00a0", wrap: "none" }) as UiNode];
+				return [drawAvatar("live", bot.id(), true, bot.liveRole()) as UiNode, jsx("text", { text: "\u00a0", wrap: "none" }) as UiNode];
 			},
 		}) as UiNode,
 	);

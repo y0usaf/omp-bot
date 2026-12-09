@@ -71,7 +71,7 @@ class Host:
         self.until(state)
 
     def until(self, state):
-        if not side.PhoneMarkTest().wait_for(self.serve, "[data-role='omp.bot.mark.live/Lloyd/" + state + "']"):
+        if not side.PhoneMarkTest().wait_for(self.serve, "[data-role^='omp.bot.mark.live/Lloyd/'][data-role$='/" + state + "']"):
             raise RuntimeError("the bot under the chat never showed " + state)
         self.ctl("wait", "1000")
 
@@ -86,7 +86,7 @@ class Host:
     def frame_ink(self, image, shot):
         sheet = os.path.join(self.base, "frame.css")
         with open(sheet, "w", encoding="utf-8") as fh:
-            fh.write(":root:not(#a):not(#b):not(#c):not(#d):not(#e) " + MARK + "::before { animation: none !important; background-image: " + image + " !important; background-size: 100% 100% !important; background-position: 0 0 !important; }\n")
+            fh.write(":root:not(#a):not(#b):not(#c):not(#d):not(#e) " + MARK + "::before, :root:not(#a):not(#b):not(#c):not(#d):not(#e) " + MARK + "::after { animation: none !important; background-image: " + image + " !important; background-size: 100% 100% !important; background-position: 0 0 !important; }\n")
         self.ctl("css", "zframe", sheet)
         self.ctl("wait", "500")
         return self.ink(shot)

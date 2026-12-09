@@ -10,7 +10,8 @@
 	border-radius: 0;
 	box-shadow: none;
 }
-:root:not(#bot):not(#mk) [data-role^='omp.bot.mark.live/']::before {
+:root:not(#bot):not(#mk) [data-role^='omp.bot.mark.live/']::before,
+:root:not(#bot):not(#mk) [data-role^='omp.bot.mark.live/']::after {
 	content: '' !important;
 	display: block;
 	position: absolute !important;
@@ -31,14 +32,49 @@
 	outline: none !important;
 	box-shadow: none !important;
 	filter: drop-shadow(1000px 0 0 var(--mk-ink, transparent)) !important;
-	opacity: 1 !important;
+	opacity: 1;
 	pointer-events: none;
 	transform: none !important;
 	scale: none !important;
 	z-index: auto !important;
 }
 :root:not(#bot):not(#mk) [data-role^='omp.bot.mark.live/']::after {
-	display: none;
+	opacity: 0;
+}
+@keyframes omp-bot-in {
+	from { opacity: 0; }
+	to { opacity: 1; }
+}
+@keyframes omp-bot-out {
+	from { opacity: 1; }
+	to { opacity: 0; }
+}
+:root:not(#bot):not(#mk):not(#mk2) [data-role^='omp.bot.mark.live/']::before,
+:root:not(#bot):not(#mk):not(#mk2) [data-role^='omp.bot.mark.live/']:is([data-role*='/b/'], [data-role*='/b.'])::after {
+	animation: var(--mk-now, none);
+	opacity: 1;
+}
+:root:not(#bot):not(#mk):not(#mk2) [data-role^='omp.bot.mark.live/'][data-role*='/a.']::before,
+:root:not(#bot):not(#mk):not(#mk2) [data-role^='omp.bot.mark.live/'][data-role*='/b.']::after {
+	animation: var(--mk-now, none), omp-bot-in 0.2s ease-in-out both;
+}
+:root:not(#bot):not(#mk):not(#mk2) [data-role^='omp.bot.mark.live/'][data-role*='/b.']::before,
+:root:not(#bot):not(#mk):not(#mk2) [data-role^='omp.bot.mark.live/'][data-role*='/a.']::after {
+	animation: var(--mk-was, none), omp-bot-out 0.2s ease-in-out both;
+	opacity: 0;
+}
+:root:not(#bot):not(#mk):not(#mk2) [data-role^='omp.bot.mark.live/'][data-role*='/b/']::before {
+	animation: none;
+	opacity: 0;
+}
+:root.sf-still:not(#bot):not(#mk) [data-role^='omp.bot.mark.live/']::after,
+:root:not(#bot):not(#mk) .sf-still [data-role^='omp.bot.mark.live/']::after {
+	display: none !important;
+}
+@media (prefers-reduced-motion: reduce) {
+	:root:not(#bot):not(#mk) [data-role^='omp.bot.mark.live/']::after {
+		display: none !important;
+	}
 }
 :root:not(#bot):not(#mk) [data-role^='omp.bot.mark.hero/']::before {
 	content: '';

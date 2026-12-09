@@ -311,6 +311,7 @@ local avatars_css = ""
 local keyframes: { [string]: boolean } = {}
 local manifests: { [string]: any } = {}
 local MARK_STATES = {
+	"idle",
 	"working",
 	"streaming",
 	"thinking",
@@ -348,6 +349,9 @@ local function state_anim(manifest: any, st: string): string?
 	elseif st == "streaming" then
 		intro = { "rest>Streaming_A" }
 		loop = { "Streaming_A" }
+	elseif st == "idle" then
+		intro = {}
+		loop = { "rest" }
 	else
 		local prog = manifest.programs[st]
 		if not prog then
@@ -378,39 +382,39 @@ end
 local function looked_marks(img: string, still_sel: string, hero_sel: string, live_sel: string, root: string?, top: string?): { string }
 	local at = root or LOOKED
 	return {
-		at .. still_sel .. ", " .. at .. hero_sel .. "::before, " .. at .. live_sel .. "::before" .. (top and (", " .. at .. top .. "::after") or "") .. " { background-image: " .. img .. "; }",
+		at .. still_sel .. ", " .. at .. hero_sel .. "::before, " .. at .. live_sel .. "::before, " .. at .. live_sel .. "::after" .. (top and (", " .. at .. top .. "::after") or "") .. " { background-image: " .. img .. "; }",
 		at .. still_sel .. ", " .. at .. hero_sel .. "::before { background-size: " .. LOOK_ZOOM .. " " .. LOOK_ZOOM .. "; background-position: 50% 50%; filter: var(--omp-look-edge, none); }",
 		at .. hero_sel .. "::before { left: 0; top: 0; width: 100%; height: 100%; }",
-		at .. live_sel .. "::before" .. (top and (", " .. at .. top .. "::after") or "") .. " { left: 0 !important; animation: none !important; filter: var(--omp-look-edge, none) !important; }",
+		at .. live_sel .. "::before, " .. at .. live_sel .. "::after" .. (top and (", " .. at .. top .. "::after") or "") .. " { left: 0 !important; animation: none !important; filter: var(--omp-look-edge, none) !important; }",
 	}
 end
 
-local TOP = ".tv-dock:has(> .sf-dock > .sf-col > [data-role^='omp.bot.top/']) ~ .tv-layer"
+local TOP = ".tv-dock:has(> .sf-dock > .sf-col > [data-role^='omp.bot.top/']) ~ :is(.tv-layer, .tv-fx)"
 
 local function bot_sels(name: string): (string, string, string, string)
 	return ":is([data-role='omp.bot.mark.still/" .. name .. "'], [data-role='omp.bot.mark.event/" .. name .. "'])",
 		"[data-role='omp.bot.mark.hero/" .. name .. "']",
 		":is([data-role='omp.bot.mark.live/" .. name .. "'], [data-role^='omp.bot.mark.live/" .. name .. "/'])",
-		".tv-dock:has(> .sf-dock > .sf-col > [data-role='omp.bot.top/" .. name .. "']) ~ .tv-layer"
+		".tv-dock:has(> .sf-dock > .sf-col > [data-role='omp.bot.top/" .. name .. "']) ~ :is(.tv-layer, .tv-fx)"
 end
 
 local DOCK_MARK = "> .sf-dock > .sf-col > [data-role^='omp.bot.chat.'] > "
+local MORPH = "0.2s ease-in-out"
 
-local function in_state(names: { string }, states: { string }): (string, string)
+local function in_state(names: { string }, states: { string }, was: string?): (string, string)
 	local who, what, each = {}, {}, {}
 	for _, name in ipairs(names) do
 		who[#who + 1] = "[data-role^='omp.bot.mark.live/" .. name .. "/']"
 	end
 	for _, st in ipairs(states) do
-		what[#what + 1] = "[data-role$='/" .. st .. "']"
+		what[#what + 1] = was and ("[data-role*='" .. was .. st .. "/']") or ("[data-role$='/" .. st .. "']")
 	end
 	for _, w in ipairs(who) do
 		for _, s in ipairs(what) do
 			each[#each + 1] = DOCK_MARK .. w .. s
 		end
 	end
-	local mark = ":is(" .. table.concat(who, ", ") .. "):is(" .. table.concat(what, ", ") .. ")"
-	return mark .. "::before", ".tv-dock:has(" .. table.concat(each, ", ") .. ") ~ .tv-layer::after"
+	return ":is(" .. table.concat(who, ", ") .. "):is(" .. table.concat(what, ", ") .. ")", ".tv-dock:has(" .. table.concat(each, ", ") .. ")"
 end
 
 local function show_avatars(bots: { Bot })
@@ -421,7 +425,7 @@ local function show_avatars(bots: { Bot })
 	if default then
 		table.move(looked_marks(default, ":is([data-role^='omp.bot.mark.still/'], [data-role^='omp.bot.mark.event/'])", "[data-role^='omp.bot.mark.hero/']", "[data-role^='omp.bot.mark.live/']", nil, TOP), 1, 4, #rules + 1, rules)
 	else
-		rules[#rules + 1] = ":root:not(#bot):not(#mk) [data-role^='omp.bot.mark.live/']::before, :root:not(#bot):not(#mk) " .. TOP .. "::after { background-image: url(\"marks/" .. AVATAR.fallback.shape .. "/rest.svgz\"); }"
+		rules[#rules + 1] = ":root:not(#bot):not(#mk) [data-role^='omp.bot.mark.live/']::before, :root:not(#bot):not(#mk) [data-role^='omp.bot.mark.live/']::after, :root:not(#bot):not(#mk) " .. TOP .. "::after { background-image: url(\"marks/" .. AVATAR.fallback.shape .. "/rest.svgz\"); }"
 		local nobody = { name = "", tint = AVATAR.fallback.tint, avatar = AVATAR.fallback } :: any
 		for _, theme in ipairs({ "light", "dark" }) do
 			local root = theme == "dark" and ":root[data-theme='dark']:not(#bot):not(#mk) " or ":root:not(#bot):not(#mk) "
@@ -444,7 +448,7 @@ local function show_avatars(bots: { Bot })
 			shapes[got.shape] = true
 			by_shape[got.shape] = by_shape[got.shape] or {}
 			table.insert(by_shape[got.shape], bot.name)
-			rules[#rules + 1] = ":root:not(#bot):not(#mk) " .. live_sel .. "::before, :root:not(#bot):not(#mk) " .. top .. "::after { background-image: url(\"marks/" .. got.shape .. "/rest.svgz\"); }"
+			rules[#rules + 1] = ":root:not(#bot):not(#mk) " .. live_sel .. "::before, :root:not(#bot):not(#mk) " .. live_sel .. "::after, :root:not(#bot):not(#mk) " .. top .. "::after { background-image: url(\"marks/" .. got.shape .. "/rest.svgz\"); }"
 			rules[#rules + 1] = ":root:not(#bot):not(#mk) " .. live_sel .. " { --mk-overhang: " .. num(shape_manifest(got.shape).overhang or 0) .. "px; }"
 			for _, theme in ipairs({ "light", "dark" }) do
 				local root = theme == "dark" and ":root[data-theme='dark']:not(#bot):not(#mk) " or ":root:not(#bot):not(#mk) "
@@ -456,27 +460,38 @@ local function show_avatars(bots: { Bot })
 				rules[#rules + 1] = own .. hero_sel .. "::before { background-image: " .. hero(bot, theme) .. "; }"
 				rules[#rules + 1] = root .. live_sel .. " { --mk-ink: " .. ink .. "; }"
 				if got.shaded or tone then
-					rules[#rules + 1] = own .. live_sel .. "::before { left: 0 !important; " .. tinted(ink, got.shaded, tone) .. "}"
+					rules[#rules + 1] = own .. live_sel .. "::before, " .. own .. live_sel .. "::after { left: 0 !important; " .. tinted(ink, got.shaded, tone) .. "}"
 				end
 			end
 		end
 	end
 	if next(by_shape) ~= nil then
-		rules[#rules + 1] = ":root:not(#bot):not(#mk):not(#mk2) .sf-paused [data-role^='omp.bot.mark.live/']::before { animation-play-state: paused; }"
-		rules[#rules + 1] = ":root:not(#bot):not(#mk):not(#mk2) .sf-covered [data-role^='omp.bot.mark.live/']::before { animation-play-state: running !important; }"
+		rules[#rules + 1] = ":root:not(#bot):not(#mk):not(#mk2) .sf-paused [data-role^='omp.bot.mark.live/']::before, :root:not(#bot):not(#mk):not(#mk2) .sf-paused [data-role^='omp.bot.mark.live/']::after { animation-play-state: paused !important; }"
+		rules[#rules + 1] = ":root:not(#bot):not(#mk):not(#mk2) .sf-covered [data-role^='omp.bot.mark.live/']::before, :root:not(#bot):not(#mk):not(#mk2) .sf-covered [data-role^='omp.bot.mark.live/']::after { animation-play-state: running !important; }"
+		if moods.still() then
+			rules[#rules + 1] = ":root:not(#bot):not(#mk) [data-role^='omp.bot.mark.live/']::after, :root:not(#bot):not(#mk) .tv-dock:has(> .sf-dock > .sf-col > [data-role^='omp.bot.top/']) ~ .tv-fx::after { display: none !important; }"
+		end
 	end
 	for shape, names in by_shape do
 		local manifest = shape_manifest(shape)
 		for _, st in ipairs(MARK_STATES) do
 			local anim = state_anim(manifest, st)
 			if anim then
-				local live, pill = in_state(names, { st })
+				local mark, dock = in_state(names, { st })
+				local live, pill = mark .. "::before", dock .. " ~ .tv-layer::after"
 				local still_img = manifest.static[st] or manifest.static.idle
-				local fixed = "animation: none; background-image: url(\"" .. still_img .. "\"); background-size: 1em 1em; background-position: 0 0;"
+				local fixed = "animation: none; background-image: url(\"" .. still_img .. "\"); background-size: 1em 1em; background-position: 0 0; opacity: 1 !important;"
 				local at = ":root:not(#bot):not(#mk):not(#mk2) "
-				rules[#rules + 1] = at .. live .. ", " .. at .. pill .. " { " .. (moods.still() and fixed or ("animation: " .. anim .. "; animation-play-state: running;")) .. " }"
-				rules[#rules + 1] = ":root.sf-still:not(#bot):not(#mk):not(#mk2) " .. live .. ", :root.sf-still:not(#bot):not(#mk):not(#mk2) " .. pill .. ", " .. at .. ".sf-still " .. live .. " { " .. fixed .. " }"
-				rules[#rules + 1] = "@media (prefers-reduced-motion: reduce) { " .. at .. live .. ", " .. at .. pill .. " { " .. fixed .. " } }"
+				if moods.still() then
+					rules[#rules + 1] = ":root:not(#bot):not(#mk):not(#mk2):not(#mk4) " .. live .. ", :root:not(#bot):not(#mk):not(#mk2):not(#mk4) " .. pill .. " { " .. fixed .. " }"
+				else
+					local was, gone = in_state(names, { st }, ".")
+					rules[#rules + 1] = at .. mark .. ", " .. at .. dock .. " ~ :is(.tv-layer, .tv-fx) { --mk-now: " .. anim .. "; }"
+					rules[#rules + 1] = at .. was .. ", " .. at .. gone .. " ~ :is(.tv-layer, .tv-fx) { --mk-was: " .. anim .. "; }"
+				end
+				local hi = ":root:not(#bot):not(#mk):not(#mk2):not(#mk4) "
+				rules[#rules + 1] = ":root.sf-still:not(#bot):not(#mk):not(#mk2):not(#mk4) " .. live .. ", :root.sf-still:not(#bot):not(#mk):not(#mk2):not(#mk4) " .. pill .. ", " .. hi .. ".sf-still " .. live .. " { " .. fixed .. " }"
+				rules[#rules + 1] = "@media (prefers-reduced-motion: reduce) { " .. hi .. live .. ", " .. hi .. pill .. " { " .. fixed .. " } }"
 			end
 		end
 	end
@@ -506,16 +521,17 @@ local PHONE = ":root.tn-phone:not(#bot):not(#mk) "
 local PHONE_MARKS = ":root.tn-phone:not(#bot):not(#mk):not(#mk2) "
 local PHONE_MARKS_DARK = ":root.tn-phone[data-theme='dark']:not(#bot):not(#mk):not(#mk2) "
 local PHONE_STILL = ":root.tn-phone.sf-still:not(#bot):not(#mk):not(#mk2) "
+local PHONE_LAYER = ":root.tn-phone:not(#bot):not(#mk):not(#mk2):not(#mk4) "
 local PHONE_TONE = ":root.tn-phone:not(#bot):not(#mk):not(#mk2):not(#mk3) "
 local PHONE_TONE_DARK = ":root.tn-phone[data-theme='dark']:not(#bot):not(#mk):not(#mk2):not(#mk3) "
 local REMOTE_MARK_TOML = 'schema = 1\nid = "omp-bot-remote-%s"\nname = "omp bots remote %s"\nversion = "0.1.0"\ndescription = "The %s bots\' moving marks for windows attached to this machine from a phone, written by omp-bot from bots.json."\nwindow = "window.luau"\nstyles = ["marks.css"]\n'
 local REMOTE_CAP = 256 * 1024
 local PHONE_TILE = 200
 local PHONE_LOOPS = {
-	{ st = "working", seg = "Working_A", still = "working", live = { "thinking", "streaming", "working", "searching", "writing", "waiting", "sending" } },
-	{ st = "waiting", seg = "blocked:after", still = "blocked", live = { "blocked" } },
+	{ st = "working", look = "working", seg = "Working_A", still = "working", live = { "thinking", "streaming", "working", "searching", "writing", "waiting", "sending" } },
+	{ st = "waiting", look = "blocked", seg = "blocked:after", still = "blocked", live = { "blocked" } },
 }
-local PHONE_POSES = { { st = "done", still = "finished", live = { "finished" } }, { st = "failed", still = "failed", live = { "failed" } } }
+local PHONE_POSES = { { st = "done", look = "finished", still = "finished", live = { "finished" } }, { st = "failed", look = "failed", still = "failed", live = { "failed" } } }
 local remote_css = ""
 local phone_images: { [string]: string } = {}
 local phone_clips: { [string]: any } = {}
@@ -637,10 +653,6 @@ local function phone_clip(shape: string, key: string): any
 	return phone_clips[id] or nil
 end
 
-local function pose(file: string): string
-	return "animation: none; background-image: " .. phone_image(file) .. "; background-size: 100% 100%; background-position: 0 0;"
-end
-
 local function phone_marks(shape: string, group: { Bot }, bare: boolean?): string
 	local manifest = shape_manifest(shape)
 	local cards = {}
@@ -648,6 +660,18 @@ local function phone_marks(shape: string, group: { Bot }, bare: boolean?): strin
 	local names = {}
 	local tops = {}
 	local rules = {}
+	local vars = {}
+	local made: { [string]: string } = {}
+	local function img(image: string): string
+		if not made[image] then
+			made[image] = "--omp-" .. shape .. "-" .. (#vars + 1)
+			vars[#vars + 1] = made[image] .. ": " .. image .. ";"
+		end
+		return "var(" .. made[image] .. ")"
+	end
+	local function still(file: string): string
+		return "animation: none; background-image: " .. img(phone_image(file)) .. "; background-size: 100% 100%; background-position: 0 0;"
+	end
 	for _, bot in ipairs(group) do
 		local card = phone_card(bot.name)
 		local _, _, live, top = bot_sels(bot.name)
@@ -673,11 +697,55 @@ local function phone_marks(shape: string, group: { Bot }, bare: boolean?): strin
 		end
 		return table.concat(out, ", ")
 	end
-	local function both(root: string, st: string, states: { string }): string
-		local live, pill = in_state(names, states)
-		return each(root, "[data-st='" .. st .. "']::before") .. ", " .. root .. live .. ", " .. root .. pill
+	local function card_in(root: string, st: string): string
+		return each(root, "[data-st='" .. st .. "']::before")
+	end
+	local function marks(root: string, states: { string }, was: string?): string
+		local mark, dock = in_state(names, states, was)
+		return root .. mark .. ", " .. root .. dock .. " ~ :is(.tv-layer, .tv-fx)"
+	end
+	local function held(root: string, states: { string }): string
+		local mark, dock = in_state(names, states)
+		local hi = root:sub(1, -2) .. ":not(#mk4):not(#mk5) "
+		return hi .. mark .. "::before, " .. hi .. dock .. " ~ .tv-layer::after"
+	end
+	local function play(states: { string }, look: string, anim: string, image: string, size: string): string
+		local function set(at: string): string
+			return "--mk-" .. at .. ": " .. anim .. "; --mk-" .. at .. "-img: " .. image .. "; --mk-" .. at .. "-size: " .. size .. ";"
+		end
+		return marks(PHONE_MARKS, states) .. " { " .. set("now") .. " }\n" .. marks(PHONE_MARKS, { look }, ":") .. " { " .. set("was") .. " }"
 	end
 	local edge = num((PHONE_TILE - 100) / 2)
+	local who = {}
+	for _, name in ipairs(names) do
+		who[#who + 1] = "[data-role^='omp.bot.mark.live/" .. name .. "/']"
+	end
+	local own = PHONE_LAYER .. ":is(" .. table.concat(who, ", ") .. ")"
+	local pills = {}
+	for _, w in ipairs(who) do
+		pills[#pills + 1] = DOCK_MARK .. w
+	end
+	local function pill(cond: string, layer: string): string
+		local out = {}
+		for _, p in ipairs(pills) do
+			out[#out + 1] = p .. cond
+		end
+		return PHONE_LAYER .. ".tv-dock:has(" .. table.concat(out, ", ") .. ") ~ " .. layer .. "::after"
+	end
+	local NOW = "background-image: var(--mk-now-img); background-size: var(--mk-now-size);"
+	local C, D = "[data-role*='/c/']", "[data-role*='/d/']"
+	local CP, DP = "[data-role*='/c:']", "[data-role*='/d:']"
+	local layer_tops, fx_tops = {}, {}
+	for i, top in ipairs(tops) do
+		layer_tops[i] = (top:gsub(":is%(%.tv%-layer, %.tv%-fx%)$", ".tv-layer"))
+		fx_tops[i] = (top:gsub(":is%(%.tv%-layer, %.tv%-fx%)$", ".tv-fx"))
+	end
+	rules[#rules + 1] = own .. "::before, " .. own .. ":is(" .. D .. ", " .. DP .. ")::after, " .. each(PHONE_LAYER, "::after", layer_tops) .. " { animation: var(--mk-now); opacity: 1; " .. NOW .. " }"
+	rules[#rules + 1] = each(PHONE_LAYER, "::after", fx_tops) .. " { animation: none; opacity: 0; " .. NOW .. " }"
+	rules[#rules + 1] = own .. D .. "::before, " .. own .. ":not(" .. D .. "):not(" .. DP .. "):not(" .. CP .. ")::after, " .. pill(D, ":is(.tv-layer, .tv-fx)") .. " { animation: none; opacity: 0; }"
+	rules[#rules + 1] = pill(D, ".tv-fx") .. ", " .. pill(DP, ".tv-fx") .. " { animation: var(--mk-now); opacity: 1; }"
+	rules[#rules + 1] = own .. CP .. "::before, " .. own .. DP .. "::after, " .. pill(CP, ".tv-layer") .. ", " .. pill(DP, ".tv-fx") .. " { animation: var(--mk-now), omp-bot-in " .. MORPH .. " both; " .. NOW .. " }"
+	rules[#rules + 1] = own .. DP .. "::before, " .. own .. CP .. "::after, " .. pill(DP, ".tv-layer") .. ", " .. pill(CP, ".tv-fx") .. " { animation: var(--mk-was), omp-bot-out " .. MORPH .. " both; opacity: 0; background-image: var(--mk-was-img); background-size: var(--mk-was-size); }"
 	rules[#rules + 1] = each(PHONE_MARKS, "", lives) .. " { --mk-overhang: " .. num(manifest.overhang or 0) .. "px; }"
 	rules[#rules + 1] = each(PHONE_MARKS, "") .. " { background: none !important; border: 0 !important; box-shadow: none !important; overflow: visible !important; }"
 	rules[#rules + 1] = each(PHONE_MARKS, " > *") .. ", " .. each(PHONE_MARKS, "::after") .. " { display: none !important; }"
@@ -691,31 +759,38 @@ local function phone_marks(shape: string, group: { Bot }, bare: boolean?): strin
 		.. "% !important; height: "
 		.. PHONE_TILE
 		.. "% !important; margin: 0 !important; padding: 0 !important; border: 0 !important; border-radius: 0 !important; box-shadow: none !important; transform: none !important; background-color: transparent !important; background-repeat: no-repeat !important; filter: drop-shadow(1000px 0 0 var(--mk-ink, transparent)) !important; opacity: 1 !important; pointer-events: none; }"
-	rules[#rules + 1] = each(PHONE_MARKS, "::before") .. ", " .. each(PHONE_MARKS, "::before", lives) .. " { " .. pose("marks/" .. shape .. "/rest.svgz") .. " }"
-	rules[#rules + 1] = each(PHONE, "::after", tops) .. " { " .. pose("marks/" .. shape .. "/rest.svgz") .. " }"
+	local rest = phone_image("marks/" .. shape .. "/rest.svgz")
+	rules[#rules + 1] = each(PHONE_MARKS, "::before") .. " { " .. still("marks/" .. shape .. "/rest.svgz") .. " }"
+	rules[#rules + 1] = each(PHONE_MARKS, "", lives) .. ", " .. each(PHONE, "", tops) .. " { --mk-now: none; --mk-now-img: " .. img(rest) .. "; --mk-now-size: 100% 100%; --mk-was: none; --mk-was-img: " .. img(rest) .. "; --mk-was-size: 100% 100%; }"
 	for _, at in ipairs(PHONE_POSES) do
 		local file = manifest.static[at.still]
-		if file then
-			rules[#rules + 1] = both(PHONE_MARKS, at.st, at.live) .. " { " .. pose(file) .. " }"
+		if file and phone_image(file) ~= rest then
+			rules[#rules + 1] = card_in(PHONE_MARKS, at.st) .. " { " .. still(file) .. " }"
+			rules[#rules + 1] = play(at.live, at.look, "none", img(phone_image(file)), "100% 100%")
 		end
 	end
 	for _, loop in ipairs(PHONE_LOOPS) do
 		local clip = phone_clip(shape, loop.seg)
 		if clip then
-			local fixed = pose(manifest.static[loop.still] or manifest.static.idle)
+			local fixed = still(manifest.static[loop.still] or manifest.static.idle)
+			local image = img(clip.image)
 			rules[#rules + 1] = clip.keyframes
-			rules[#rules + 1] = both(PHONE_MARKS, loop.st, loop.live) .. " { background-image: " .. clip.image .. "; background-size: " .. clip.size .. "; " .. (moods.still() and "animation: none; background-position: 0 0;" or ("animation: " .. clip.animation .. ";")) .. " }"
-			rules[#rules + 1] = both(PHONE_STILL, loop.st, loop.live) .. ", " .. both(PHONE_MARKS .. ".sf-still ", loop.st, loop.live) .. " { " .. fixed .. " }"
-			rules[#rules + 1] = "@media (prefers-reduced-motion: reduce) { " .. both(PHONE_MARKS, loop.st, loop.live) .. " { " .. fixed .. " } }"
+			rules[#rules + 1] = card_in(PHONE_MARKS, loop.st) .. " { background-image: " .. image .. "; background-size: " .. clip.size .. "; " .. (moods.still() and "animation: none; background-position: 0 0;" or ("animation: " .. clip.animation .. ";")) .. " }"
+			rules[#rules + 1] = moods.still() and (held(PHONE_MARKS, loop.live) .. " { " .. fixed .. " opacity: 1 !important; }") or play(loop.live, loop.look, clip.animation, image, clip.size)
+			rules[#rules + 1] = card_in(PHONE_STILL, loop.st) .. ", " .. card_in(PHONE_MARKS .. ".sf-still ", loop.st) .. ", " .. held(PHONE_STILL, loop.live) .. ", " .. held(PHONE_MARKS .. ".sf-still ", loop.live) .. " { " .. fixed .. " opacity: 1 !important; }"
+			rules[#rules + 1] = "@media (prefers-reduced-motion: reduce) { " .. card_in(PHONE_MARKS, loop.st) .. ", " .. held(PHONE_MARKS, loop.live) .. " { " .. fixed .. " opacity: 1 !important; } }"
 		end
 	end
 	local bounce = not (bare or moods.still()) and phone_clip(shape, "poke-bounce:intro")
 	if bounce then
-		local live, pill = in_state(names, { "poke-spin", "poke-bounce", "poke-nod" })
 		rules[#rules + 1] = bounce.keyframes
-		rules[#rules + 1] = PHONE_MARKS .. live .. ", " .. PHONE_MARKS .. pill .. " { background-image: " .. bounce.image .. "; background-size: " .. bounce.size .. "; animation: " .. bounce.animation:gsub("infinite$", "1 forwards") .. "; }"
+		rules[#rules + 1] = play({ "poke-spin", "poke-bounce", "poke-nod" }, "poke", (bounce.animation:gsub("infinite$", "1 forwards")), img(bounce.image), bounce.size)
 	end
 	rules[#rules + 1] = each(PHONE_MARKS .. "#tn-drawer:not(.tn-dw) ", "::before") .. " { animation-play-state: paused; }"
+	if moods.still() then
+		rules[#rules + 1] = each(PHONE_MARKS, "::after", lives) .. ", " .. each(PHONE, "::after", fx_tops) .. " { display: none !important; }"
+	end
+	table.insert(rules, 1, ":root.tn-phone { " .. table.concat(vars, " ") .. " }")
 	return table.concat(rules, "\n") .. "\n"
 end
 
@@ -838,7 +913,7 @@ local function show_remote(bots: { Bot })
 				rules[#rules + 1] = root .. top .. "::after { " .. tinted(ink, got.shaded, tone) .. "}"
 				rules[#rules + 1] = root .. hero_sel .. "::before { background-image: " .. hero(bot, theme) .. "; }"
 				if got.shaded or tone then
-					rules[#rules + 1] = root .. live_sel .. "::before { left: 0 !important; " .. tinted(ink, got.shaded, tone) .. "}"
+					rules[#rules + 1] = root .. live_sel .. "::before, " .. root .. live_sel .. "::after { left: 0 !important; " .. tinted(ink, got.shaded, tone) .. "}"
 				end
 			end
 		end

@@ -34,12 +34,16 @@
 	max-width: var(--rd-measure, 672px);
 	margin-inline: auto;
 }
-.tv-dock:has(> .sf-dock > .sf-col > [data-role^='omp.bot.top/']) ~ .tv-layer {
+.tv-dock:has(> .sf-dock > .sf-col > [data-role^='omp.bot.top/']) ~ :is(.tv-layer, .tv-fx) {
 	display: flex;
 	justify-content: center;
 	align-items: flex-start;
 }
-.tv-dock:has(> .sf-dock > .sf-col > [data-role^='omp.bot.top/']) ~ .tv-layer::before {
+.tv-dock:has(> .sf-dock > .sf-col > [data-role^='omp.bot.top/']) ~ .tv-fx {
+	z-index: 100;
+	pointer-events: none;
+}
+.tv-dock:has(> .sf-dock > .sf-col > [data-role^='omp.bot.top/']) ~ :is(.tv-layer, .tv-fx)::before {
 	position: relative;
 	z-index: 3;
 	top: calc(10em / 14);
@@ -56,7 +60,11 @@
 	background-color: var(--dock-ink, var(--panel, transparent));
 	pointer-events: none;
 }
-.tv-dock:has(> .sf-dock > .sf-col > [data-role^='omp.bot.top/']) ~ .tv-layer::after {
+.tv-dock:has(> .sf-dock > .sf-col > [data-role^='omp.bot.top/']) ~ .tv-fx::before {
+	color: transparent;
+	background-color: transparent;
+}
+.tv-dock:has(> .sf-dock > .sf-col > [data-role^='omp.bot.top/']) ~ :is(.tv-layer, .tv-fx)::after {
 	content: '';
 	order: -1;
 	position: relative;
@@ -72,8 +80,43 @@
 	background-position: 0 0;
 	pointer-events: none;
 }
-:root:not(#bot):not(#mk):not(#mk2):not(#mk3) .tv-dock:has(> .sf-paused) ~ .tv-layer::after {
-	animation-play-state: paused;
+:root:not(#bot):not(#mk):not(#mk2):not(#mk3) .tv-dock:has(> .sf-paused) ~ :is(.tv-layer, .tv-fx)::after {
+	animation-play-state: paused !important;
+}
+:root:not(#bot):not(#mk):not(#mk2) .tv-dock:has(> .sf-dock > .sf-col > [data-role^='omp.bot.top/']) ~ .tv-layer::after {
+	animation: var(--mk-now, none);
+	opacity: 1;
+}
+:root:not(#bot):not(#mk):not(#mk2) .tv-dock:has(> .sf-dock > .sf-col > [data-role^='omp.bot.top/']) ~ .tv-fx::after {
+	animation: none;
+	opacity: 0;
+}
+:root:not(#bot):not(#mk):not(#mk2) .tv-dock:has(> .sf-dock > .sf-col > [data-role^='omp.bot.chat.'] > [data-role^='omp.bot.mark.live/'][data-role*='/b/']) ~ :is(.tv-layer, .tv-fx)::after {
+	animation: none;
+	opacity: 0;
+}
+:root:not(#bot):not(#mk):not(#mk2) .tv-dock:has(> .sf-dock > .sf-col > [data-role^='omp.bot.chat.'] > [data-role^='omp.bot.mark.live/'][data-role*='/b/']) ~ .tv-fx::after,
+:root:not(#bot):not(#mk):not(#mk2) .tv-dock:has(> .sf-dock > .sf-col > [data-role^='omp.bot.chat.'] > [data-role^='omp.bot.mark.live/'][data-role*='/b.']) ~ .tv-fx::after {
+	animation: var(--mk-now, none);
+	opacity: 1;
+}
+:root:not(#bot):not(#mk):not(#mk2) .tv-dock:has(> .sf-dock > .sf-col > [data-role^='omp.bot.chat.'] > [data-role^='omp.bot.mark.live/'][data-role*='/a.']) ~ .tv-layer::after,
+:root:not(#bot):not(#mk):not(#mk2) .tv-dock:has(> .sf-dock > .sf-col > [data-role^='omp.bot.chat.'] > [data-role^='omp.bot.mark.live/'][data-role*='/b.']) ~ .tv-fx::after {
+	animation: var(--mk-now, none), omp-bot-in 0.2s ease-in-out both;
+}
+:root:not(#bot):not(#mk):not(#mk2) .tv-dock:has(> .sf-dock > .sf-col > [data-role^='omp.bot.chat.'] > [data-role^='omp.bot.mark.live/'][data-role*='/b.']) ~ .tv-layer::after,
+:root:not(#bot):not(#mk):not(#mk2) .tv-dock:has(> .sf-dock > .sf-col > [data-role^='omp.bot.chat.'] > [data-role^='omp.bot.mark.live/'][data-role*='/a.']) ~ .tv-fx::after {
+	animation: var(--mk-was, none), omp-bot-out 0.2s ease-in-out both;
+	opacity: 0;
+}
+:root.sf-still:not(#bot):not(#mk) .tv-fx::after,
+:root:not(#bot):not(#mk) .sf-still .tv-fx::after {
+	display: none !important;
+}
+@media (prefers-reduced-motion: reduce) {
+	:root:not(#bot):not(#mk) .tv-dock:has(> .sf-dock > .sf-col > [data-role^='omp.bot.top/']) ~ .tv-fx::after {
+		display: none !important;
+	}
 }
 .tv:has(> .tv-dock > .sf-dock > .sf-col > [data-role^='omp.bot.top/']) > .tv-grid .sf-chat-reader.sf-main > [data-role='omp.working'],
 .tv:has(> .tv-dock > .sf-dock > .sf-col > [data-role^='omp.bot.top/']) > .tv-bar {

@@ -298,7 +298,7 @@ class PhoneMarkTest(unittest.TestCase):
         return bot
 
     def assert_chat_mark(self, serve, state, moving):
-        sel = "[data-role='omp.bot.mark.live/Lloyd/" + state + "']"
+        sel = "[data-role^='omp.bot.mark.live/Lloyd/'][data-role$='/" + state + "']"
         self.assertTrue(self.wait_for(serve, sel), "the chat never showed its bot " + state)
         marks = serve.ctl("dump", sel)
         x, y, w, h = marks["elements"][0]["rect"]
