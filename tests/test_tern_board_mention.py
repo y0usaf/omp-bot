@@ -19,7 +19,7 @@ BOTS = [
     {"name": "Robert", "tint": HEX, "cwd": "~"},
     {"name": "Regal", "tint": "green", "cwd": "~"},
 ]
-LONG = "\n".join("Line %d of Robert's report." % n for n in range(1, 15))
+LONG = "\n".join("Line %d of Robert's report." % n for n in range(1, 25))
 SHORT = "Restaurants are at $412 of $250 this month."
 ROBERT = "[data-role='omp.bot.said/Robert']"
 REGAL = "[data-role='omp.bot.said/Regal']"
@@ -131,17 +131,12 @@ class BoardMentionTest(unittest.TestCase):
                 png = serve.ctl("shot", "mention-" + theme)["png"]
                 self.assertGreater(hits(png, serve.ctl("dump", mark)["elements"][0]["rect"], RGB), 20, "Robert's avatar is not drawn in his tint in " + theme)
             card = serve.ctl("dump", CARD)["elements"][0]["path"]
-            self.assertIn("clamped", card, "a 14-line mention is not folded")
-            more = serve.ctl("tree", CARD + " > .sf-more")["nodes"][0]["text"]
-            self.assertRegex(more, r"^\d+ more lines$")
-            folded = serve.ctl("dump", CARD + " > .sf-card-body")["elements"][0]["rect"][3]
-            serve.ctl("click", CARD + " > .sf-more")
-            serve.ctl("wait", "600")
-            self.assertNotIn("collapsed", serve.ctl("dump", CARD)["elements"][0]["path"], "a click on the more button did not open the mention")
-            opened = serve.ctl("dump", CARD + " > .sf-card-body")["elements"][0]["rect"][3]
-            self.assertGreater(opened, folded * 2, "the opened mention is no taller than the folded one")
-            self.assertEqual(round((folded - 14) / ((opened - 14) / 14)), 6, "the fold does not stop at 6 lines")
-            self.assertNotIn("collapsible", serve.ctl("dump", REGAL + " > .sf-card")["elements"][0]["path"], "a short mention folds")
+            for fold in ("clamped", "collapsible", "collapsed"):
+                self.assertNotIn(fold, card, "a 24-line mention is folded")
+            self.assertFalse(any(e["visible"] for e in serve.ctl("dump", CARD + " > .sf-more")["elements"]), "a 24-line mention shows a more button")
+            full = serve.ctl("dump", CARD + " > .sf-card-body")["elements"][0]["rect"][3]
+            line = serve.ctl("dump", REGAL + " > .sf-card > .sf-card-body")["elements"][0]["rect"][3] - 14
+            self.assertEqual(round((full - 14) / line), 24, "the 24-line mention does not show all 24 lines")
         finally:
             serve.close()
             model.shutdown()

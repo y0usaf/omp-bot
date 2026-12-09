@@ -138,13 +138,6 @@
 	padding: 5px 13px 9px;
 	border-radius: 0 0 18px 18px;
 }
-:root:not(#bot) .sf-chat-reader .sf-card.clamped[data-role='omp.bot.said.card'] > .sf-card-body {
-	max-height: calc(var(--sf-clamp) + 14px);
-	mask-image: none;
-}
-:root:not(#bot) .sf-chat-reader .sf-card.clamped[data-role='omp.bot.said.card'] > .sf-card-body > * {
-	mask-image: linear-gradient(#000 calc(var(--sf-clamp) - 2.2 * var(--sf-lh)), transparent var(--sf-clamp));
-}
 :root:not(#bot) .sf-chat-reader [data-role='omp.bot.said.card'] > .sf-card-body::after {
 	content: '';
 	position: absolute;

@@ -372,21 +372,15 @@ function stub(mentions) {
 	].join("\n");
 }
 
-const SAID_LINES = 6;
-
-function said(mention, open) {
+function said(mention) {
 	const author = value(mention.author) || "a bot";
 	const body = value(mention.body).trim();
-	const long = body.split("\n").length > SAID_LINES || body.length > SAID_LINES * 90;
 	return jsx("col", {
 		role: `omp.bot.said/${author}`,
 		children: [
 			jsx("card", {
 				role: "omp.bot.said.card",
 				variant: "bare",
-				collapsible: long,
-				collapsed: long && !open,
-				preview: long ? { lines: SAID_LINES } : undefined,
 				children: [
 					jsx("row", { role: "omp.bot.said.head", align: "center", children: [drawAvatar("event", author, false), jsx("text", { role: "omp.bot.said.name", text: author }), jsx("text", { text: value(mention.topic) })] }, "head"),
 					jsx("md", { text: body || `_Not loaded: board_read id=${value(mention.id)} shows it._` }),
@@ -396,9 +390,9 @@ function said(mention, open) {
 	});
 }
 
-function renderMention(message, options) {
+function renderMention(message) {
 	const mentions = Array.isArray(message?.details?.mentions) ? message.details.mentions : [];
-	return jsx("col", { role: "omp.bot.said", gap: "sm", children: mentions.map(mention => said(mention, options?.expanded === true)) }) as UiNode;
+	return jsx("col", { role: "omp.bot.said", gap: "sm", children: mentions.map(said) }) as UiNode;
 }
 
 async function tick() {
