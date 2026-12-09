@@ -1,4 +1,4 @@
-:root:not(#bot) .sf-main:not(.sf-chat-reader):has(> [data-role='omp.inbox.root']) {
+:root:not(#bot) .sf-main:not(.sf-chat-reader):has(> .sf-col[data-role='omp.inbox.root']) {
 	padding: 0;
 	gap: 0;
 	background: var(--page);
@@ -6,12 +6,12 @@
 	font-family: var(--sans);
 	-webkit-font-smoothing: antialiased;
 }
-:root:not(#bot) [data-role='omp.inbox.root'] {
+:root:not(#bot) .sf-col[data-role='omp.inbox.root'] {
 	gap: 0;
 	min-height: 100%;
 	background: var(--page);
 }
-:root:not(#bot) [data-role='omp.inbox.head'] {
+:root:not(#bot) .sf-row[data-role='omp.inbox.head'] {
 	position: sticky;
 	top: 0;
 	z-index: 2;
@@ -23,24 +23,24 @@
 	background: var(--page);
 	box-shadow: inset 0 -1px 0 var(--l1);
 }
-:root:not(#bot) [data-role='omp.inbox.head.left'] {
+:root:not(#bot) .sf-row[data-role='omp.inbox.head.left'] {
 	align-items: center;
 	gap: 10px;
 }
-:root:not(#bot) [data-role='omp.inbox.title'] {
+:root:not(#bot) .sf-text[data-role='omp.inbox.title'] {
 	font-size: 15px;
 	line-height: 20px;
 	font-weight: 600;
 	color: var(--t1);
 }
-:root:not(#bot) [data-role='omp.inbox.body'] {
+:root:not(#bot) .sf-col[data-role='omp.inbox.body'] {
 	width: min(100%, 760px);
 	margin: 0 auto;
 	padding: 18px 20px 28px;
 	gap: 12px;
 	box-sizing: border-box;
 }
-:root:not(#bot) [data-role='omp.inbox.empty'] {
+:root:not(#bot) .sf-col[data-role='omp.inbox.empty'] {
 	align-items: flex-start;
 	gap: 6px;
 	padding: 24px 22px;
@@ -48,30 +48,30 @@
 	background: var(--card);
 	box-shadow: inset 0 0 0 1px var(--l1);
 }
-:root:not(#bot) [data-role='omp.inbox.empty.title'] {
+:root:not(#bot) .sf-text[data-role='omp.inbox.empty.title'] {
 	font-size: 14px;
 	line-height: 20px;
 	font-weight: 600;
 	color: var(--t1);
 }
-:root:not(#bot) [data-role='omp.inbox.empty.sub'] {
+:root:not(#bot) .sf-text[data-role='omp.inbox.empty.sub'] {
 	font-size: 13px;
 	line-height: 18px;
 	color: var(--t2);
 }
-:root:not(#bot) [data-role='omp.inbox.card'] {
+:root:not(#bot) .sf-col[data-role='omp.inbox.card'] {
 	gap: 10px;
 	padding: 14px 16px;
 	border-radius: 12px;
 	background: var(--card);
 	box-shadow: inset 0 0 0 1px var(--l1), 0 1px 2px rgba(0, 0, 0, 0.04);
 }
-:root:not(#bot) [data-role='omp.inbox.meta'] {
+:root:not(#bot) .sf-row[data-role='omp.inbox.meta'] {
 	align-items: center;
 	flex-wrap: wrap;
 	gap: 8px;
 }
-:root:not(#bot) [data-role='omp.inbox.meta'] > [data-role^='omp.bot.mark.still/'] {
+:root:not(#bot) .sf-row[data-role='omp.inbox.meta'] > .sf-col[data-role^='omp.bot.mark.still/'] {
 	width: 20px;
 	height: 20px;
 	min-width: 20px;
@@ -80,54 +80,54 @@
 	background-position: 50% 50%;
 	background-size: 20px 20px;
 }
-:root:not(#bot) [data-role='omp.inbox.bot'] {
+:root:not(#bot) .sf-text[data-role='omp.inbox.bot'] {
 	font-size: 13px;
 	line-height: 18px;
 	font-weight: 600;
 	color: var(--t1);
 }
-:root:not(#bot) [data-role='omp.inbox.ts'] {
+:root:not(#bot) .sf-text[data-role='omp.inbox.ts'] {
 	margin-left: auto;
 	font-size: 11px;
 	line-height: 16px;
 	color: var(--t3);
 }
-:root:not(#bot) [data-role='omp.inbox.question'] {
+:root:not(#bot) .sf-text[data-role='omp.inbox.question'] {
 	font-size: 14px;
 	line-height: 20px;
 	font-weight: 500;
 	color: var(--t1);
 }
-:root:not(#bot) [data-role='omp.inbox.context'] {
+:root:not(#bot) .sf-text[data-role='omp.inbox.context'] {
 	font-size: 12.5px;
 	line-height: 18px;
 	color: var(--t2);
 }
-:root:not(#bot) [data-role='omp.inbox.advice'] {
+:root:not(#bot) .sf-row[data-role='omp.inbox.advice'] {
 	align-items: baseline;
 	gap: 8px;
 	padding: 8px 10px;
 	border-radius: 8px;
 	background: var(--l1);
 }
-:root:not(#bot) [data-role='omp.inbox.advice.text'] {
+:root:not(#bot) .sf-text[data-role='omp.inbox.advice.text'] {
 	flex: 1 1 auto;
 	min-width: 0;
 	font-size: 12px;
 	line-height: 17px;
 	color: var(--t2);
 }
-:root:not(#bot) [data-role='omp.inbox.options'] {
+:root:not(#bot) .sf-text[data-role='omp.inbox.options'] {
 	font-size: 12px;
 	line-height: 17px;
 	color: var(--t2);
 }
-:root:not(#bot) [data-role='omp.inbox.actions'] {
+:root:not(#bot) .sf-row[data-role='omp.inbox.actions'] {
 	align-items: center;
 	gap: 8px;
 	padding-top: 2px;
 }
-:root:not(#bot) [data-role='omp.inbox.more'] {
+:root:not(#bot) .sf-text[data-role='omp.inbox.more'] {
 	padding: 4px 2px;
 	font-size: 12px;
 	line-height: 16px;

@@ -528,7 +528,7 @@ local function init(deps: Deps)
 				local live = states[item.bot .. "\0" .. item.id] or "unknown"
 
 				local meta_children: { Node } = {
-					ui.node("row", { role = "omp.bot.mark.still/" .. item.bot }),
+					ui.node("col", { role = "omp.bot.mark.still/" .. item.bot }),
 					with(ui.text({ ui.span(item.bot, "strong") }), { role = "omp.inbox.bot" }),
 				}
 				if item.ask == "approval" then

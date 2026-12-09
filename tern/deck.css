@@ -8,7 +8,8 @@
 :root:not(#bot) %TAB% .tn-dk-c:not(.out) + .tn-dk-c:not(.out) {
 	display: none;
 }
-:root:not(#bot) %TAB% :is(.tn-dk-g, .tn-dk-c > .ico) {
+:root:not(#bot) %TAB% > .tn-dk > .tn-dk-g,
+:root:not(#bot) %TAB% .tn-dk-c > .ico {
 	display: none;
 }
 :root:not(#bot):not(#mk) %DECK% {
@@ -31,7 +32,8 @@
 	animation: none !important;
 	color: transparent;
 }
-:root:not(#bot):not(#mk) %DECK% > * {
+:root:not(#bot):not(#mk) %DECK% > .ico,
+:root:not(#bot):not(#mk) %DECK% > span {
 	display: none;
 }
 :root:not(#bot):not(#mk) %DECK%::before,

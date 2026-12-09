@@ -28,7 +28,8 @@
 	animation: none !important;
 	color: transparent;
 }
-:root:not(#bot):not(#mk) %SIDE% > * {
+:root:not(#bot):not(#mk) %SIDE% > .ico,
+:root:not(#bot):not(#mk) %SIDE% > span {
 	display: none;
 }
 :root:not(#bot):not(#mk) %SIDE%::before {
