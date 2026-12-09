@@ -144,6 +144,16 @@ def outline_clear_of_status_dot(path, tile, scale):
     return tuple(tuple(row[left:left + size]) for row in ink[top:top + size])
 
 
+def quiet_sh(base):
+    real = shutil.which("sh") or "/bin/sh"
+    os.makedirs(os.path.join(base, "bin"), exist_ok=True)
+    path = os.path.join(base, "bin", "sh")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("#!%s\n[ -e \"$HOME/.profile\" ] || echo 'unset HISTFILE' > \"$HOME/.profile\"\nexec %s \"$@\"\n" % (real, real))
+    os.chmod(path, 0o755)
+    return path
+
+
 def serve_env(base):
     env = {k: os.environ[k] for k in KEEP if k in os.environ}
     env.update(
@@ -158,7 +168,7 @@ def serve_env(base):
         XDG_RUNTIME_DIR=os.path.join(base, "run"),
         STENCIL_FIXTURE_ROOT=os.path.join(base, "fx/tern"),
         DBUS_SESSION_BUS_ADDRESS="disabled:",
-        SHELL=shutil.which("sh") or "/bin/sh",
+        SHELL=quiet_sh(base),
     )
     return env
 

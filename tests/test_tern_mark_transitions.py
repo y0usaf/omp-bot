@@ -24,7 +24,6 @@ SWAP_PX = 24
 DWELL_MS = 420
 WALK_S = 420
 FFMPEG = shutil.which("ffmpeg")
-SH = shutil.which("sh") or "/bin/sh"
 
 DRIVER = """import json, os, signal, sys, threading
 def watch():
@@ -125,14 +124,6 @@ class Frame:
 
 
 class Driven(Serve):
-    def __init__(self, base, fixtures=ROOT):
-        os.makedirs(os.path.join(base, "bin"), exist_ok=True)
-        shell = os.path.join(base, "bin", "sh")
-        with open(shell, "w", encoding="utf-8") as fh:
-            fh.write("#!%s\nprintf 'HISTFILE=%%s\\n' %s > \"$HOME/.profile\"\nexec %s \"$@\"\n" % (SH, os.path.join(base, "history"), SH))
-        os.chmod(shell, 0o755)
-        super().__init__(base, fixtures, env={"SHELL": shell})
-
     def bots(self, roster):
         with open(os.path.join(self.base, "state/bots.json"), "w", encoding="utf-8") as fh:
             json.dump(roster, fh)
