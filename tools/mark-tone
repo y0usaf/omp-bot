@@ -8,6 +8,7 @@ TONE = "#00f"
 LAYER = "*"
 CHORD = (13.0, 94.0)
 STEP = 9.0
+BLEND = 8
 ORBS = {"whale": (1730, 1535, 720)}
 GAP = 21
 SHARE = 0.0555
@@ -185,6 +186,118 @@ def invert(t):
     return (t[4] / det, -t[1] / det, (t[1] * t[5] - t[4] * t[2]) / det, -t[3] / det, t[0] / det, (t[3] * t[2] - t[0] * t[5]) / det), math.sqrt(abs(det))
 
 
+def turned(t, v):
+    inv, _ = invert(t)
+    x, y = inv[0] * v[0] + inv[3] * v[1], inv[1] * v[0] + inv[4] * v[1]
+    l = math.hypot(x, y)
+    return (x / l, y / l)
+
+
+def disc(ring):
+    return centroid(ring), math.sqrt(abs(area(ring)) / math.pi)
+
+
+def sweep(ring, c, start):
+    a = [math.atan2(y - c[1], x - c[0]) for x, y in ring]
+    s = 1 if sum(math.remainder(a[i] - a[i - 1], 2 * math.pi) for i in range(len(a))) > 0 else -1
+    k = min(range(len(ring)), key=lambda i: abs(math.remainder(a[i] - start, 2 * math.pi)))
+    ring, a = ring[k:] + ring[:k], a[k:] + a[:k]
+    u, top, out = 0.0, 0.0, [0.0]
+    for i in range(1, len(ring)):
+        u += s * math.remainder(a[i] - a[i - 1], 2 * math.pi)
+        top = min(max(top, u), 2 * math.pi)
+        out.append(top / (2 * math.pi))
+    return ring, out
+
+
+def at(ring, us, u):
+    for i in range(len(ring)):
+        a, b = us[i], us[i + 1] if i + 1 < len(ring) else 1.0
+        if a <= u <= b and b > a:
+            p, q = ring[i], ring[(i + 1) % len(ring)]
+            f = (u - a) / (b - a)
+            return (p[0] + (q[0] - p[0]) * f, p[1] + (q[1] - p[1]) * f)
+    return ring[-1]
+
+
+def morph(src, sc, dst, dc, start, w):
+    if (area(src) < 0) != (area(dst) < 0):
+        dst = dst[::-1]
+    src, su = sweep(src, sc, start)
+    dst, du = sweep(dst, dc, start)
+    marks = sorted([(u, 0, i) for i, u in enumerate(su)] + [(u, 1, i) for i, u in enumerate(du)])
+    out = []
+    for u, kind, i in marks:
+        a, b = (src[i], at(dst, du, u)) if kind == 0 else (at(src, su, u), dst[i])
+        out.append((a[0] * w + b[0] * (1 - w), a[1] * w + b[1] * (1 - w)))
+    return out
+
+
+def shrink(ring, to, w):
+    c = centroid(ring)
+    return [(to[0] + (x - c[0]) * w, to[1] + (y - c[1]) * w) for x, y in ring]
+
+
+def cut_at(ring, n, want):
+    o = centroid(ring)
+    proj = [(p[0] - o[0]) * n[0] + (p[1] - o[1]) * n[1] for p in ring]
+    lo, hi = min(proj), max(proj)
+    for _ in range(60):
+        k = (lo + hi) / 2
+        part = clip(ring, n, k, o)
+        if len(part) >= 3 and share(ring, part) > want:
+            lo = k
+        else:
+            hi = k
+    return (n, hi, o)
+
+
+def holes_of(rings, bi):
+    return [r for i, r in enumerate(rings) if i != bi and inside(centroid(r), rings[bi])]
+
+
+def pair(a, b, axis):
+    key = lambda r: centroid(r)[0] * axis[0] + centroid(r)[1] * axis[1]
+    big = sorted(sorted(b, key=lambda r: -abs(area(r)))[:len(a)], key=key)
+    small = [r for r in b if not any(r is q for q in big)]
+    a = sorted(a, key=key)
+    if len(big) < len(a):
+        return list(zip(a[:len(big)], big)) + [(r, None) for r in a[len(big):]], small
+    return list(zip(a, big)), small
+
+
+def blend(rest, cell, w, share_rest):
+    t, body, eyes = rest
+    lead = [el for el in cell if el.tag == "{%s}path" % NS and not el.get("fill")]
+    if len(lead) != len(cell):
+        raise SystemExit("a morph frame next to the rest pose holds more than plain paths")
+    texts = [svg_rings(el.get("d")) for el in lead]
+    rings = [[parse(r) for r in ts] for ts in texts]
+    k = len(lead) - 1
+    bi = body_of(rings[k])
+    dst = rings[k][bi]
+    (sc, sr), (dc, dr) = disc(body), disc(dst)
+    axis = (t[0], t[3])
+    start = math.atan2(axis[1], axis[0])
+    to = lambda p: (dc[0] + (p[0] - sc[0]) * dr / sr, dc[1] + (p[1] - sc[1]) * dr / sr)
+    back = lambda p: (sc[0] + (p[0] - dc[0]) * sr / dr, sc[1] + (p[1] - dc[1]) * sr / dr)
+    ring = morph(body, sc, dst, dc, start, w)
+    pairs, extra = pair(eyes, holes_of(rings[k], bi), axis)
+    holes = []
+    for a, b in pairs:
+        holes.append(morph(a, centroid(a), b, centroid(b), start, w) if b else shrink(a, to(centroid(a)), w))
+    holes += [shrink(r, back(centroid(r)), 1 - w) for r in extra]
+    holes += [shrink(r, centroid(r), 1 - w) for i, r in enumerate(rings[k]) if i != bi and not inside(centroid(r), dst)]
+    cut = cut_at(ring, turned(t, normal()), share_rest * w)
+    tone = [clip(ring, *cut)] + [h for h in (clip(r, *cut) for r in holes) if len(h) >= 3 and abs(area(h)) > 1]
+    lead[k].set("d", "".join(svg_ring(r) for r in [ring] + holes))
+    attrs = {"fill": TONE, "fill-rule": "evenodd", "d": "".join(svg_ring(r) for r in tone)}
+    if lead[k].get("fill-opacity"):
+        attrs["fill-opacity"] = lead[k].get("fill-opacity")
+    if len(tone[0]) >= 3 and abs(area(tone[0])) > 1:
+        cell.insert(list(cell).index(lead[k]) + 1, ET.Element("{%s}path" % NS, attrs))
+
+
 def body_of(rings):
     return max(range(len(rings)), key=lambda i: abs(area(rings[i])))
 
@@ -205,7 +318,7 @@ class Shape:
             self.ring, self.circle = self.src, None
             self.tone, self.cut = tone_cut(self.src, want)
         self.share = share(self.ring, self.tone)
-        self.frames = self.kept = 0
+        self.frames = self.kept = self.blended = 0
         self.edge = []
         self.nudged = []
 
@@ -254,11 +367,14 @@ class Shape:
             texts[bi] = svg_ring(body)
         for i, r in moved.items():
             texts[i] = svg_ring(r)
-        return "".join(texts), "".join(svg_ring(r) for r in tone)
+        out = [parse(r) for r in texts]
+        eyes = [out[i] for i in range(len(out)) if i != bi and inside(centroid(rings[i]), rings[bi])]
+        return "".join(texts), "".join(svg_ring(r) for r in tone), (t, out[bi], eyes)
 
     def sheet(self, path):
         root = ET.fromstring(gzip.open(path).read())
         changed = False
+        info = {}
         for parent in list(root.iter()):
             for i, el in reversed(list(enumerate(list(parent)))):
                 if el.tag != "{%s}path" % NS or el.get("fill") or el.get("fill-opacity"):
@@ -269,8 +385,29 @@ class Shape:
                     continue
                 self.kept += 1
                 el.set("d", got[0])
+                info[el] = got[2]
                 parent.insert(i + 1, ET.Element("{%s}path" % NS, {"fill": TONE, "fill-rule": "evenodd", "d": got[1]}))
                 changed = True
+        defs = {e.get("id"): e for d in root.findall("{%s}defs" % NS) for e in d}
+        cells = [el for el in root if el.tag == "{%s}g" % NS]
+        state = []
+        for cell in cells:
+            ref = next((e.get(h) for e in cell.iter() for h in HREF if e.get(h)), None)
+            state.append(next((info[p] for p in (defs[ref[1:]] if ref else cell).iter("{%s}path" % NS) if p in info), None))
+        done = set()
+        for i in range(1, len(cells)):
+            for rest, step in ((state[i - 1], 1), (state[i], -1)) if bool(state[i - 1]) != bool(state[i]) else ():
+                if rest is None:
+                    continue
+                for k in range(BLEND):
+                    j = i + k if step == 1 else i - 1 - k
+                    if not 0 <= j < len(cells) or state[j] or j in done:
+                        break
+                    x = (k + 1) / (BLEND + 1)
+                    blend(rest, cells[j], 1 - x * x * (3 - 2 * x), self.share)
+                    done.add(j)
+                    self.blended += 1
+                    changed = True
         if changed:
             with open(path, "wb") as f:
                 f.write(gzip.compress(ET.tostring(root), 9, mtime=0))
@@ -316,7 +453,7 @@ def main(argv):
         manifest["tone"] = True
         with open(os.path.join(marks, name + ".json"), "w") as f:
             f.write(json.dumps(manifest, separators=(",", ":")))
-        print(name, "tone %.4f of the body," % shape.share, "%d of %d paths toned" % (shape.kept, shape.frames) + (", eyes at least %.0f units inside the orb, %d frames' eyes moved in, at most %.0f units" % (min(shape.edge), len(shape.nudged), max(shape.nudged or [0])) if shape.edge else ""))
+        print(name, "tone %.4f of the body," % shape.share, "%d of %d paths toned, %d morph frames blended from the rest pose" % (shape.kept, shape.frames, shape.blended) + (", eyes at least %.0f units inside the orb, %d frames' eyes moved in, at most %.0f units" % (min(shape.edge), len(shape.nudged), max(shape.nudged or [0])) if shape.edge else ""))
     with open(os.path.join(root, "avatars.json"), "w") as f:
         f.write(json.dumps(avatars, indent="\t"))
 
