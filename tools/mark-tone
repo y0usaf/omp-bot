@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+import gzip, json, math, os, re, sys
+import xml.etree.ElementTree as ET
+
+NS = "http://www.w3.org/2000/svg"
+HREF = ("href", "{http://www.w3.org/1999/xlink}href")
+TONE = "#00f"
+LAYER = "*"
+CHORD = (13.0, 94.0)
+STEP = 9.0
+ORBS = {"whale": (1730, 1535, 720)}
+GAP = 21
+SHARE = 0.0555
+ET.register_namespace("", NS)
+ET.register_namespace("xlink", "http://www.w3.org/1999/xlink")
+
+
+def parse(text):
+    n = [int(v) for v in re.findall(r"-?\d+", text)]
+    x, y, pts = n[0], n[1], [(n[0], n[1])]
+    for k in range(2, len(n) - 1, 2):
+        x, y = x + n[k], y + n[k + 1]
+        pts.append((x, y))
+    return pts
+
+
+def rel(pts):
+    pts = [(round(x), round(y)) for x, y in pts]
+    out = [pts[0]]
+    for p in pts[1:]:
+        if p != out[-1]:
+            out.append(p)
+    if len(out) > 1 and out[-1] == out[0]:
+        out.pop()
+    steps = " ".join("%d %d" % (b[0] - a[0], b[1] - a[1]) for a, b in zip(out, out[1:]))
+    return "%d %d" % out[0] + (" " + steps if steps else "")
+
+
+def svg_rings(d):
+    return re.findall(r"M[^M]*", d)
+
+
+def svg_ring(pts):
+    head, _, tail = rel(pts).partition(" ")
+    x, _, rest = tail.partition(" ")
+    return "M%s %s" % (head, x) + ("l" + rest if rest else "") + "z"
+
+
+def area(p):
+    return 0.5 * sum(p[i][0] * p[i - 1][1] - p[i - 1][0] * p[i][1] for i in range(len(p))) * -1
+
+
+def centroid(p):
+    a, cx, cy = 0.0, 0.0, 0.0
+    for i in range(len(p)):
+        x0, y0 = p[i - 1]
+        x1, y1 = p[i]
+        c = x0 * y1 - x1 * y0
+        a, cx, cy = a + c, cx + (x0 + x1) * c, cy + (y0 + y1) * c
+    return cx / (3 * a), cy / (3 * a)
+
+
+def solve(m, v):
+    m = [row[:] + [b] for row, b in zip(m, v)]
+    n = len(m)
+    for i in range(n):
+        k = max(range(i, n), key=lambda r: abs(m[r][i]))
+        m[i], m[k] = m[k], m[i]
+        for r in range(n):
+            if r != i:
+                f = m[r][i] / m[i][i]
+                m[r] = [a - f * b for a, b in zip(m[r], m[i])]
+    return [m[i][n] / m[i][i] for i in range(n)]
+
+
+def fit(src, dst):
+    ata = [[0.0] * 3 for _ in range(3)]
+    bx, by = [0.0] * 3, [0.0] * 3
+    for (x, y), (u, v) in zip(src, dst):
+        row = (x, y, 1.0)
+        for i in range(3):
+            for j in range(3):
+                ata[i][j] += row[i] * row[j]
+            bx[i] += row[i] * u
+            by[i] += row[i] * v
+    a, b, c = solve(ata, bx)
+    d, e, f = solve(ata, by)
+    t = (a, b, c, d, e, f)
+    return t, max(math.hypot(*map(lambda q, w: q - w, apply(t, p), r)) for p, r in zip(src, dst))
+
+
+def apply(t, p):
+    return (t[0] * p[0] + t[1] * p[1] + t[2], t[3] * p[0] + t[4] * p[1] + t[5])
+
+
+def on(c, deg):
+    return (c[0] + c[2] * math.cos(math.radians(deg)), c[1] + c[2] * math.sin(math.radians(deg)))
+
+
+def arc(c, a, b):
+    n = max(2, math.ceil(abs(b - a) / STEP))
+    return [on(c, a + (b - a) * i / n) for i in range(n + 1)]
+
+
+def quad(a, k, b, n=4):
+    return [((1 - t) ** 2 * a[0] + 2 * (1 - t) * t * k[0] + t * t * b[0], (1 - t) ** 2 * a[1] + 2 * (1 - t) * t * k[1] + t * t * b[1]) for t in (i / n for i in range(1, n))]
+
+
+def toward(a, b, d):
+    l = math.hypot(b[0] - a[0], b[1] - a[1])
+    return (a[0] + (b[0] - a[0]) * d / l, a[1] + (b[1] - a[1]) * d / l)
+
+
+def orb(ring, c):
+    tail = [i for i, p in enumerate(ring) if p[0] < c[0] - 1.15 * c[2]]
+    if tail != list(range(tail[0], tail[-1] + 1)):
+        raise SystemExit("the tail is not one run of the outline: %s" % tail)
+    lo, hi = ring[tail[0]], ring[tail[-1]]
+    mid = ((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2)
+    axis = math.degrees(math.atan2(mid[1] - c[1], mid[0] - c[0]))
+    half = math.degrees(math.asin(0.55 * math.hypot(lo[0] - hi[0], lo[1] - hi[1]) / c[2]))
+    up, down = axis + half, axis - half + 360
+    f, fd = 0.14 * c[2], math.degrees(0.14)
+    cu, cd = on(c, up), on(c, down)
+    out = quad(toward(cu, hi, f), cu, on(c, up + fd))
+    out += arc(c, up + fd, down - fd)
+    out += quad(on(c, down - fd), cd, toward(cd, lo, f))
+    out += ring[tail[0]:tail[-1] + 1]
+    return out, c
+
+
+def segment(c):
+    return arc(c, CHORD[0], CHORD[1])
+
+
+def clip(ring, n, k, o):
+    inside = lambda p: (p[0] - o[0]) * n[0] + (p[1] - o[1]) * n[1] >= k
+    out = []
+    for i in range(len(ring)):
+        a, b = ring[i - 1], ring[i]
+        if inside(a) != inside(b):
+            da = (a[0] - o[0]) * n[0] + (a[1] - o[1]) * n[1] - k
+            db = (b[0] - o[0]) * n[0] + (b[1] - o[1]) * n[1] - k
+            t = da / (da - db)
+            out.append((a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t))
+        if inside(b):
+            out.append(b)
+    return out
+
+
+def normal():
+    m = math.radians(sum(CHORD) / 2)
+    return (math.cos(m), math.sin(m))
+
+
+def share(ring, part):
+    return abs(area(part)) / abs(area(ring))
+
+
+def tone_cut(ring, want):
+    n, o = normal(), centroid(ring)
+    proj = [(p[0] - o[0]) * n[0] + (p[1] - o[1]) * n[1] for p in ring]
+    lo, hi = min(proj), max(proj)
+    for _ in range(60):
+        k = (lo + hi) / 2
+        part = clip(ring, n, k, o)
+        if len(part) >= 3 and share(ring, part) > want:
+            lo = k
+        else:
+            hi = k
+    return clip(ring, n, lo, o), (n, lo, o)
+
+
+def inside(p, ring):
+    hit = False
+    for i in range(len(ring)):
+        (x0, y0), (x1, y1) = ring[i - 1], ring[i]
+        if (y0 > p[1]) != (y1 > p[1]) and p[0] < x0 + (p[1] - y0) * (x1 - x0) / (y1 - y0):
+            hit = not hit
+    return hit
+
+
+def invert(t):
+    det = t[0] * t[4] - t[1] * t[3]
+    return (t[4] / det, -t[1] / det, (t[1] * t[5] - t[4] * t[2]) / det, -t[3] / det, t[0] / det, (t[3] * t[2] - t[0] * t[5]) / det), math.sqrt(abs(det))
+
+
+def body_of(rings):
+    return max(range(len(rings)), key=lambda i: abs(area(rings[i])))
+
+
+class Shape:
+    def __init__(self, marks, name, make_orb, want):
+        self.dir = os.path.join(marks, name)
+        rest = ET.fromstring(gzip.open(os.path.join(self.dir, "rest.svgz")).read())
+        path = next(rest.iter("{%s}path" % NS))
+        rings = [parse(r) for r in svg_rings(path.get("d"))]
+        self.src = rings[body_of(rings)]
+        if make_orb:
+            self.ring, c = orb(self.src, ORBS[name])
+            self.tone = segment(c)
+            self.cut = (normal(), c[2] * math.cos(math.radians((CHORD[1] - CHORD[0]) / 2)), c[:2])
+            self.circle = c
+        else:
+            self.ring, self.circle = self.src, None
+            self.tone, self.cut = tone_cut(self.src, want)
+        self.share = share(self.ring, self.tone)
+        self.frames = self.kept = 0
+        self.edge = []
+        self.nudged = []
+
+    def match(self, ring):
+        if len(ring) != len(self.src):
+            return None
+        t, err = fit(self.src, ring)
+        return t if err < 3 else None
+
+    def moved(self, t, rings, bi):
+        inv, scale = invert(t)
+        eyes = {i: [apply(inv, p) for p in r] for i, r in enumerate(rings) if i != bi and inside(centroid(r), rings[bi])}
+        shift = (0.0, 0.0)
+        if self.circle and eyes:
+            c = self.circle
+            for _ in range(4):
+                far = max((p for r in eyes.values() for p in r), key=lambda p: math.hypot(p[0] + shift[0] - c[0], p[1] + shift[1] - c[1]))
+                d = math.hypot(far[0] + shift[0] - c[0], far[1] + shift[1] - c[1])
+                if d <= c[2] - GAP:
+                    break
+                k = (d - c[2] + GAP + 1) / d
+                shift = (shift[0] - (far[0] + shift[0] - c[0]) * k, shift[1] - (far[1] + shift[1] - c[1]) * k)
+            self.edge.append(min(c[2] - math.hypot(p[0] + shift[0] - c[0], p[1] + shift[1] - c[1]) for r in eyes.values() for p in r) * scale)
+        move = (round(t[0] * shift[0] + t[1] * shift[1]), round(t[3] * shift[0] + t[4] * shift[1]))
+        if move != (0, 0):
+            self.nudged.append(math.hypot(*move))
+        tone = [[apply(t, p) for p in self.tone]]
+        moved = {}
+        for i, r in eyes.items():
+            if move != (0, 0):
+                moved[i] = [(x + move[0], y + move[1]) for x, y in rings[i]]
+            hole = clip([apply(inv, p) for p in moved.get(i, rings[i])], *self.cut)
+            if len(hole) >= 3 and abs(area(hole)) > 1:
+                tone.append([apply(t, p) for p in hole])
+        return [apply(t, p) for p in self.ring], tone, moved
+
+    def toned(self, d):
+        texts = svg_rings(d)
+        rings = [parse(r) for r in texts]
+        bi = body_of(rings)
+        t = self.match(rings[bi])
+        if t is None:
+            return None
+        body, tone, moved = self.moved(t, rings, bi)
+        if self.circle:
+            texts[bi] = svg_ring(body)
+        for i, r in moved.items():
+            texts[i] = svg_ring(r)
+        return "".join(texts), "".join(svg_ring(r) for r in tone)
+
+    def sheet(self, path):
+        root = ET.fromstring(gzip.open(path).read())
+        changed = False
+        for parent in list(root.iter()):
+            for i, el in reversed(list(enumerate(list(parent)))):
+                if el.tag != "{%s}path" % NS or el.get("fill") or el.get("fill-opacity"):
+                    continue
+                self.frames += 1
+                got = self.toned(el.get("d"))
+                if got is None:
+                    continue
+                self.kept += 1
+                el.set("d", got[0])
+                parent.insert(i + 1, ET.Element("{%s}path" % NS, {"fill": TONE, "fill-rule": "evenodd", "d": got[1]}))
+                changed = True
+        if changed:
+            with open(path, "wb") as f:
+                f.write(gzip.compress(ET.tostring(root), 9, mtime=0))
+
+    def frame(self, text):
+        layers = text.split(";")
+        op, _, body = layers[0].partition("~")
+        texts = body.split("|")
+        rings = [parse(r) for r in texts]
+        bi = body_of(rings)
+        t, err = fit(self.src, rings[bi])
+        if err > 3:
+            raise SystemExit("an avatars.json frame is not the rest outline moved: %g" % err)
+        moved, tone, eyes = self.moved(t, rings, bi)
+        if self.circle:
+            texts[bi] = rel(moved)
+        for i, r in eyes.items():
+            texts[i] = rel(r)
+        layers[0] = op + "~" + "|".join(texts)
+        return ";".join(layers + [LAYER + "~" + "|".join(rel(r) for r in tone)])
+
+
+def main(argv):
+    root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tern")
+    marks = os.path.join(root, "marks")
+    orbs = [a[len("--orb="):] for a in argv if a.startswith("--orb=")]
+    names = orbs + [a for a in argv if not a.startswith("--")]
+    with open(os.path.join(root, "avatars.json")) as f:
+        avatars = json.load(f)
+    for name in names:
+        with open(os.path.join(marks, name + ".json")) as f:
+            manifest = json.load(f)
+        if manifest.get("tone"):
+            raise SystemExit(name + " already has a second tone")
+        shape = Shape(marks, name, name in orbs, SHARE)
+        for sheet in sorted(os.listdir(shape.dir)):
+            if sheet.endswith(".svgz") and not re.search(r"\.\d+\.svgz$", sheet):
+                shape.sheet(os.path.join(shape.dir, sheet))
+        mark = avatars["marks"][name]
+        mark["rest"] = shape.frame(mark["rest"])
+        mark["hero"]["frame"] = shape.frame(mark["hero"]["frame"])
+        mark["still"]["frame"] = shape.frame(mark["still"]["frame"])
+        manifest["tone"] = True
+        with open(os.path.join(marks, name + ".json"), "w") as f:
+            f.write(json.dumps(manifest, separators=(",", ":")))
+        print(name, "tone %.4f of the body," % shape.share, "%d of %d paths toned" % (shape.kept, shape.frames) + (", eyes at least %.0f units inside the orb, %d frames' eyes moved in, at most %.0f units" % (min(shape.edge), len(shape.nudged), max(shape.nudged or [0])) if shape.edge else ""))
+    with open(os.path.join(root, "avatars.json"), "w") as f:
+        f.write(json.dumps(avatars, indent="\t"))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

@@ -8,3 +8,5 @@ Licensed under the Apache License, Version 2.0 (see DS-Bot-LICENSE).
 
 Changed by omp-bot: each outline is scaled into omp-bot's mark frame, drawn in black with omp-bot's
 eyes at DS Bot's eye spots, and moved frame by frame along the blob mark's flipbooks.
+The whale's body is redrawn as a circle joined to DS Bot's tail, and DS Bot's belly decal is drawn as a
+second tone on the frames that move the rest pose (tools/mark-tone).

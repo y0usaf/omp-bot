@@ -8,6 +8,7 @@ local TINTS = { "purple", "teal", "orange", "pink", "blue", "green", "yellow", "
 local TABS = tern.plugin.data .. "/../agent-tabs/kv.json"
 local AVATAR = tern.json.decode(tern.fs.read(tern.plugin.dir .. "/avatars.json"))
 local PARTS = { "shape", "tint", "shading" }
+local TONE: "white" | "black" | "tint" = "tint"
 local LOOKS_PATH = (tern.getenv("XDG_CONFIG_HOME") or ((tern.getenv("HOME") or "") .. "/.config")) .. "/omp-bot/looks.json"
 local LOOK_ZOOM = "200.124%"
 local LOOK_EDGE = "drop-shadow(0.75px 0 0 rgba(30, 34, 43, 0.85)) drop-shadow(-0.75px 0 0 rgba(30, 34, 43, 0.85)) drop-shadow(0 0.75px 0 rgba(30, 34, 43, 0.85)) drop-shadow(0 -0.75px 0 rgba(30, 34, 43, 0.85))"
@@ -80,9 +81,9 @@ local function num(n: number): string
 	return string.format("%.6g", n)
 end
 
-local layers: { [string]: { string } } = {}
+local layers: { [string]: { { tail: string, tone: boolean } } } = {}
 
-local function paths(frame: string, ink: string): string
+local function paths(frame: string, ink: string, tone: string?): string
 	local tails = layers[frame]
 	if not tails then
 		tails = {}
@@ -93,13 +94,14 @@ local function paths(frame: string, ink: string): string
 				local x, y, rest = string.match(ring, "^(%S+) (%S+) ?(.*)$")
 				d[#d + 1] = "M" .. x .. " " .. y .. (rest ~= "" and ("l" .. rest) or "") .. "z"
 			end
-			tails[#tails + 1] = "' fill-rule='evenodd'" .. (op ~= "" and (" fill-opacity='" .. op .. "'") or "") .. " d='" .. table.concat(d) .. "'/>"
+			local toned = op == "*"
+			tails[#tails + 1] = { tone = toned, tail = "' fill-rule='evenodd'" .. ((op ~= "" and not toned) and (" fill-opacity='" .. op .. "'") or "") .. " d='" .. table.concat(d) .. "'/>" }
 		end
 		layers[frame] = tails
 	end
 	local out = {}
-	for i, tail in ipairs(tails) do
-		out[i] = "<path fill='" .. ink .. tail
+	for i, layer in ipairs(tails) do
+		out[i] = "<path fill='" .. (layer.tone and tone or ink) .. layer.tail
 	end
 	return table.concat(out)
 end
@@ -172,7 +174,7 @@ if LOOKS then
 	tern.css("looks", ":root { " .. table.concat(vars, " ") .. " }\n:root:not([data-theme='dark']) { --omp-look-edge: " .. LOOK_EDGE .. "; }")
 end
 
-local function placed(frame: string, ink: string, units: number, q: number, size: number, defs: string?): string
+local function placed(frame: string, ink: string, tone: string, units: number, q: number, size: number, defs: string?): string
 	local canvas = size * 0.92 / 0.6
 	local pitch = math.ceil(canvas)
 	if (pitch - size) % 2 == 1 then
@@ -180,7 +182,7 @@ local function placed(frame: string, ink: string, units: number, q: number, size
 	end
 	local offset = num((pitch - canvas) / 2)
 	local p = num(pitch)
-	return url("<svg xmlns='http://www.w3.org/2000/svg' width='" .. p .. "' height='" .. p .. "' viewBox='0 0 " .. p .. " " .. p .. "'>" .. (defs or "") .. "<g transform='translate(" .. offset .. " " .. offset .. ") scale(" .. num(canvas / (units * q)) .. ")'>" .. paths(frame, ink) .. "</g></svg>")
+	return url("<svg xmlns='http://www.w3.org/2000/svg' width='" .. p .. "' height='" .. p .. "' viewBox='0 0 " .. p .. " " .. p .. "'>" .. (defs or "") .. "<g transform='translate(" .. offset .. " " .. offset .. ") scale(" .. num(canvas / (units * q)) .. ")'>" .. paths(frame, ink, tone) .. "</g></svg>")
 end
 
 local function rgb(hex: string): { number }
@@ -195,20 +197,35 @@ local function toward(hex: string, to: number, t: number): string
 	return out
 end
 
-local function painted(ink: string, shaded: boolean): (string, string)
-	if not shaded then
-		return ink, ""
+local function second(ink: string): string
+	if TONE == "white" then
+		return "#ffffff"
+	elseif TONE == "black" then
+		return "#000000"
 	end
-	return "url(#s)", "<defs><linearGradient id='s' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='" .. toward(ink, 1, 0.3) .. "'/><stop offset='0.55' stop-color='" .. ink .. "'/><stop offset='1' stop-color='" .. toward(ink, 0, 0.2) .. "'/></linearGradient></defs>"
+	return toward(ink, 1, 0.78)
+end
+
+local function gradient(id: string, ink: string): string
+	return "<linearGradient id='" .. id .. "' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='" .. toward(ink, 1, 0.3) .. "'/><stop offset='0.55' stop-color='" .. ink .. "'/><stop offset='1' stop-color='" .. toward(ink, 0, 0.2) .. "'/></linearGradient>"
+end
+
+local function painted(ink: string, shaded: boolean): (string, string, string)
+	if not shaded then
+		return ink, second(ink), ""
+	end
+	return "url(#s)", "url(#t)", "<defs>" .. gradient("s", ink) .. gradient("t", second(ink)) .. "</defs>"
 end
 
 local SHADE = "box-shadow: inset 0.29em 0.25em 0.25em -0.07em rgba(255, 255, 255, 0.3), inset 0 0 0 0.72em rgba(255, 255, 255, 0.12) !important; "
 
-local function tinted(ink: string, shaded: boolean): string
+local function tinted(ink: string, shaded: boolean, tone: string?): string
 	local gain = shaded and 1.2 or 0
 	local rows = {}
-	for _, c in ipairs(rgb(ink)) do
-		rows[#rows + 1] = num(gain) .. " 0 0 0 " .. num(c - gain * 0.15)
+	local far = rgb(tone or ink)
+	for i, c in ipairs(rgb(ink)) do
+		local d = tone and far[i] - c or 0
+		rows[#rows + 1] = num(gain - d) .. " 0 " .. num(d) .. " 0 " .. num(c - gain * 0.15)
 	end
 	rows[#rows + 1] = shaded and "0 0 0 1.667 -0.667" or "0 0 0 1 0"
 	return "filter: color-matrix(" .. table.concat(rows, " ") .. ") !important; " .. (shaded and SHADE or "")
@@ -216,8 +233,8 @@ end
 
 local function still(mark: any, ink: string, shaded: boolean?): string
 	local b = mark.still.box
-	local fill, defs = painted(ink, shaded == true)
-	return url("<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='" .. num(b[1]) .. " " .. num(b[2]) .. " " .. num(b[3]) .. " " .. num(b[4]) .. "'>" .. defs .. "<g transform='scale(" .. num(1 / mark.q) .. ")'>" .. paths(mark.still.frame, fill) .. "</g></svg>")
+	local fill, tone, defs = painted(ink, shaded == true)
+	return url("<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='" .. num(b[1]) .. " " .. num(b[2]) .. " " .. num(b[3]) .. " " .. num(b[4]) .. "'>" .. defs .. "<g transform='scale(" .. num(1 / mark.q) .. ")'>" .. paths(mark.still.frame, fill, tone) .. "</g></svg>")
 end
 
 local function face(bot: Bot, theme: string): string
@@ -228,8 +245,8 @@ end
 local function hero(bot: Bot, theme: string): string
 	local got = look(bot)
 	local mark = AVATAR.marks[got.shape]
-	local fill, defs = painted((got.ink :: any)[theme], got.shaded)
-	return placed(mark.hero.frame, fill, mark.hero.canvas, mark.q, 72, defs)
+	local fill, tone, defs = painted((got.ink :: any)[theme], got.shaded)
+	return placed(mark.hero.frame, fill, tone, mark.hero.canvas, mark.q, 72, defs)
 end
 
 local function quote(s: string): string
@@ -318,6 +335,10 @@ local function shape_manifest(shape: string): any
 	return manifests[shape]
 end
 moods.init({ hash = mix, manifest = shape_manifest, epoch = EPOCH })
+
+local function toned(shape: string, ink: string): string?
+	return if shape_manifest(shape).tone then second(ink) else nil
+end
 
 local function state_anim(manifest: any, st: string): string?
 	local intro, loop
@@ -429,12 +450,13 @@ local function show_avatars(bots: { Bot })
 				local root = theme == "dark" and ":root[data-theme='dark']:not(#bot):not(#mk) " or ":root:not(#bot):not(#mk) "
 				local own = theme == "dark" and ":root[data-theme='dark']:not(#bot):not(#mk):not(#mk3) " or ":root:not(#bot):not(#mk):not(#mk3) "
 				local ink = (got.ink :: any)[theme]
+				local tone = toned(got.shape, ink)
 				rules[#rules + 1] = own .. still_sel .. " { background-image: " .. face(bot, theme) .. "; }"
-				rules[#rules + 1] = own .. top .. "::after { " .. tinted(ink, got.shaded) .. "}"
+				rules[#rules + 1] = own .. top .. "::after { " .. tinted(ink, got.shaded, tone) .. "}"
 				rules[#rules + 1] = own .. hero_sel .. "::before { background-image: " .. hero(bot, theme) .. "; }"
 				rules[#rules + 1] = root .. live_sel .. " { --mk-ink: " .. ink .. "; }"
-				if got.shaded then
-					rules[#rules + 1] = own .. live_sel .. "::before { left: 0 !important; " .. tinted(ink, true) .. "}"
+				if got.shaded or tone then
+					rules[#rules + 1] = own .. live_sel .. "::before { left: 0 !important; " .. tinted(ink, got.shaded, tone) .. "}"
 				end
 			end
 		end
@@ -484,6 +506,8 @@ local PHONE = ":root.tn-phone:not(#bot):not(#mk) "
 local PHONE_MARKS = ":root.tn-phone:not(#bot):not(#mk):not(#mk2) "
 local PHONE_MARKS_DARK = ":root.tn-phone[data-theme='dark']:not(#bot):not(#mk):not(#mk2) "
 local PHONE_STILL = ":root.tn-phone.sf-still:not(#bot):not(#mk):not(#mk2) "
+local PHONE_TONE = ":root.tn-phone:not(#bot):not(#mk):not(#mk2):not(#mk3) "
+local PHONE_TONE_DARK = ":root.tn-phone[data-theme='dark']:not(#bot):not(#mk):not(#mk2):not(#mk3) "
 local REMOTE_MARK_TOML = 'schema = 1\nid = "omp-bot-remote-%s"\nname = "omp bots remote %s"\nversion = "0.1.0"\ndescription = "The %s bots\' moving marks for windows attached to this machine from a phone, written by omp-bot from bots.json."\nwindow = "window.luau"\nstyles = ["marks.css"]\n'
 local REMOTE_CAP = 256 * 1024
 local PHONE_TILE = 200
@@ -634,6 +658,13 @@ local function phone_marks(shape: string, group: { Bot }, bare: boolean?): strin
 		tops[#tops + 1] = top
 		rules[#rules + 1] = PHONE_MARKS .. card .. ", " .. PHONE_MARKS .. live .. " { --mk-ink: " .. ink.light .. "; }"
 		rules[#rules + 1] = PHONE_MARKS_DARK .. card .. ", " .. PHONE_MARKS_DARK .. live .. " { --mk-ink: " .. ink.dark .. "; }"
+		if manifest.tone then
+			for _, theme in ipairs({ "light", "dark" }) do
+				local root = theme == "dark" and PHONE_TONE_DARK or PHONE_TONE
+				local c = (ink :: any)[theme]
+				rules[#rules + 1] = root .. card .. "::before { left: -" .. num((PHONE_TILE - 100) / 2) .. "% !important; " .. tinted(c, false, second(c)) .. "}"
+			end
+		end
 	end
 	local function each(root: string, tail: string, list: { string }?): string
 		local out = {}
@@ -802,11 +833,12 @@ local function show_remote(bots: { Bot })
 			for _, theme in ipairs({ "light", "dark" }) do
 				local root = theme == "dark" and ":root.tn-phone[data-theme='dark']:not(#bot):not(#mk) " or PHONE
 				local ink = (got.ink :: any)[theme]
+				local tone = toned(got.shape, ink)
 				rules[#rules + 1] = root .. card .. ", " .. root .. still_sel .. paint:format(face(bot, theme))
-				rules[#rules + 1] = root .. top .. "::after { " .. tinted(ink, got.shaded) .. "}"
+				rules[#rules + 1] = root .. top .. "::after { " .. tinted(ink, got.shaded, tone) .. "}"
 				rules[#rules + 1] = root .. hero_sel .. "::before { background-image: " .. hero(bot, theme) .. "; }"
-				if got.shaded then
-					rules[#rules + 1] = root .. live_sel .. "::before { left: 0 !important; " .. tinted(ink, true) .. "}"
+				if got.shaded or tone then
+					rules[#rules + 1] = root .. live_sel .. "::before { left: 0 !important; " .. tinted(ink, got.shaded, tone) .. "}"
 				end
 			end
 		end
@@ -961,9 +993,10 @@ local function show_faces(cx: WindowCx?, full: boolean?)
 				rules[#rules + 1] = ":root:not(#bot) " .. selector .. " { --mk-ink: " .. got.ink.light .. "; }"
 				rules[#rules + 1] = ":root[data-theme='dark']:not(#bot) " .. selector .. " { --mk-ink: " .. got.ink.dark .. "; }"
 				rules[#rules + 1] = LOOKED .. selector .. "::before { background-image: url(\"marks/" .. got.shape .. "/rest.svgz\"); left: -1000px !important; filter: drop-shadow(1000px 0 0 var(--mk-ink, transparent)) !important; }"
-				if got.shaded then
-					rules[#rules + 1] = ":root:not(#bot):not(#mk):not(#mk3):not(#mk4) " .. selector .. "::before { left: 0 !important; " .. tinted(got.ink.light, true) .. "}"
-					rules[#rules + 1] = ":root[data-theme='dark']:not(#bot):not(#mk):not(#mk3):not(#mk4) " .. selector .. "::before { left: 0 !important; " .. tinted(got.ink.dark, true) .. "}"
+				local tone = toned(got.shape, got.ink.light)
+				if got.shaded or tone then
+					rules[#rules + 1] = ":root:not(#bot):not(#mk):not(#mk3):not(#mk4) " .. selector .. "::before { left: 0 !important; " .. tinted(got.ink.light, got.shaded, tone) .. "}"
+					rules[#rules + 1] = ":root[data-theme='dark']:not(#bot):not(#mk):not(#mk3):not(#mk4) " .. selector .. "::before { left: 0 !important; " .. tinted(got.ink.dark, got.shaded, toned(got.shape, got.ink.dark)) .. "}"
 				end
 				pane_bots[pane.pane] = { name = bot.name, shape = got.shape }
 				if full or not seen[pane.pane] then
