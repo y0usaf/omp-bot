@@ -185,7 +185,7 @@
 :root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble'] > .sf-card-head,
 :root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble'] > .sf-card-body {
 	margin: 0;
-	border: 0;
+	border: 1px solid var(--bubble-ring, transparent);
 	background: var(--bubble-wash, var(--carly-in, var(--panel)));
 	box-shadow: none;
 }
@@ -198,6 +198,9 @@
 }
 :root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble'].collapsed > .sf-card-head {
 	border-radius: 16px;
+}
+:root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble']:not(.collapsed) > .sf-card-head {
+	border-bottom: 0;
 }
 :root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble'] > .sf-card-head > .sf-chev {
 	color: var(--bubble-ink, var(--t2));
@@ -215,6 +218,7 @@
 :root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble'] > .sf-card-body {
 	padding: 2px 13px 10px;
 	border-radius: 0 0 16px 16px;
+	border-top: 0;
 }
 :root.tn-phone .sf-chat-reader:not(.sf-folded) .sf-kbd[data-role='omp.composer.send'].sf-kbd-tap {
 	color: var(--bot-send-ink, var(--t1));

@@ -27,7 +27,9 @@ CARD = ROBERT + " > .sf-card[data-role='omp.bot.bubble']"
 HEAD = CARD + " > .sf-card-head"
 BODY = CARD + " > .sf-card-body"
 OTHER = REGAL + " > .sf-card[data-role='omp.bot.bubble']"
-WASH = {"light": (235, 226, 253), "dark": (49, 38, 70)}
+WASH = {"light": (215, 196, 251), "dark": (67, 43, 112)}
+RING = {"light": (155, 109, 244), "dark": (110, 55, 211)}
+SHOTS = os.environ.get("BUBBLE_SHOTS")
 REPLY = "[data-role^='omp.assistant'] > .sf-md"
 
 
@@ -109,6 +111,21 @@ class BoardMentionTest(unittest.TestCase):
             time.sleep(0.25)
         serve.ctl("wait", "1500")
 
+    def keep(self, serve, name, selector):
+        if SHOTS:
+            os.makedirs(SHOTS, exist_ok=True)
+            png = serve.ctl("shot", name)["png"]
+            with open(os.path.join(SHOTS, name + ".json"), "w", encoding="utf-8") as fh:
+                json.dump({"png": png, "rect": self.one(serve, selector)["rect"]}, fh)
+            shutil.copy(png, os.path.join(SHOTS, name + ".full.png"))
+
+    def tinted(self, serve, selector, theme):
+        top = self.one(serve, selector)
+        wash = rgb(top["backgroundColor"])
+        self.assertGreaterEqual(max(wash) - min(wash), 40, selector + " is too grey to show its bot's colour in " + theme)
+        ring = rgb(top["borderTopColor"] if "borderTopColor" in top else top.get("borderColor", "rgb(0,0,0)"))
+        return wash, ring
+
     def one(self, serve, selector):
         found = serve.ctl("dump", selector)["elements"]
         self.assertEqual(len(found), 1, selector)
@@ -155,13 +172,16 @@ class BoardMentionTest(unittest.TestCase):
                 serve.ctl("wait", "400")
                 top = self.one(serve, HEAD)
                 self.assertEqual(rgb(top["backgroundColor"]), WASH[theme], "the folded bubble is not Robert's wash in " + theme)
+                self.tinted(serve, HEAD, theme)
+                self.tinted(serve, OTHER + " > .sf-card-head", theme)
+                self.keep(serve, "desktop-" + theme + "-collapsed", CARD)
                 self.assertNotEqual(self.one(serve, OTHER + " > .sf-card-head")["backgroundColor"], top["backgroundColor"], "Regal's bubble has Robert's colour in " + theme)
                 for who in (ROBERT, REGAL):
                     under = rgb(self.one(serve, who + " .sf-card-head")["backgroundColor"])
                     self.assertGreaterEqual(contrast(rgb(self.one(serve, who + " [data-role='omp.bot.bubble.name']")["color"]), under), 4.5, who + "'s name is hard to read in " + theme)
                 name = rgb(self.one(serve, CARD + " [data-role='omp.bot.bubble.name']")["color"])
                 if theme == "light":
-                    self.assertEqual(name, RGB, "Robert's name is not in his tint in light")
+                    self.assertTrue(all(n <= c for n, c in zip(name, RGB)) and name.index(max(name)) == RGB.index(max(RGB)), "Robert's name is not his tint deepened for light")
                 else:
                     self.assertTrue(all(n >= c for n, c in zip(name, RGB)) and name != RGB, "Robert's name is not his tint lifted for dark")
                 png = serve.ctl("shot", "mention-" + theme)["png"]
@@ -169,7 +189,7 @@ class BoardMentionTest(unittest.TestCase):
             serve.ctl("appearance", "light")
             serve.ctl("wait", "400")
             self.toggle(serve, OTHER, True)
-            line = self.one(serve, OTHER + " > .sf-card-body")["rect"][3] - 12
+            line = self.one(serve, OTHER + " > .sf-card-body")["rect"][3] - 13
             self.toggle(serve, CARD, True)
             card = self.one(serve, CARD)
             self.assertNotIn("collapsed", card["path"].rsplit(">", 1)[-1])
@@ -177,7 +197,7 @@ class BoardMentionTest(unittest.TestCase):
             self.assertTrue(under["visible"], "the opened bubble does not show its body")
             body = serve.ctl("tree", BODY)["nodes"][0]["text"]
             self.assertIn("Line 1 of Robert's report", body)
-            self.assertEqual(round((under["rect"][3] - 12) / line), 24, "the opened mention does not show all 24 lines")
+            self.assertEqual(round((under["rect"][3] - 13) / line), 24, "the opened mention does not show all 24 lines")
             self.assertEqual(card["rect"][0], pill[0], "the opened bubble left the bot side")
             self.assertLessEqual(card["rect"][2], 560, "the opened bubble is wider than a chat bubble")
             for theme in ("light", "dark"):
@@ -188,6 +208,8 @@ class BoardMentionTest(unittest.TestCase):
                 self.assertEqual(rgb(top["backgroundColor"]), WASH[theme], "the opened head is not Robert's wash in " + theme)
                 self.assertEqual((top["rect"][0], top["rect"][2], round(top["rect"][1] + top["rect"][3])), (under["rect"][0], under["rect"][2], round(under["rect"][1])), "the head does not sit on top of the body in " + theme)
                 self.assertGreater(contrast(rgb(self.one(serve, BODY + " .md p")["color"]), WASH[theme]), 7, "the text on Robert's bubble is hard to read in " + theme)
+                self.assertGreaterEqual(contrast(rgb(self.one(serve, CARD + " [data-role='omp.bot.bubble.name']")["color"]), WASH[theme]), 4.5, "Robert's opened name is hard to read in " + theme)
+                self.keep(serve, "desktop-" + theme + "-expanded", CARD)
             self.toggle(serve, OTHER, False)
             self.assertNotIn("collapsed", self.one(serve, CARD)["path"].rsplit(">", 1)[-1], "closing Regal's bubble closed Robert's")
             self.toggle(serve, CARD, False)
@@ -215,10 +237,27 @@ class BoardMentionTest(unittest.TestCase):
             pill = self.one(serve, CARD)["rect"]
             self.assertEqual(pill[0], self.one(serve, REPLY)["rect"][0], "Robert's bubble does not sit on the bot side on a phone")
             self.assertLess(pill[2], view[2] * 0.75, "Robert's folded bubble fills the phone")
+            for theme in ("light", "dark"):
+                serve.ctl("appearance", theme)
+                serve.ctl("wait", "400")
+                self.assertEqual(rgb(self.one(serve, HEAD)["backgroundColor"]), WASH[theme], "the phone pill is not Robert's wash in " + theme)
+                self.tinted(serve, HEAD, theme)
+                self.assertGreaterEqual(contrast(rgb(self.one(serve, CARD + " [data-role='omp.bot.bubble.name']")["color"]), WASH[theme]), 4.5, "Robert's name is hard to read on a phone in " + theme)
+                self.keep(serve, "phone-" + theme + "-collapsed", CARD)
+            serve.ctl("appearance", "light")
+            serve.ctl("wait", "400")
             self.toggle(serve, CARD, True)
             card = self.one(serve, CARD)["rect"]
             self.assertTrue(self.one(serve, BODY)["visible"], "the opened bubble does not show its body on a phone")
             self.assertLessEqual(card[0] + card[2], view[0] + view[2], "the opened bubble runs off the phone")
+            for theme in ("light", "dark"):
+                serve.ctl("appearance", theme)
+                serve.ctl("wait", "400")
+                self.assertEqual(rgb(self.one(serve, BODY)["backgroundColor"]), WASH[theme], "the phone bubble is not Robert's wash in " + theme)
+                self.assertGreater(contrast(rgb(self.one(serve, BODY + " .md p")["color"]), WASH[theme]), 7, "the text on Robert's phone bubble is hard to read in " + theme)
+                self.keep(serve, "phone-" + theme + "-expanded", CARD)
+            serve.ctl("appearance", "light")
+            serve.ctl("wait", "400")
             self.toggle(serve, CARD, False)
             self.assertTrue(self.folded(serve, CARD), "a second tap did not fold Robert's bubble on a phone")
         finally:
