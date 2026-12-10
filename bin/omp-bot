@@ -203,7 +203,9 @@ reclaim_detached() {
 }
 again() {
 	shift $(($# - nargs))
-	next=$(command -v omp-bot 2>/dev/null) || next=$root/bin/omp-bot
+	[ -z "$summariser" ] || { kill "$summariser" && wait "$summariser"; } 2>/dev/null || true
+	next=${OMP_BOT_LAUNCHER:-$(command -v omp-bot 2>/dev/null)} || next=
+	[ -x "$next" ] || next=$root/bin/omp-bot
 	exec "$next" "$name" "$@"
 }
 set -- -e "$root/omp/core.ts" -e "$root/omp/wake.ts" -e "$root/omp/cwd.ts" -e "$root/omp/done.ts" -e "$root/omp/supervise.ts" --config "$root/omp/demo.yml" --session-dir "$dir/sessions" "$@"
@@ -238,8 +240,7 @@ while :; do
 	if [ -n "${boxed:-}" ] && ! why=$("$root/bin/omp-bot-health"); then
 		echo "omp-bot: $name lost its box ($why); it carries on here once the box answers again…" >&2
 		until "$root/bin/omp-bot-health" >/dev/null; do sleep 5; done
-		[ -z "${TERN_PANE:-}" ] || again "$@"
-		continue
+		again "$@"
 	fi
 	case $starts in
 	1) delay=2 ;;

@@ -69,7 +69,8 @@ export default function core(pi) {
 				relaunch(`omp-bot: ${LOOP_ABORTS} aborted turns in a row, restarting`);
 				return;
 			}
-			if (!existsSync(restart) || !ctx?.isIdle()) return;
+			if (!existsSync(restart) || !ctx?.isIdle() || ctx.hasPendingMessages?.()) return;
+			if ((ctx.getAsyncJobSnapshot?.()?.running.length ?? 0) > 0) return;
 			rmSync(restart, { force: true });
 			relaunch();
 		}, 1000);

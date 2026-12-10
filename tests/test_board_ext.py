@@ -1,0 +1,102 @@
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+from test_omp_board import Harness
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BUN = shutil.which("bun")
+
+
+@unittest.skipUnless(BUN, "needs bun")
+class BoardExtensionTests(unittest.TestCase):
+    def setUp(self):
+        self.h = Harness()
+        self.seq = self.h.post("Alpha", topic="t/ext", to=["Bravo"], body="hello")["seq"]
+
+    def tearDown(self):
+        self.h.close()
+
+    def run_scenario(self, name):
+        env = self.h.env()
+        env.update(
+            OMP_BOARD_TOKEN=self.h.tokens["Bravo"],
+            OMP_BOARD_SOCK=self.h.sock,
+            OMP_BOT_NAME="Bravo",
+            OMP_BOT_STATE=os.path.join(self.h.tmp, "bots-state"),
+        )
+        out = subprocess.run(
+            [BUN, os.path.join(ROOT, "tests", "ext_harness.ts"), name],
+            env=env, cwd=self.h.tmp, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout.strip().splitlines()[-1])
+
+    def acked(self):
+        return [row["acked"] for row in self.h.mentions(self.seq) if row["bot"] == "Bravo"]
+
+    def test_subagent_factory_does_not_steal_mentions(self):
+        self.assertEqual(self.run_scenario("route"), {"main": 1, "child": 0})
+
+    def test_turn_parked_on_async_work_acks(self):
+        self.assertEqual(self.run_scenario("parked"), {"main": 1})
+        self.assertEqual(self.acked(), [1])
+
+    def test_plain_continuation_does_not_ack(self):
+        self.assertEqual(self.run_scenario("continuing"), {"main": 1})
+        self.assertEqual(self.acked(), [0])
+
+    def test_error_backs_off_even_when_continuing(self):
+        self.assertEqual(self.run_scenario("errored"), {"main": 1})
+
+    def test_undelivered_mentions_stop_after_three_sends(self):
+        self.assertEqual(self.run_scenario("unstarted"), {"main": 3, "warned": 1})
+
+    def test_restart_waits_for_jobs_and_queued_messages(self):
+        self.assertEqual(
+            self.run_scenario("jobs"),
+            {
+                "busy": {"shutdowns": 0, "kept": True},
+                "queued": {"shutdowns": 0, "kept": True},
+                "idle": {"shutdowns": 1, "kept": False},
+            },
+        )
+
+
+class RelaunchTests(unittest.TestCase):
+    def test_relaunch_execs_configured_launcher(self):
+        tmp = tempfile.mkdtemp(prefix="omp-bot-relaunch-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        state = os.path.join(tmp, "state")
+        os.makedirs(state)
+        with open(os.path.join(state, "bots.json"), "w") as fh:
+            json.dump([{"name": "Bravo", "tint": "teal", "cwd": "~", "memory": "none"}], fh)
+        omp = os.path.join(tmp, "omp")
+        launcher = os.path.join(tmp, "launcher")
+        seen = os.path.join(tmp, "seen")
+        with open(omp, "w") as fh:
+            fh.write('#!/bin/sh\n: >"$OMP_BOT_RELAUNCH"\n')
+        with open(launcher, "w") as fh:
+            fh.write('#!/bin/sh\nprintf "%%s\\n" "$@" >%s\n' % seen)
+        os.chmod(omp, 0o755)
+        os.chmod(launcher, 0o755)
+        env = {
+            "PATH": os.environ["PATH"],
+            "HOME": tmp,
+            "XDG_CONFIG_HOME": os.path.join(tmp, "config"),
+            "XDG_RUNTIME_DIR": os.path.join(tmp, "run"),
+            "OMP_BOT_STATE": state,
+            "OMP_BIN": omp,
+            "OMP_BOT_LAUNCHER": launcher,
+        }
+        out = subprocess.run([os.path.join(ROOT, "bin", "omp-bot"), "Bravo", "--x"], env=env, cwd=tmp, capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        with open(seen) as fh:
+            self.assertEqual(fh.read().split(), ["Bravo", "--x"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -104,6 +104,8 @@ let fresh = [];
 let unacked = [];
 let retryMs = 0;
 let retryAt = 0;
+let misses = 0;
+let host;
 
 function token() {
 	const direct = value(process.env.OMP_BOARD_TOKEN).trim();
@@ -384,10 +386,24 @@ function renderMention(message, options) {
 	return jsx("col", { role: "omp.bot.said", gap: "sm", children: mentions.map(mention => said(mention, open)) }) as UiNode;
 }
 
+function backoff() {
+	retryMs = Math.min(RETRY_MAX_MS, retryMs ? retryMs * 2 : RETRY_MIN_MS);
+	retryAt = Date.now() + retryMs;
+}
+
+const warn = (what, error) => host?.logger?.warn?.(`board: ${what}`, { error: error === undefined ? undefined : reason(error) });
+
 async function tick() {
-	if (pulling || !session || !session.isIdle() || session.hasPendingMessages()) return;
+	if (pulling || !session || !host || !session.isIdle() || session.hasPendingMessages()) return;
 	if (awaiting && Date.now() - awaiting < 30000) return;
 	if (Date.now() < retryAt) return;
+	if (awaiting && ++misses >= TRIES) {
+		warn(`${misses} mention deliveries started no turn; backing off`);
+		misses = 0;
+		awaiting = 0;
+		backoff();
+		return;
+	}
 	pulling = true;
 	try {
 		const answer = await call({ op: "wake", action: "pull", limit: 50 });
@@ -398,8 +414,10 @@ async function tick() {
 		fresh = mentions;
 		awaiting = Date.now();
 		unacked = mentions.map(mention => Number(mention.seq)).filter(seq => seq > 0);
-		pi.sendMessage({ customType: "board-mention", content: stub(mentions), display: true, attribution: "agent", details: { mentions: mentions.map((mention, at) => ({ ...mention, body: bodies[at] })) } }, { triggerTurn: true });
-	} catch {
+		host.sendMessage({ customType: "board-mention", content: stub(mentions), display: true, attribution: "agent", details: { mentions: mentions.map((mention, at) => ({ ...mention, body: bodies[at] })) } }, { triggerTurn: true });
+	} catch (error) {
+		warn("mention delivery failed", error);
+		backoff();
 	} finally {
 		pulling = false;
 	}
@@ -597,17 +615,15 @@ function register(pi) {
 	});
 }
 
-let pi;
-
 export default function board(api) {
-	pi = api;
 	if (!token()) return;
-	pi.registerMessageRenderer?.("board-mention", renderMention);
-	pi.on("session_start", (_event, ctx) => {
+	api.registerMessageRenderer?.("board-mention", renderMention);
+	api.on("session_start", (_event, ctx) => {
 		if (ctx.agent?.name === "goldfish") return;
-		register(pi);
+		register(api);
 		if (!process.env.OMP_BOT_NAME || ctx.agent?.kind === "sub") return;
 		session = ctx;
+		host = api;
 		agents.clear();
 		mayRoot = true;
 		timer = ctx.setTimeout(() => {
@@ -617,7 +633,7 @@ export default function board(api) {
 		}, WAKE_FIRST_MS);
 		timer?.unref?.();
 	});
-	pi.on("before_agent_start", (event, ctx) => {
+	api.on("before_agent_start", (event, ctx) => {
 		if (ctx.agent?.kind === "sub") return;
 		if (event.reason && event.reason !== "prompt") {
 			root = false;
@@ -625,23 +641,23 @@ export default function board(api) {
 			return;
 		}
 		awaiting = 0;
+		misses = 0;
 		const mention = typeof event.prompt === "string" && event.prompt.includes(STUB);
 		root = !mention;
 		answering = mention && fresh.length === 1 ? value(fresh[0]?.id) : "";
 	});
-	pi.on("agent_end", async (event, ctx) => {
+	api.on("agent_end", async (event, ctx) => {
 		if (ctx.agent?.kind === "sub") return;
 		fresh = [];
 		answering = "";
 		awaiting = 0;
-		if (event.willContinue || ctx.hasPendingMessages()) return;
-		const reason = event.messages?.findLast(message => message.role === "assistant")?.stopReason;
-		if (reason === "aborted" || reason === "error" || reason === "length") {
+		const stop = event.messages?.findLast(message => message.role === "assistant")?.stopReason;
+		if (stop === "aborted" || stop === "error" || stop === "length") {
 			unacked = [];
-			retryMs = Math.min(RETRY_MAX_MS, retryMs ? retryMs * 2 : RETRY_MIN_MS);
-			retryAt = Date.now() + retryMs;
+			backoff();
 			return;
 		}
+		if ((event.willContinue && !event.awaitingAsyncWork) || ctx.hasPendingMessages()) return;
 		retryMs = 0;
 		retryAt = 0;
 		const seqs = unacked;
@@ -649,6 +665,8 @@ export default function board(api) {
 		if (seqs.length === 0) return;
 		try {
 			await call({ op: "wake", action: "ack", seqs });
-		} catch {}
+		} catch (error) {
+			warn("ack failed", error);
+		}
 	});
 }
