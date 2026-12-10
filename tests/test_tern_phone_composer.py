@@ -110,6 +110,8 @@ class PhoneComposerTest(unittest.TestCase):
         os.makedirs(os.path.join(base, "home"))
         os.makedirs(os.path.join(base, "nothing"))
         serve = Serve(base, os.path.join(base, "nothing"), env={"HOME": os.path.join(base, "home"), "SHELL": shutil.which("bash") or "/bin/sh"})
+        with open(os.path.join(base, "state/bots.json"), "w", encoding="utf-8") as fh:
+            json.dump(LLOYD, fh)
         try:
             for pid, path in packages.items():
                 with open(os.path.join(base, "cfg/plugins", pid + ".path"), "w", encoding="utf-8") as fh:

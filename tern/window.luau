@@ -14,6 +14,7 @@ local LOOK_ZOOM = "200.124%"
 local LOOK_EDGE = "drop-shadow(0.75px 0 0 rgba(30, 34, 43, 0.85)) drop-shadow(-0.75px 0 0 rgba(30, 34, 43, 0.85)) drop-shadow(0 0.75px 0 rgba(30, 34, 43, 0.85)) drop-shadow(0 -0.75px 0 rgba(30, 34, 43, 0.85))"
 local DECK = tern.fs.read(tern.plugin.dir .. "/deck.css")
 local SIDE = tern.fs.read(tern.plugin.dir .. "/side.css")
+local HOST = tern.context == "host"
 local inbox = require("./inbox")
 local moods = require("./moods")
 
@@ -167,11 +168,13 @@ if LOOKS then
 	for _, path in LOOKS.bots do
 		image(path)
 	end
-	local vars = {}
-	for n, u in ipairs(image_urls) do
-		vars[#vars + 1] = "--omp-look-" .. n .. ": " .. u .. ";"
+	if not HOST then
+		local vars = {}
+		for n, u in ipairs(image_urls) do
+			vars[#vars + 1] = "--omp-look-" .. n .. ": " .. u .. ";"
+		end
+		tern.css("looks", ":root { " .. table.concat(vars, " ") .. " }\n:root:not([data-theme='dark']) { --omp-look-edge: " .. LOOK_EDGE .. "; }")
 	end
-	tern.css("looks", ":root { " .. table.concat(vars, " ") .. " }\n:root:not([data-theme='dark']) { --omp-look-edge: " .. LOOK_EDGE .. "; }")
 end
 
 local function placed(frame: string, ink: string, tone: string, units: number, q: number, size: number, defs: string?): string
@@ -287,16 +290,33 @@ local function ink(hex: string): string
 	return if lum(hex) > 0.3 then "#1c1c1e" else "#ffffff"
 end
 
+local function ratio(a: string, b: string): number
+	local x, y = lum(a), lum(b)
+	return (math.max(x, y) + 0.05) / (math.min(x, y) + 0.05)
+end
+
 local function legible(hex: string, under: string, to: number): string
-	local floor = lum(under)
 	for step = 0, 20 do
 		local c = toward(hex, to, step / 20)
-		local l = lum(c)
-		if (math.max(l, floor) + 0.05) / (math.min(l, floor) + 0.05) >= 4.5 then
+		if ratio(c, under) >= 4.5 then
 			return c
 		end
 	end
 	return toward(hex, to, 1)
+end
+
+local function rich(hex: string, to: number, ink: string, from: number): string
+	for step = 0, 40 do
+		local c = toward(hex, to, math.min(1, from + step / 40))
+		if ratio(c, ink) >= 7.5 then
+			return c
+		end
+	end
+	return toward(hex, to, 1)
+end
+
+local function backing(ink: string, near: string, far: string): string
+	return if ratio(ink, near) >= 3 then near else far
 end
 
 local function on(p: { string }): string
@@ -308,11 +328,13 @@ local function bubble(root: string, bot: Bot): string
 	local c = hue.bubble
 	local chat = root .. ".tv:has(> .tv-dock > .sf-dock > .sf-col > .sf-col[data-role='omp.bot.top/" .. bot.name .. "']) .sf-chat-reader"
 	local said = ".sf-col[data-role='omp.bot.said/" .. bot.name .. "']"
-	local wash = { toward(c[1], 1, 0.7), toward(c[2], 0.13, 0.62) }
-	local ring = { toward(c[1], 1, 0.25), toward(c[2], 0.13, 0.15) }
+	local text = { "#1c1c1e", "#ffffff" }
+	local wash = { rich(c[1], 1, text[1], 0.5), rich(c[2], 0, text[2], 0.4) }
+	local ring = { toward(c[1], 1, 0.2), toward(c[2], 0, 0.1) }
 	local name = { legible(hue.text[1], wash[1], 0), legible(hue.text[2], wash[2], 1) }
+	local disc = { backing(c[1], toward(c[1], 1, 0.92), toward(c[1], 0, 0.75)), backing(c[2], toward(c[2], 0, 0.8), toward(c[2], 1, 0.9)) }
 	return chat .. " { --carly-out: " .. pair(c) .. "; --frost-you-ink: " .. on(c) .. "; --bot-send: " .. pair(hue.primary) .. "; --bot-send-ink: " .. on(hue.primary) .. "; }\n"
-		.. root .. said .. " { --bubble-wash: " .. pair(wash) .. "; --bubble-ink: " .. pair(name) .. "; --bubble-ring: " .. pair(ring) .. "; }"
+		.. root .. said .. " { --bubble-wash: " .. pair(wash) .. "; --bubble-ink: " .. pair(name) .. "; --bubble-ring: " .. pair(ring) .. "; --bubble-text: " .. pair(text) .. "; --bubble-disc: " .. pair(disc) .. "; --t1: " .. pair(text) .. "; --t2: light-dark(rgb(28 28 30 / 86%), rgb(255 255 255 / 86%)); --t3: light-dark(rgb(28 28 30 / 70%), rgb(255 255 255 / 70%)); }"
 end
 
 local current: { Bot } = {}
@@ -1325,8 +1347,11 @@ local function show(bots: { Bot })
 	current = bots
 	drawn_shading = shading_all()
 	drawn = forced(bots, drawn_shading)
-	show_avatars(drawn)
-	register(bots)
+	if not HOST then
+		show_avatars(drawn)
+		register(bots)
+		return
+	end
 	if not remote_queued then
 		remote_queued = true
 		tern.timer(0, function()
@@ -1715,6 +1740,52 @@ local function change_avatar(cx: WindowCx)
 	end)
 end
 
+local watcher: any = nil
+local unloading = false
+
+local function changed(_data: string, cx: WindowCx?)
+	local ok, bots = pcall(roster)
+	if ok and (bots ~= current or shading_all() ~= drawn_shading) then
+		show(bots)
+		if not HOST then
+			show_faces(cx)
+		end
+	end
+end
+
+local function watch()
+	local ok, child = pcall(tern.process.spawn, { "sh", "-c", 'exec tail -n 1 -F --pid="$PPID" -- "$0" "$1"', ROSTER, tern.plugin.data .. "/kv.json" }, {
+		split = "chunks",
+		stdout = changed,
+		stderr = changed,
+		exit = function()
+			watcher = nil
+			if not unloading then
+				tern.timer(1000, watch)
+			end
+		end,
+	})
+	if ok then
+		watcher = child
+	else
+		print("omp bots: cannot watch " .. ROSTER .. ": " .. tostring(child))
+	end
+end
+
+watch()
+
+tern.on("unload", function()
+	unloading = true
+	if watcher then
+		watcher:kill()
+	end
+end)
+
+if HOST then
+	show(roster())
+	return
+end
+
 tern.command({ id = "new", title = "Bots: Open bot", icon = "sparkle", run = new_bot })
 tern.command({ id = "remove", title = "Bots: Remove bot", icon = "trash", run = remove_bot })
 tern.command({ id = "avatar", title = "Bots: Change avatar", icon = "sparkle", available = function()
@@ -1807,42 +1878,3 @@ for _, event in ipairs({ "agent_state", "agent_finished", "command_started", "co
 end
 
 tern.timer(0, resync)
-
-local watcher: any = nil
-local unloading = false
-
-local function changed(_data: string, cx: WindowCx?)
-	local ok, bots = pcall(roster)
-	if ok and (bots ~= current or shading_all() ~= drawn_shading) then
-		show(bots)
-		show_faces(cx)
-	end
-end
-
-local function watch()
-	local ok, child = pcall(tern.process.spawn, { "sh", "-c", 'exec tail -n 1 -F --pid="$PPID" -- "$0" "$1"', ROSTER, tern.plugin.data .. "/kv.json" }, {
-		split = "chunks",
-		stdout = changed,
-		stderr = changed,
-		exit = function()
-			watcher = nil
-			if not unloading then
-				tern.timer(1000, watch)
-			end
-		end,
-	})
-	if ok then
-		watcher = child
-	else
-		print("omp bots: cannot watch " .. ROSTER .. ": " .. tostring(child))
-	end
-end
-
-watch()
-
-tern.on("unload", function()
-	unloading = true
-	if watcher then
-		watcher:kill()
-	end
-end)

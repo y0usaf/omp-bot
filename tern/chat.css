@@ -209,7 +209,18 @@
 	gap: 5px;
 	white-space: nowrap;
 	font: 500 calc(12px * var(--tn-zoom, 1))/1.25 var(--sans);
-	color: var(--t2);
+	color: var(--bubble-text, var(--t2));
+}
+:root:not(#bot):not(#mk):not(#mk2) .sf-chat-reader .sf-row[data-role='omp.bot.bubble.head'] > .sf-col[data-role^='omp.bot.mark.event/'] {
+	box-sizing: border-box;
+	width: 20px;
+	height: 20px;
+	min-width: 20px;
+	min-height: 20px;
+	padding: 2px;
+	border-radius: 999px;
+	background-color: var(--bubble-disc, transparent) !important;
+	background-origin: content-box !important;
 }
 :root:not(#bot) .sf-chat-reader .sf-text[data-role='omp.bot.bubble.name'] {
 	font-weight: 600;
@@ -219,6 +230,19 @@
 	padding: 2px 13px 10px;
 	border-radius: 0 0 16px 16px;
 	border-top: 0;
+	color: var(--t1);
+	--omp-mdLink: var(--t1);
+	--sf-c-link: var(--t1);
+	--sf-c-accent: var(--t1);
+}
+:root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble'] > .sf-card-body .md a {
+	color: inherit;
+	box-shadow: none;
+	text-decoration: underline;
+}
+:root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble'] > .sf-card-body .md :not(pre) > code {
+	color: inherit;
+	background: light-dark(rgb(255 255 255 / 45%), rgb(0 0 0 / 28%));
 }
 :root.tn-phone .sf-chat-reader:not(.sf-folded) .sf-kbd[data-role='omp.composer.send'].sf-kbd-tap {
 	color: var(--bot-send-ink, var(--t1));

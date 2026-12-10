@@ -1,40 +1,61 @@
+import colorsys
 import json
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_tern_one_colour import hits
-from test_tern_side_mark import OMP, ROOT, TERN, FakeModel, Serve
+from test_tern_side_mark import OMP, ROOT, TERN, FakeModel, Serve, read_png
 
-HEX = "#7a3cf0"
-RGB = (0x7A, 0x3C, 0xF0)
 BOTS = [
-    {"name": "Lloyd", "tint": "teal", "cwd": "~"},
-    {"name": "Robert", "tint": HEX, "cwd": "~"},
-    {"name": "Regal", "tint": "#cccc00", "cwd": "~"},
+    {"name": "Mint", "tint": "green", "cwd": "~"},
+    {"name": "Lloyd", "tint": "blue", "cwd": "~", "avatar": {"shape": "whale", "shading": True}},
+    {"name": "Robert", "tint": "teal", "cwd": "~"},
+    {"name": "CU-Bot", "tint": "#cccc00", "cwd": "~", "avatar": {"shape": "star"}},
+    {"name": "Wren", "tint": "red", "cwd": "~"},
 ]
+INK = {
+    "Lloyd": {"light": (0x12, 0x6F, 0xD4), "dark": (0x11, 0x6D, 0xD2)},
+    "Robert": {"light": (0x0D, 0x93, 0x81), "dark": (0x0E, 0x98, 0x86)},
+    "CU-Bot": {"light": (0xCC, 0xCC, 0x00), "dark": (0xCC, 0xCC, 0x00)},
+    "Wren": {"light": (0xC8, 0x25, 0x32), "dark": (0xCF, 0x2B, 0x35)},
+}
 LONG = "\n".join("Line %d of Robert's report." % n for n in range(1, 25))
 SHORT = "Restaurants are at $412 of $250 this month."
+WREN = "Rotate `deploy.key` before [the audit](https://example.com/audit)."
+LLOYD = "Ship the phone styles once the suite is green."
 ROBERT = "[data-role='omp.bot.said/Robert']"
-REGAL = "[data-role='omp.bot.said/Regal']"
+CUBOT = "[data-role='omp.bot.said/CU-Bot']"
 CARD = ROBERT + " > .sf-card[data-role='omp.bot.bubble']"
 HEAD = CARD + " > .sf-card-head"
 BODY = CARD + " > .sf-card-body"
-OTHER = REGAL + " > .sf-card[data-role='omp.bot.bubble']"
-WASH = {"light": (215, 196, 251), "dark": (67, 43, 112)}
-RING = {"light": (155, 109, 244), "dark": (110, 55, 211)}
+OTHER = CUBOT + " > .sf-card[data-role='omp.bot.bubble']"
+SAID = {name: "[data-role='omp.bot.said/%s'] > .sf-card[data-role='omp.bot.bubble']" % name for name in INK}
 SHOTS = os.environ.get("BUBBLE_SHOTS")
+DESKTOP = ("1100", "760", "2")
+PHONE = ("390", "844", "3")
 REPLY = "[data-role^='omp.assistant'] > .sf-md"
 
 
 def rgb(css):
-    return tuple(int(float(v)) for v in css[css.index("(") + 1:css.index(")")].split(",")[:3])
+    return tuple(int(float(v)) for v in css[css.index("(") + 1:css.index(")")].replace("/", ",").replace(" ", ",").split(",") if v)[:3]
+
+
+def rgba(css):
+    parts = [v for v in css[css.index("(") + 1:css.index(")")].replace("/", ",").replace(" ", ",").split(",") if v]
+    return tuple(float(v) for v in parts[:3]), (float(parts[3].rstrip("%")) / (100 if parts[3].endswith("%") else 1) if len(parts) > 3 else 1.0)
+
+
+def over(css, under):
+    top, a = rgba(css)
+    return tuple(round(t * a + u * (1 - a)) for t, u in zip(top, under))
 
 
 def contrast(a, b):
@@ -42,6 +63,37 @@ def contrast(a, b):
         return sum(w * (v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4) for w, v in zip((0.2126, 0.7152, 0.0722), (x / 255 for x in c)))
     hi, lo = sorted((lum(a), lum(b)), reverse=True)
     return (hi + 0.05) / (lo + 0.05)
+
+
+def chroma(c):
+    return max(c) - min(c)
+
+
+def hue(c):
+    return colorsys.rgb_to_hsv(*(v / 255 for v in c))[0] * 360
+
+
+def inked(png, rect, ink):
+    width, height, bpp, rows = read_png(png)
+    x, y, w, h = [int(round(v)) for v in rect]
+    n = 0
+    for j in range(max(0, y), min(height, y + h)):
+        for i in range(max(0, x), min(width, x + w)):
+            px = tuple(rows[j][i * bpp:i * bpp + 3])
+            if chroma(px) >= 60 and min(abs(hue(px) - hue(ink)), 360 - abs(hue(px) - hue(ink))) <= 20:
+                n += 1
+    return n
+
+
+def crop(png, rect, scale, out):
+    width, height, bpp, rows = read_png(png)
+    x0, y0 = max(0, int(rect[0] * scale)), max(0, int(rect[1] * scale))
+    x1, y1 = min(width, int((rect[0] + rect[2]) * scale + 0.999)), min(height, int((rect[1] + rect[3]) * scale + 0.999))
+    raw = b"".join(b"\0" + bytes(rows[y][x0 * bpp:x1 * bpp]) for y in range(y0, y1))
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF)
+    with open(out, "wb") as fh:
+        fh.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", x1 - x0, y1 - y0, 8, 6 if bpp == 4 else 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
 
 
 class Board:
@@ -90,9 +142,42 @@ def omp_bot(base, model, board):
         fh.write("setupVersion: 3\nstartup:\n  checkUpdate: false\n")
     bot = os.path.join(base, "bot.sh")
     with open(bot, "w", encoding="utf-8") as fh:
-        fh.write("#!/bin/sh\nexport HOME=%s XDG_DATA_HOME=%s/.local/share XDG_STATE_HOME=%s/.local/state XDG_CONFIG_HOME=%s/.config XDG_CACHE_HOME=%s/.cache XDG_RUNTIME_DIR=%s/run OMP_BOT_NAME=Lloyd OMP_BOT_TINT=teal OMP_BOARD_TOKEN=%s OMP_BOARD_SOCK=%s\ncd \"$HOME\"\nexec %s -e %s -e %s --model fake/fake-1\n" % (home, home, home, home, home, home, board.tokens["Lloyd"], board.sock, OMP, os.path.join(ROOT, "omp/omp-bot.ts"), os.path.join(ROOT, "omp/board.ts")))
+        fh.write("#!/bin/sh\nexport HOME=%s XDG_DATA_HOME=%s/.local/share XDG_STATE_HOME=%s/.local/state XDG_CONFIG_HOME=%s/.config XDG_CACHE_HOME=%s/.cache XDG_RUNTIME_DIR=%s/run OMP_BOT_NAME=Mint OMP_BOT_TINT=green OMP_BOARD_TOKEN=%s OMP_BOARD_SOCK=%s\ncd \"$HOME\"\nexec %s -e %s -e %s --model fake/fake-1\n" % (home, home, home, home, home, home, board.tokens["Mint"], board.sock, OMP, os.path.join(ROOT, "omp/omp-bot.ts"), os.path.join(ROOT, "omp/board.ts")))
     os.chmod(bot, 0o755)
     return bot
+
+
+def phone_fixtures(root):
+    made = os.path.join(root, "made")
+    serve = Serve(made)
+    data = os.path.join(made, "cfg/plugin-data/omp-bot")
+    try:
+        with open(os.path.join(made, "state/bots.json"), "w", encoding="utf-8") as fh:
+            json.dump(BOTS, fh)
+        for cmd in (("plugins", "fixtures"), ("size", "390", "844"), ("rename", "Lloyd"), ("run", serve.work)):
+            serve.ctl(*cmd)
+        last, steady = None, 0
+        for _ in range(80):
+            have = sorted(n for n in os.listdir(os.path.join(made, "cfg/plugins")) if n.startswith("omp-bot-remote"))
+            steady = steady + 1 if have and have == last else 0
+            last = have
+            if steady >= 4 and os.path.isfile(os.path.join(data, "remote/remote.css")):
+                break
+            serve.ctl("wait", "250")
+    finally:
+        serve.close()
+    fixtures = os.path.join(root, "fixtures")
+    styles = os.path.join(fixtures, "omp-bot")
+    os.makedirs(styles)
+    for name in os.listdir(data):
+        if name.startswith("remote"):
+            os.symlink(os.path.join(data, name), os.path.join(fixtures, name))
+    shutil.copy(os.path.join(ROOT, "tern/plugin.toml"), styles)
+    open(os.path.join(styles, "window.luau"), "w").close()
+    for name in os.listdir(os.path.join(ROOT, "tern")):
+        if name.endswith(".css"):
+            os.symlink(os.path.join(ROOT, "tern", name), os.path.join(styles, name))
+    return fixtures
 
 
 @unittest.skipUnless(TERN and OMP, "tern or omp is not on PATH")
@@ -100,31 +185,32 @@ class BoardMentionTest(unittest.TestCase):
     def start(self, base, board, model, serve, *size):
         with open(os.path.join(base, "state/bots.json"), "w", encoding="utf-8") as fh:
             json.dump(BOTS, fh)
-        root = board.post("Lloyd", topic="dispatch/work", body="Fix the phone copy row.", to=["Robert"], root=True)
-        self.assertTrue(board.post("Robert", topic="dispatch/work", body=LONG, to=["Lloyd"], reply_to=root["id"])["ok"])
-        self.assertTrue(board.post("Regal", topic="money/monthly", body=SHORT, to=["Lloyd"], root=True)["ok"])
-        for cmd in (("plugins", "fixtures"), ("size", *size), ("appearance", "light"), ("rename", "Lloyd"), ("run", omp_bot(base, model, board)), ("thaw",)):
+        root = board.post("Mint", topic="dispatch/work", body="Fix the phone copy row.", to=["Robert"], root=True)
+        self.assertTrue(board.post("Lloyd", topic="dispatch/ship", body=LLOYD, to=["Mint"], root=True)["ok"])
+        self.assertTrue(board.post("Robert", topic="dispatch/work", body=LONG, to=["Mint"], reply_to=root["id"])["ok"])
+        self.assertTrue(board.post("CU-Bot", topic="money/monthly", body=SHORT, to=["Mint"], root=True)["ok"])
+        self.assertTrue(board.post("Wren", topic="ops/keys", body=WREN, to=["Mint"], root=True)["ok"])
+        for cmd in (("plugins", "fixtures"), ("size", *size), ("appearance", "light"), ("rename", "Mint"), ("run", omp_bot(base, model, board)), ("thaw",)):
             serve.ctl(*cmd)
         deadline = time.time() + 60
-        while not (serve.ctl("dump", ROBERT)["elements"] and serve.ctl("dump", REGAL)["elements"] and serve.ctl("dump", REPLY)["elements"]):
-            self.assertLess(time.time(), deadline, "the mentions never showed as messages from Robert and Regal")
+        while not (all(serve.ctl("dump", sel)["elements"] for sel in SAID.values()) and serve.ctl("dump", REPLY)["elements"]):
+            self.assertLess(time.time(), deadline, "the mentions never showed as messages from Lloyd, Robert, CU-Bot and Wren")
             time.sleep(0.25)
         serve.ctl("wait", "1500")
 
-    def keep(self, serve, name, selector):
+    def keep(self, serve, name, size):
         if SHOTS:
             os.makedirs(SHOTS, exist_ok=True)
-            png = serve.ctl("shot", name)["png"]
-            with open(os.path.join(SHOTS, name + ".json"), "w", encoding="utf-8") as fh:
-                json.dump({"png": png, "rect": self.one(serve, selector)["rect"]}, fh)
-            shutil.copy(png, os.path.join(SHOTS, name + ".full.png"))
-
-    def tinted(self, serve, selector, theme):
-        top = self.one(serve, selector)
-        wash = rgb(top["backgroundColor"])
-        self.assertGreaterEqual(max(wash) - min(wash), 40, selector + " is too grey to show its bot's colour in " + theme)
-        ring = rgb(top["borderTopColor"] if "borderTopColor" in top else top.get("borderColor", "rgb(0,0,0)"))
-        return wash, ring
+            serve.ctl("size", size[0], "1500", size[2])
+            serve.ctl("wait", "600")
+            found = serve.ctl("dump", "[data-role^='omp.bot.said/'] > .sf-card[data-role='omp.bot.bubble']")
+            rects = [e["rect"] for e in found["elements"]]
+            x0, y0 = min(r[0] for r in rects) - 12, min(r[1] for r in rects) - 12
+            x1 = max(max(r[0] + r[2] for r in rects), self.one(serve, REPLY)["rect"][0] + 260) + 12
+            y1 = max(r[1] + r[3] for r in rects) + 12
+            crop(serve.ctl("shot", name)["png"], (x0, y0, x1 - x0, y1 - y0), found["header"]["viewport"]["deviceScaleFactor"], os.path.join(SHOTS, name + ".png"))
+            serve.ctl("size", *size)
+            serve.ctl("wait", "600")
 
     def one(self, serve, selector):
         found = serve.ctl("dump", selector)["elements"]
@@ -135,7 +221,7 @@ class BoardMentionTest(unittest.TestCase):
         serve.ctl("click", selector + " > .sf-card-head")
         deadline = time.time() + 10
         while ("collapsed" in self.one(serve, selector)["path"].rsplit(">", 1)[-1]) == open_:
-            self.assertLess(time.time(), deadline, "a click on the head did not " + ("open" if open_ else "close") + " the bubble")
+            self.assertLess(time.time(), deadline, "a click on the head did not " + ("open" if open_ else "close") + " the bubble " + str(self.one(serve, selector + " > .sf-card-head")["rect"]) + str(self.one(serve, ".sf-chat-reader.sf-main")["rect"]))
             serve.ctl("wait", "100")
         serve.ctl("wait", "300")
 
@@ -146,6 +232,37 @@ class BoardMentionTest(unittest.TestCase):
         body = serve.ctl("dump", selector + " > .sf-card-body")["elements"]
         return "collapsible" in classes and "collapsed" in classes and not any(e["visible"] for e in body) and card["rect"][2] == head[2] and card["rect"][3] == head[3]
 
+    def coloured(self, serve, theme, where, opened):
+        png = serve.ctl("shot", "check-" + where.split()[-1] + "-" + theme + ("-open" if opened else ""))["png"]
+        washes = {}
+        for name, card in SAID.items():
+            ink = INK[name][theme]
+            what = name + "'s " + ("opened" if opened else "folded") + " bubble on " + where + " in " + theme
+            top = self.one(serve, card + " > .sf-card-head")
+            wash = rgb(top["backgroundColor"])
+            washes[name] = wash
+            self.assertGreaterEqual(chroma(wash), 60, what + " is too grey to be " + name + "'s colour: " + str(wash))
+            self.assertGreaterEqual(chroma(wash), chroma(ink) * 0.4, what + " is a faint wash, not " + name + "'s colour: " + str(wash))
+            self.assertLessEqual(min(abs(hue(wash) - hue(ink)), 360 - abs(hue(wash) - hue(ink))), 15, what + " is not " + name + "'s hue: " + str(wash))
+            for role in ("name", "label"):
+                self.assertGreaterEqual(contrast(rgb(self.one(serve, card + " [data-role='omp.bot.bubble.%s']" % role)["color"]), wash), 4.5, what + ": its " + role + " is hard to read")
+            mark = self.one(serve, card + " [data-role='omp.bot.bubble.head'] > [data-role='omp.bot.mark.event/%s']" % name)
+            disc = rgb(mark["backgroundColor"])
+            self.assertGreaterEqual(contrast(ink, disc), 3, what + ": the avatar sinks into its backing " + str(disc))
+            if not opened:
+                self.assertGreater(inked(png, [v * serve.ctl("dump", "html")["header"]["viewport"]["deviceScaleFactor"] for v in mark["rect"]], ink), 20, what + ": the avatar is not drawn in " + name + "'s colour")
+            else:
+                under = self.one(serve, card + " > .sf-card-body")
+                self.assertTrue(under["visible"], what + " does not show its body")
+                self.assertEqual(rgb(under["backgroundColor"]), wash, what + ": its body is not the head's colour")
+                self.assertGreaterEqual(contrast(rgb(self.one(serve, card + " > .sf-card-body .md p")["color"]), wash), 7, what + ": its text is hard to read")
+        self.assertEqual(len(set(washes.values())), len(washes), "two bots share a bubble colour on " + where + " in " + theme)
+        if opened:
+            wren = SAID["Wren"] + " > .sf-card-body .md"
+            code = self.one(serve, wren + " code")
+            self.assertGreaterEqual(contrast(rgb(code["color"]), over(code["backgroundColor"], washes["Wren"])), 7, "inline code on Wren's bubble is hard to read on " + where + " in " + theme)
+            self.assertGreaterEqual(contrast(rgb(self.one(serve, wren + " a")["color"]), washes["Wren"]), 7, "a link on Wren's bubble is hard to read on " + where + " in " + theme)
+
     def test_a_mention_is_a_folded_bubble_from_its_bot(self):
         base = tempfile.mkdtemp(prefix="omp-board-mention-")
         board = Board(base)
@@ -153,13 +270,13 @@ class BoardMentionTest(unittest.TestCase):
         model.gate.set()
         serve = Serve(base)
         try:
-            self.start(base, board, model, serve, "1100", "760", "1")
-            self.assertEqual(len(serve.ctl("dump", "[data-role='omp.bot.said'] > " + ROBERT + " ~ " + REGAL)["elements"]), 1, "two mentions in one wake are not one bubble each")
+            self.start(base, board, model, serve, *DESKTOP)
+            self.assertEqual(len(serve.ctl("dump", "[data-role='omp.bot.said'] > " + ROBERT + " ~ " + CUBOT)["elements"]), 1, "two mentions in one wake are not one bubble each")
             mark = HEAD + " [data-role='omp.bot.bubble.head'] > [data-role='omp.bot.mark.event/Robert']"
             self.assertEqual(len(serve.ctl("dump", mark)["elements"]), 1, "Robert's avatar is not in the head of his bubble")
             self.assertEqual(serve.ctl("tree", HEAD)["nodes"][0]["text"], "Robert\u00b7dispatch/work", "the head is not Robert's name and the topic")
-            self.assertTrue(self.folded(serve, CARD), "Robert's mention is not folded to its head")
-            self.assertTrue(self.folded(serve, OTHER), "Regal's mention is not folded to its head")
+            for card in SAID.values():
+                self.assertTrue(self.folded(serve, card), card + " is not folded to its head")
             reader = self.one(serve, ".sf-chat-reader.sf-main")["rect"]
             reply = self.one(serve, REPLY)["rect"]
             pill = self.one(serve, CARD)["rect"]
@@ -170,31 +287,18 @@ class BoardMentionTest(unittest.TestCase):
             for theme in ("light", "dark"):
                 serve.ctl("appearance", theme)
                 serve.ctl("wait", "400")
-                top = self.one(serve, HEAD)
-                self.assertEqual(rgb(top["backgroundColor"]), WASH[theme], "the folded bubble is not Robert's wash in " + theme)
-                self.tinted(serve, HEAD, theme)
-                self.tinted(serve, OTHER + " > .sf-card-head", theme)
-                self.keep(serve, "desktop-" + theme + "-collapsed", CARD)
-                self.assertNotEqual(self.one(serve, OTHER + " > .sf-card-head")["backgroundColor"], top["backgroundColor"], "Regal's bubble has Robert's colour in " + theme)
-                for who in (ROBERT, REGAL):
-                    under = rgb(self.one(serve, who + " .sf-card-head")["backgroundColor"])
-                    self.assertGreaterEqual(contrast(rgb(self.one(serve, who + " [data-role='omp.bot.bubble.name']")["color"]), under), 4.5, who + "'s name is hard to read in " + theme)
-                name = rgb(self.one(serve, CARD + " [data-role='omp.bot.bubble.name']")["color"])
-                if theme == "light":
-                    self.assertTrue(all(n <= c for n, c in zip(name, RGB)) and name.index(max(name)) == RGB.index(max(RGB)), "Robert's name is not his tint deepened for light")
-                else:
-                    self.assertTrue(all(n >= c for n, c in zip(name, RGB)) and name != RGB, "Robert's name is not his tint lifted for dark")
-                png = serve.ctl("shot", "mention-" + theme)["png"]
-                self.assertGreater(hits(png, self.one(serve, mark)["rect"], RGB), 20, "Robert's avatar is not drawn in his tint in " + theme)
+                self.coloured(serve, theme, "desktop", False)
+                self.keep(serve, "desktop-" + theme + "-collapsed", DESKTOP)
             serve.ctl("appearance", "light")
             serve.ctl("wait", "400")
+            self.toggle(serve, SAID["Lloyd"], True)
             self.toggle(serve, OTHER, True)
             line = self.one(serve, OTHER + " > .sf-card-body")["rect"][3] - 13
             self.toggle(serve, CARD, True)
+            self.toggle(serve, SAID["Wren"], True)
             card = self.one(serve, CARD)
             self.assertNotIn("collapsed", card["path"].rsplit(">", 1)[-1])
             top, under = self.one(serve, HEAD), self.one(serve, BODY)
-            self.assertTrue(under["visible"], "the opened bubble does not show its body")
             body = serve.ctl("tree", BODY)["nodes"][0]["text"]
             self.assertIn("Line 1 of Robert's report", body)
             self.assertEqual(round((under["rect"][3] - 13) / line), 24, "the opened mention does not show all 24 lines")
@@ -204,14 +308,17 @@ class BoardMentionTest(unittest.TestCase):
                 serve.ctl("appearance", theme)
                 serve.ctl("wait", "400")
                 top, under = self.one(serve, HEAD), self.one(serve, BODY)
-                self.assertEqual(rgb(under["backgroundColor"]), WASH[theme], "the opened bubble is not Robert's wash in " + theme)
-                self.assertEqual(rgb(top["backgroundColor"]), WASH[theme], "the opened head is not Robert's wash in " + theme)
                 self.assertEqual((top["rect"][0], top["rect"][2], round(top["rect"][1] + top["rect"][3])), (under["rect"][0], under["rect"][2], round(under["rect"][1])), "the head does not sit on top of the body in " + theme)
-                self.assertGreater(contrast(rgb(self.one(serve, BODY + " .md p")["color"]), WASH[theme]), 7, "the text on Robert's bubble is hard to read in " + theme)
-                self.assertGreaterEqual(contrast(rgb(self.one(serve, CARD + " [data-role='omp.bot.bubble.name']")["color"]), WASH[theme]), 4.5, "Robert's opened name is hard to read in " + theme)
-                self.keep(serve, "desktop-" + theme + "-expanded", CARD)
+                self.coloured(serve, theme, "desktop", True)
+                self.keep(serve, "desktop-" + theme + "-expanded", DESKTOP)
+            serve.ctl("appearance", "light")
+            serve.ctl("wait", "400")
+            self.toggle(serve, SAID["Wren"], False)
             self.toggle(serve, OTHER, False)
-            self.assertNotIn("collapsed", self.one(serve, CARD)["path"].rsplit(">", 1)[-1], "closing Regal's bubble closed Robert's")
+            self.assertNotIn("collapsed", self.one(serve, CARD)["path"].rsplit(">", 1)[-1], "closing CU-Bot's bubble closed Robert's")
+            serve.ctl("hover", BODY)
+            serve.ctl("wheel", "0", "-600")
+            serve.ctl("wait", "400")
             self.toggle(serve, CARD, False)
             self.assertTrue(self.folded(serve, CARD), "a second click did not fold Robert's bubble")
             self.assertEqual(self.one(serve, CARD)["rect"][2], pill[2], "the refolded bubble is not the compact pill again")
@@ -223,15 +330,19 @@ class BoardMentionTest(unittest.TestCase):
             shutil.rmtree(base, ignore_errors=True)
 
     def test_a_mention_folds_on_a_phone(self):
-        base = tempfile.mkdtemp(prefix="omp-board-mention-phone-")
+        root = tempfile.mkdtemp(prefix="omp-board-mention-phone-")
+        base = os.path.join(root, "phone")
+        os.makedirs(base)
         board = Board(base)
         model = FakeModel()
         model.gate.set()
-        serve = Serve(base)
+        serve = None
         try:
-            self.start(base, board, model, serve, "390", "844")
+            serve = Serve(base, phone_fixtures(root))
+            self.start(base, board, model, serve, *PHONE)
             serve.ctl("phone", "on")
             serve.ctl("wait", "1000")
+            self.assertTrue(serve.wait_for_sheet("plugin:local:omp-bot-remote:styles"), "the phone styles did not load")
             view = self.one(serve, ".sf-chat-reader.sf-main")["rect"]
             self.assertTrue(self.folded(serve, CARD), "Robert's mention is not folded on a phone")
             pill = self.one(serve, CARD)["rect"]
@@ -240,32 +351,31 @@ class BoardMentionTest(unittest.TestCase):
             for theme in ("light", "dark"):
                 serve.ctl("appearance", theme)
                 serve.ctl("wait", "400")
-                self.assertEqual(rgb(self.one(serve, HEAD)["backgroundColor"]), WASH[theme], "the phone pill is not Robert's wash in " + theme)
-                self.tinted(serve, HEAD, theme)
-                self.assertGreaterEqual(contrast(rgb(self.one(serve, CARD + " [data-role='omp.bot.bubble.name']")["color"]), WASH[theme]), 4.5, "Robert's name is hard to read on a phone in " + theme)
-                self.keep(serve, "phone-" + theme + "-collapsed", CARD)
+                self.coloured(serve, theme, "a phone", False)
+                self.keep(serve, "phone-" + theme + "-collapsed", PHONE)
             serve.ctl("appearance", "light")
             serve.ctl("wait", "400")
-            self.toggle(serve, CARD, True)
+            for card in SAID.values():
+                self.toggle(serve, card, True)
             card = self.one(serve, CARD)["rect"]
-            self.assertTrue(self.one(serve, BODY)["visible"], "the opened bubble does not show its body on a phone")
             self.assertLessEqual(card[0] + card[2], view[0] + view[2], "the opened bubble runs off the phone")
             for theme in ("light", "dark"):
                 serve.ctl("appearance", theme)
                 serve.ctl("wait", "400")
-                self.assertEqual(rgb(self.one(serve, BODY)["backgroundColor"]), WASH[theme], "the phone bubble is not Robert's wash in " + theme)
-                self.assertGreater(contrast(rgb(self.one(serve, BODY + " .md p")["color"]), WASH[theme]), 7, "the text on Robert's phone bubble is hard to read in " + theme)
-                self.keep(serve, "phone-" + theme + "-expanded", CARD)
+                self.coloured(serve, theme, "a phone", True)
+                self.keep(serve, "phone-" + theme + "-expanded", PHONE)
             serve.ctl("appearance", "light")
             serve.ctl("wait", "400")
-            self.toggle(serve, CARD, False)
+            for card in reversed(list(SAID.values())):
+                self.toggle(serve, card, False)
             self.assertTrue(self.folded(serve, CARD), "a second tap did not fold Robert's bubble on a phone")
         finally:
-            serve.close()
+            if serve:
+                serve.close()
             model.shutdown()
             model.server_close()
             board.close()
-            shutil.rmtree(base, ignore_errors=True)
+            shutil.rmtree(root, ignore_errors=True)
 
 
 if __name__ == "__main__":

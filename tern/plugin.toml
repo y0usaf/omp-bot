@@ -3,5 +3,6 @@ id = "omp-bot"
 name = "omp bots"
 version = "0.1.0"
 description = "Bot mode for omp: a clean chat, a roster rail with an avatar per bot, and commands to open bots from bots.json."
+host = "window.luau"
 window = "window.luau"
 styles = ["avatars.css", "chat.css", "inbox.css"]

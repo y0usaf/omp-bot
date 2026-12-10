@@ -165,5 +165,17 @@ class PhonePackagesReloadTest(unittest.TestCase):
         self.assertIsNotNone(served, "the daemon never served the new tint")
         self.assertLess(served, 2, "the daemon served the new tint after %.1fs" % served)
 
+    def test_the_daemon_alone_refreshes_stale_phone_packages(self):
+        self.assertEqual(self.served(), {pkg: STALE for pkg, _, _ in PACKAGES}, "the daemon did not load the stale packages first")
+        with open(os.path.join(self.base, "state/bots.json"), "w", encoding="utf-8") as fh:
+            json.dump([{"name": "Robert", "tint": "teal", "cwd": "~"}], fh)
+        with open(os.path.join(self.base, "cfg/plugins/omp-bot.path"), "w", encoding="utf-8") as fh:
+            fh.write(os.path.join(ROOT, "tern") + "\n")
+        self.tern("plugin", "reload")
+        disk = self.wait_rewritten()
+        self.assertIn("--bubble-wash", disk["omp-bot-remote"][0], "the phone styles miss the bubble colours")
+        self.assertNotIn("--said-wash", disk["omp-bot-remote"][0])
+        self.assert_daemon_serves_disk()
+
 if __name__ == "__main__":
     unittest.main()
