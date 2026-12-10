@@ -618,14 +618,24 @@ class MoodTest(unittest.TestCase):
         self.assertIn("Robert", seen)
         self.assertNotEqual(seen["Lloyd"]["fidget"], seen["Robert"]["fidget"], "two bots fidget alike")
         period = seen["Lloyd"]["fidget"]["period"]
-        poses = set()
+        samples = []
         for ms in range(0, period * 1000, 250):
             serve.ctl("motion-at", str(ms))
             pose, found = serve.look("idle-" + str(ms))
             self.assertEqual(found, 1, "idle shows " + str(found) + " sprite tiles")
-            poses.add(pose)
-        serve.ctl("thaw")
+            samples.append((ms, pose))
+        poses = {pose for _, pose in samples}
         self.assertGreaterEqual(len(poses), 2, "an idle bot never fidgets in a whole period")
+        rest = max(poses, key=lambda p: sum(1 for _, got in samples if got == p))
+        moved = [ms for ms, pose in samples if pose != rest]
+        repeat = set()
+        for ms in (moved[0], moved[-1]):
+            serve.ctl("motion-at", str(ms + 10 * period * 1000))
+            pose, found = serve.look("idle2-" + str(ms))
+            self.assertEqual(found, 1, "idle repeat shows " + str(found) + " sprite tiles")
+            repeat.add(pose)
+        serve.ctl("thaw")
+        self.assertTrue(any(pose != rest for pose in repeat), "an idle bot stopped fidgeting without a periodic faces rewrite")
         calm = self.serve("light", still=True)
         calm.say("mood idle", "idle")
         still = set()

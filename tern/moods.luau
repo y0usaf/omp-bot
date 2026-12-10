@@ -244,20 +244,38 @@ end
 
 local function next_change(now: number): number?
 	local soon: number? = nil
-	for name, m in minds do
-		local fidget_end = 0
-		local list = phases(name, now)
-		if list[#list].mood == "idle" and not STILL_ON then
-			local at, d = fidget_next(name, m.shape, math.max(now, list[#list].at))
-			fidget_end = at + d * 1000
-		end
-		for _, t in ipairs({ m.shot_ends, m.ends or 0, fidget_end }) do
+	for _, m in minds do
+		for _, t in ipairs({ m.shot_ends, m.ends or 0 }) do
 			if t > now and (soon == nil or t < soon) then
 				soon = t
 			end
 		end
 	end
 	return soon
+end
+
+local function fidget_loop(shape: string, clip: string, period: number, flip: boolean): string?
+	local manifest = deps.manifest(shape)
+	local seg = manifest.segments[clip .. ":intro"]
+	local raw = seg and body(shape, seg.name, true)
+	if not (seg and raw) then
+		return nil
+	end
+	local d = seg.frames / manifest.fps
+	local stops = {}
+	for pct, decl in raw:gmatch("([%d%.]+)%%%s*(%b{})") do
+		local p = tonumber(pct)
+		if p and p < 100 then
+			stops[#stops + 1] = num(p * d / period) .. "%" .. decl
+		end
+	end
+	if #stops == 0 then
+		return nil
+	end
+	local rest = "{background-image:url(\"marks/" .. shape .. "/rest.svgz\");background-size:1em 1em;background-position:0em 0em;animation-timing-function:step-end}"
+	stops[#stops + 1] = num(100 * d / period) .. "%" .. rest
+	stops[#stops + 1] = "100%" .. rest
+	return keyframes(shape, "omp-bot-fidget-" .. shape .. "-" .. clip .. "-" .. tostring(period), "{" .. table.concat(stops) .. "}", flip)
 end
 
 local function breath(shape: string, flip: boolean): string?
@@ -290,9 +308,20 @@ local function phase_anims(shape: string, name: string, mood: string, start: num
 	local manifest = deps.manifest(shape)
 	local out = {}
 	if mood == "idle" then
-		local at, d, seg = fidget_next(name, shape, now + math.max(start, 0) * 1000)
-		if seg then
-			out[1] = twin(shape, seg.name, flip) .. " " .. num(d) .. "s linear " .. num((at - now) / 1000) .. "s 1 forwards"
+		local clip, period, offset = fidget(name)
+		local id = fidget_loop(shape, clip, period, flip)
+		if id then
+			local seg = manifest.segments[clip .. ":intro"]
+			local d = seg.frames / manifest.fps
+			local lead = period - d - offset
+			local delay: number
+			if start > 0 then
+				local at = fidget_next(name, shape, now + start * 1000)
+				delay = (at - now) / 1000
+			else
+				delay = -(((now - deps.epoch) / 1000 - lead) % period)
+			end
+			out[1] = id .. " " .. num(period) .. "s linear " .. num(delay) .. "s infinite"
 		end
 		return out
 	end
@@ -406,9 +435,6 @@ local function rules(name: string, shape: string, card: string, now: number, res
 	local key = { shape }
 	for _, phase in ipairs(list) do
 		key[#key + 1] = phase.mood .. "@" .. num(phase.at)
-	end
-	if list[#list].mood == "idle" and not STILL_ON then
-		key[#key + 1] = "fidget@" .. num((fidget_next(name, shape, math.max(now, list[#list].at))))
 	end
 	local was = cache[card]
 	if was and not resync and was.key == table.concat(key, "|") then
