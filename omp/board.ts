@@ -5,7 +5,7 @@ import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { jsx, type UiNode } from "@oh-my-pi/pi-tui";
-import { drawAvatar } from "./avatar.ts";
+import { foldBubble } from "./bubble.ts";
 import { ROSTER, STATE } from "./paths";
 
 const ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -372,27 +372,16 @@ function stub(mentions) {
 	].join("\n");
 }
 
-function said(mention) {
+function said(mention, open) {
 	const author = value(mention.author) || "a bot";
 	const body = value(mention.body).trim();
-	return jsx("col", {
-		role: `omp.bot.said/${author}`,
-		children: [
-			jsx("card", {
-				role: "omp.bot.said.card",
-				variant: "bare",
-				children: [
-					jsx("row", { role: "omp.bot.said.head", align: "center", children: [drawAvatar("event", author, false), jsx("text", { role: "omp.bot.said.name", text: author }), jsx("text", { text: value(mention.topic) })] }, "head"),
-					jsx("md", { text: body || `_Not loaded: board_read id=${value(mention.id)} shows it._` }),
-				],
-			}),
-		],
-	});
+	return foldBubble("said", author, value(mention.topic), body || `_Not loaded: board_read id=${value(mention.id)} shows it._`, open);
 }
 
-function renderMention(message) {
+function renderMention(message, options) {
 	const mentions = Array.isArray(message?.details?.mentions) ? message.details.mentions : [];
-	return jsx("col", { role: "omp.bot.said", gap: "sm", children: mentions.map(said) }) as UiNode;
+	const open = options?.expanded === true;
+	return jsx("col", { role: "omp.bot.said", gap: "sm", children: mentions.map(mention => said(mention, open)) }) as UiNode;
 }
 
 async function tick() {

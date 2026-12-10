@@ -274,13 +274,29 @@ local function pair(p: { string }): string
 	return "light-dark(" .. p[1] .. ", " .. p[2] .. ")"
 end
 
-local function ink(hex: string): string
+local function lum(hex: string): number
 	local l = 0
 	for i, w in ipairs({ 0.2126, 0.7152, 0.0722 }) do
 		local c = tonumber(hex:sub(2 * i, 2 * i + 1), 16) / 255
 		l += w * (if c <= 0.04045 then c / 12.92 else ((c + 0.055) / 1.055) ^ 2.4)
 	end
-	return if l > 0.3 then "#1c1c1e" else "#ffffff"
+	return l
+end
+
+local function ink(hex: string): string
+	return if lum(hex) > 0.3 then "#1c1c1e" else "#ffffff"
+end
+
+local function legible(hex: string, under: string, to: number): string
+	local floor = lum(under)
+	for step = 0, 20 do
+		local c = toward(hex, to, step / 20)
+		local l = lum(c)
+		if (math.max(l, floor) + 0.05) / (math.min(l, floor) + 0.05) >= 4.5 then
+			return c
+		end
+	end
+	return toward(hex, to, 1)
 end
 
 local function on(p: { string }): string
@@ -293,8 +309,9 @@ local function bubble(root: string, bot: Bot): string
 	local chat = root .. ".tv:has(> .tv-dock > .sf-dock > .sf-col > .sf-col[data-role='omp.bot.top/" .. bot.name .. "']) .sf-chat-reader"
 	local said = ".sf-col[data-role='omp.bot.said/" .. bot.name .. "']"
 	local wash = { toward(c[1], 1, 0.85), toward(c[2], 0.13, 0.82) }
+	local name = { legible(hue.text[1], wash[1], 0), legible(hue.text[2], wash[2], 1) }
 	return chat .. " { --carly-out: " .. pair(c) .. "; --frost-you-ink: " .. on(c) .. "; --bot-send: " .. pair(hue.primary) .. "; --bot-send-ink: " .. on(hue.primary) .. "; }\n"
-		.. root .. said .. " { --said-wash: " .. pair(wash) .. "; --said-ink: " .. pair(hue.text) .. "; }"
+		.. root .. said .. " { --bubble-wash: " .. pair(wash) .. "; --bubble-ink: " .. pair(name) .. "; }"
 end
 
 local current: { Bot } = {}

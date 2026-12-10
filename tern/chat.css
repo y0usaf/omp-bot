@@ -170,45 +170,51 @@
 .sf-chat-reader.sf-dock > .sf-col:not([data-role]):has(> .sf-row[data-role^='omp.bot.chat.']) + .sf-row[data-role='omp.hud.activity'] > .sf-tray-dots {
 	pointer-events: auto;
 }
-:root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.said.card'] {
-	display: grid;
-	grid-template-columns: fit-content(var(--carly-bubble, 560px));
-	margin: 6px 0 9px;
+:root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble'] {
+	display: flex;
+	flex-direction: column;
+	align-self: flex-start;
+	max-width: min(100%, var(--carly-bubble, 560px));
+	margin: 3px 0 5px;
+	padding: 0;
 	gap: 0;
+	border: 0;
+	background: none;
+	box-shadow: none;
 }
-:root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.said.card'] > .sf-card-head,
-:root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.said.card'] > .sf-card-body {
+:root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble'] > .sf-card-head,
+:root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble'] > .sf-card-body {
 	margin: 0;
-	background: var(--said-wash, var(--carly-in, var(--panel)));
+	border: 0;
+	background: var(--bubble-wash, var(--carly-in, var(--panel)));
+	box-shadow: none;
 }
-:root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.said.card'] > .sf-card-head {
-	padding: 8px 13px 0;
-	border-radius: 18px 18px 0 0;
+:root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble'] > .sf-card-head {
+	min-height: 0;
+	padding: 6px 10px 6px 8px;
+	gap: 6px;
+	border-radius: 16px 16px 0 0;
+	cursor: pointer;
 }
-:root:not(#bot) .sf-chat-reader .sf-row[data-role='omp.bot.said.head'] {
-	gap: 2px 5px;
-	font: 500 11.5px/1.25 var(--sans);
+:root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble'].collapsed > .sf-card-head {
+	border-radius: 16px;
+}
+:root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble'] > .sf-card-head > .sf-chev {
+	color: var(--bubble-ink, var(--t2));
+}
+:root:not(#bot) .sf-chat-reader .sf-row[data-role='omp.bot.bubble.head'] {
+	gap: 5px;
+	white-space: nowrap;
+	font: 500 calc(12px * var(--tn-zoom, 1))/1.25 var(--sans);
 	color: var(--t2);
 }
-:root:not(#bot) .sf-chat-reader .sf-text[data-role='omp.bot.said.name'] {
+:root:not(#bot) .sf-chat-reader .sf-text[data-role='omp.bot.bubble.name'] {
 	font-weight: 600;
-	color: var(--said-ink, var(--t2));
+	color: var(--bubble-ink, var(--t2));
 }
-:root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.said.card'] > .sf-card-body {
-	position: relative;
-	padding: 5px 13px 9px;
-	border-radius: 0 0 18px 18px;
-}
-:root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.said.card'] > .sf-card-body::after {
-	content: '';
-	position: absolute;
-	bottom: -6px;
-	left: -100vw;
-	width: 18px;
-	height: 12px;
-	background: var(--carly-tail-in) 0 0 / 18px 12px no-repeat;
-	filter: drop-shadow(-100vw 0 0 var(--said-wash, var(--carly-in, var(--panel))));
-	transform: scaleX(-1);
+:root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble'] > .sf-card-body {
+	padding: 2px 13px 10px;
+	border-radius: 0 0 16px 16px;
 }
 :root.tn-phone .sf-chat-reader:not(.sf-folded) .sf-kbd[data-role='omp.composer.send'].sf-kbd-tap {
 	color: var(--bot-send-ink, var(--t1));
