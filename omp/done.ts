@@ -1,8 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { STATE } from "./paths.ts";
 import { announceDone, installQuietDone } from "./quiet.ts";
 
@@ -19,31 +17,6 @@ function readJson(path) {
 	} catch {
 		return undefined;
 	}
-}
-
-function normalizeAudit(raw) {
-	if (!raw || typeof raw !== "object") return undefined;
-	if (raw.kind !== "design" && raw.kind !== "code" && raw.kind !== "repo") return undefined;
-	if (!Array.isArray(raw.targets)) return undefined;
-	const targets = raw.targets.filter(t => typeof t === "string" && t.trim().length > 0).map(t => t.trim());
-	if (targets.length === 0) return undefined;
-	const maxRounds = Math.max(1, Math.min(2, Math.floor(Number(raw.max_rounds) || 2)));
-	const baseRef = typeof raw.base_ref === "string" && raw.base_ref.trim() ? raw.base_ref.trim() : undefined;
-	return { kind: raw.kind, targets, base_ref: baseRef, max_rounds: maxRounds };
-}
-
-async function loadGoldfish() {
-	const candidates = [
-		process.env.OMP_GOLDFISH_EXT,
-		join(homedir(), ".omp", "agent", "ext", "goldfish", "goldfish.ts"),
-		join(homedir(), ".omp", "agent", "ext", "goldfish.ts"),
-	].filter(Boolean);
-	for (const candidate of candidates) {
-		if (!existsSync(candidate)) continue;
-		const mod = await import(pathToFileURL(candidate).href);
-		if (typeof mod.runGoldfishAudit === "function") return mod;
-	}
-	return undefined;
 }
 
 export default function (pi) {
@@ -100,15 +73,12 @@ export default function (pi) {
 		forget(id);
 	};
 
-	const pass = (id, entry, rounds, auditNote) => {
-		const parts = [];
-		if (rounds) parts.push(`after ${rounds} failed ${rounds === 1 ? "try" : "tries"}`);
-		if (auditNote) parts.push(auditNote);
+	const pass = (id, entry, rounds) => {
 		announceDone(pi, {
 			ask: entry.ask || id,
 			agent: id,
-			check: entry.command || (entry.audit ? `goldfish:${entry.audit.kind}` : ""),
-			note: parts.join("; "),
+			check: entry.command,
+			note: rounds ? `after ${rounds} failed ${rounds === 1 ? "try" : "tries"}` : "",
 			output: lastWords(id),
 		}, where);
 		forget(id);
@@ -118,22 +88,7 @@ export default function (pi) {
 		for (const [id, entry] of watched) {
 			const seen = readJson(join(DIR, `${id}.status`));
 			if (seen?.state === "passed") {
-				const auditNote = seen.verdict ? `goldfish ${seen.verdict}${seen.summary ? `: ${seen.summary}` : ""}` : "";
-				pass(id, entry, seen.rounds, auditNote);
-				continue;
-			}
-			if (seen?.state === "audit_rethink") {
-				fail(
-					id,
-					`Goldfish audit on ${id} returned RETHINK and stopped:\n\n${seen.report || seen.summary || "(no report)"}`,
-				);
-				continue;
-			}
-			if (seen?.state === "audit_failed") {
-				fail(
-					id,
-					`Goldfish audit on ${id} did not pass after ${seen.auditRounds ?? 0} round(s) and stopped:\n\n${seen.report || seen.summary || "(no report)"}`,
-				);
+				pass(id, entry, seen.rounds);
 				continue;
 			}
 			if (seen?.state === "failed") {
@@ -151,9 +106,9 @@ export default function (pi) {
 		}
 	};
 
-	const watch = (ctx, id, command, ask, audit) => {
+	const watch = (ctx, id, command, ask) => {
 		if (!id) return;
-		watched.set(id, { command, ask, audit, since: Date.now() });
+		watched.set(id, { command, ask, since: Date.now() });
 		where = ctx;
 		if (timer === undefined) {
 			timer = ctx.setInterval(sweep, POLL_MS);
@@ -164,185 +119,40 @@ export default function (pi) {
 	pi.on("agent_end", async (event, ctx) => {
 		if (ctx.agent?.kind !== "sub" || event.willContinue || ctx.hasPendingMessages()) return;
 		if (!mine) mine = take(ctx.agent.id);
-		if (!mine) return;
+		if (!mine?.command) return;
 		const reason = event.messages?.findLast(message => message.role === "assistant")?.stopReason;
 		if (reason === "aborted" || reason === "error" || reason === "length") return;
 		const id = ctx.agent.id;
 		const file = join(DIR, `${id}.status`);
-		const before = readJson(file) ?? { rounds: 0, auditRounds: 0 };
-		if (
-			before.state === "passed" ||
-			before.state === "failed" ||
-			before.state === "audit_rethink" ||
-			before.state === "audit_failed"
-		) {
-			return;
-		}
-
-		let checkOutput;
-		if (mine.command) {
-			if ((before.rounds ?? 0) > mine.rounds) return;
-			const result = await pi.exec("sh", ["-c", mine.command], { cwd: mine.cwd, timeout: TIMEOUT });
-			const output = `${result.stdout ?? ""}\n${result.stderr ?? ""}`.trim();
-			const tail = output.length > TAIL ? `…${output.slice(-TAIL)}` : output;
-			if (result.code !== 0) {
-				const rounds = (before.rounds ?? 0) + 1;
-				writeFileSync(
-					file,
-					JSON.stringify({
-						state: rounds > mine.rounds ? "failed" : "running",
-						rounds,
-						auditRounds: before.auditRounds ?? 0,
-						code: result.code,
-						output: tail,
-					}),
-				);
-				if (rounds > mine.rounds) return;
-				pi.sendMessage(
-					{
-						customType: "done-check",
-						content: `Not done: the done-check exited ${result.code} (round ${rounds} of ${mine.rounds}).\n${tail || "(no output)"}\n\nKeep working until it passes.`,
-						display: false,
-					},
-					{ deliverAs: "followUp", triggerTurn: true },
-				);
-				return;
-			}
-			if (!mine.audit) {
-				writeFileSync(file, JSON.stringify({ state: "passed", rounds: before.rounds ?? 0 }));
-				return;
-			}
-			checkOutput = { command: mine.command, code: 0, output: tail };
-		}
-
-		if (!mine.audit) return;
-
-		let goldfishMod;
-		try {
-			goldfishMod = await loadGoldfish();
-		} catch (err) {
+		const before = readJson(file) ?? { rounds: 0 };
+		if (before.state === "passed" || before.state === "failed") return;
+		if ((before.rounds ?? 0) > mine.rounds) return;
+		const result = await pi.exec("sh", ["-c", mine.command], { cwd: mine.cwd, timeout: TIMEOUT });
+		const output = `${result.stdout ?? ""}\n${result.stderr ?? ""}`.trim();
+		const tail = output.length > TAIL ? `…${output.slice(-TAIL)}` : output;
+		if (result.code !== 0) {
+			const rounds = (before.rounds ?? 0) + 1;
 			writeFileSync(
 				file,
 				JSON.stringify({
-					state: "audit_failed",
-					rounds: before.rounds ?? 0,
-					auditRounds: before.auditRounds ?? 0,
-					report: `Goldfish extension failed to load: ${err?.message ?? String(err)}`,
+					state: rounds > mine.rounds ? "failed" : "running",
+					rounds,
+					code: result.code,
+					output: tail,
 				}),
 			);
-			return;
-		}
-		if (!goldfishMod) {
-			writeFileSync(
-				file,
-				JSON.stringify({
-					state: "audit_failed",
-					rounds: before.rounds ?? 0,
-					auditRounds: before.auditRounds ?? 0,
-					report: "Goldfish extension unavailable.",
-				}),
-			);
-			return;
-		}
-
-		let auditResult;
-		try {
-			auditResult = await goldfishMod.runGoldfishAudit(
+			if (rounds > mine.rounds) return;
+			pi.sendMessage(
 				{
-					kind: mine.audit.kind,
-					targets: mine.audit.targets,
-					base_ref: mine.audit.base_ref,
-					check_output: checkOutput,
+					customType: "done-check",
+					content: `Not done: the done-check exited ${result.code} (round ${rounds} of ${mine.rounds}).\n${tail || "(no output)"}\n\nKeep working until it passes.`,
+					display: false,
 				},
-				ctx,
-			);
-		} catch (err) {
-			writeFileSync(
-				file,
-				JSON.stringify({
-					state: "audit_failed",
-					rounds: before.rounds ?? 0,
-					auditRounds: before.auditRounds ?? 0,
-					report: `Goldfish audit failed: ${err?.message ?? String(err)}`,
-				}),
+				{ deliverAs: "followUp", triggerTurn: true },
 			);
 			return;
 		}
-
-		const report =
-			typeof goldfishMod.formatGoldfishReport === "function"
-				? goldfishMod.formatGoldfishReport(auditResult)
-				: JSON.stringify(auditResult, null, 2);
-
-		if (auditResult.verdict === "SHIP") {
-			writeFileSync(
-				file,
-				JSON.stringify({
-					state: "passed",
-					rounds: before.rounds ?? 0,
-					auditRounds: before.auditRounds ?? 0,
-					verdict: "SHIP",
-					summary: auditResult.summary,
-					report,
-				}),
-			);
-			return;
-		}
-
-		if (auditResult.verdict === "RETHINK") {
-			writeFileSync(
-				file,
-				JSON.stringify({
-					state: "audit_rethink",
-					rounds: before.rounds ?? 0,
-					auditRounds: (before.auditRounds ?? 0) + 1,
-					verdict: "RETHINK",
-					summary: auditResult.summary,
-					report,
-				}),
-			);
-			return;
-		}
-
-		const auditRounds = (before.auditRounds ?? 0) + 1;
-		const maxAudit = mine.audit.max_rounds ?? 2;
-		if (auditRounds > maxAudit) {
-			writeFileSync(
-				file,
-				JSON.stringify({
-					state: "audit_failed",
-					rounds: before.rounds ?? 0,
-					auditRounds,
-					verdict: "FIX_FIRST",
-					summary: auditResult.summary,
-					report,
-				}),
-			);
-			return;
-		}
-
-		writeFileSync(
-			file,
-			JSON.stringify({
-				state: "running",
-				rounds: before.rounds ?? 0,
-				auditRounds,
-				verdict: "FIX_FIRST",
-				summary: auditResult.summary,
-			}),
-		);
-		const blockers = (auditResult.findings ?? [])
-			.filter(f => f.severity === "blocking")
-			.map(f => `- ${f.file}:${f.line} — ${f.issue}\n  Scenario: ${f.scenario}\n  Fix: ${f.fix}`)
-			.join("\n");
-		pi.sendMessage(
-			{
-				customType: "goldfish-audit",
-				content: `Goldfish blind audit returned FIX_FIRST (round ${auditRounds} of ${maxAudit}). Fix these concrete blocking defects:\n\n${blockers || report}`,
-				display: false,
-			},
-			{ deliverAs: "followUp", triggerTurn: true },
-		);
+		writeFileSync(file, JSON.stringify({ state: "passed", rounds: before.rounds ?? 0 }));
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
@@ -361,22 +171,10 @@ export default function (pi) {
 			type: "string",
 			description: "Hidden post-stop shell check; non-zero output continues helper.",
 		};
-		item.audit = {
-			type: "object",
-			additionalProperties: false,
-			required: ["kind", "targets"],
-			properties: {
-				kind: { type: "string", enum: ["design", "code", "repo"] },
-				targets: { type: "array", items: { type: "string" }, minItems: 1 },
-				base_ref: { type: "string" },
-				max_rounds: { type: "integer", minimum: 1, maximum: 2 },
-			},
-			description: "Hidden post-stop blind Goldfish audit; blocking findings continue helper up to max_rounds (1-2, default 2).",
-		};
 		pi.registerTool({
 			name: "task",
 			label: "Task",
-			description: `${native.description ?? "Spawn subagents."}\n\`check\`: hidden post-stop shell check (up to ${ROUNDS} rounds).\n\`audit\`: hidden post-stop blind Goldfish audit (up to 2 rounds).`,
+			description: `${native.description ?? "Spawn subagents."}\n\`check\`: hidden post-stop shell check (up to ${ROUNDS} rounds).`,
 			parameters: schema,
 			loadMode: "essential",
 			async execute(toolCallId, params, signal, onUpdate, ctx) {
@@ -384,17 +182,15 @@ export default function (pi) {
 				if (!tasks) return await ctx.invokeTool(params, { signal, onUpdate });
 				const checks = [];
 				const clean = tasks.map((task, index) => {
-					const { check: rawCommand, audit: rawAudit, ...rest } = task ?? {};
+					const { check: rawCommand, ...rest } = task ?? {};
 					const command = typeof rawCommand === "string" && rawCommand.trim().length > 0 ? rawCommand.trim() : "";
-					const audit = normalizeAudit(rawAudit);
-					if (!command && !audit) return rest;
+					if (!command) return rest;
 					const id = String(rest.name ?? "").trim() || `Checked${randomBytes(4).toString("hex")}${index}`;
 					const ask = typeof rest.task === "string" && rest.task.trim() ? rest.task.trim() : id;
-					checks[index] = { id, command, ask, audit };
+					checks[index] = { id, command, ask };
 					mkdirSync(DIR, { recursive: true });
 					writeFileSync(
-						join(DIR, `${id}.json`),
-						JSON.stringify({ command, audit, ask, cwd: ctx.cwd, rounds: ROUNDS }),
+						JSON.stringify({ command, ask, cwd: ctx.cwd, rounds: ROUNDS }),
 					);
 					return { ...rest, name: id };
 				});
@@ -409,7 +205,7 @@ export default function (pi) {
 						rmSync(kept, { force: true });
 						want.id = spawn.id;
 					}
-					watch(ctx, want.id, want.command, want.ask, want.audit);
+					watch(ctx, want.id, want.command, want.ask);
 				}
 				sweep();
 				return result;

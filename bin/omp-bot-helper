@@ -27,20 +27,9 @@ type JobState =
 	| "done"
 	| "failed"
 	| "check_failed"
-	| "audit_failed"
-	| "audit_rethink"
 	| "timeout"
 	| "killed"
 	| "lost";
-
-type GoldfishKind = "design" | "code" | "repo";
-
-interface GoldfishSpec {
-	kind: GoldfishKind;
-	targets: string[];
-	base?: string;
-	rounds: number;
-}
 
 interface JobSpec {
 	name: string;
@@ -53,7 +42,6 @@ interface JobSpec {
 	check: string;
 	check_rounds: number;
 	check_timeout: number;
-	goldfish?: GoldfishSpec;
 	max_time: number;
 	stall_timeout?: number;
 }
@@ -69,31 +57,13 @@ interface JobStatus {
 	repo: string;
 	read_only: boolean;
 	check_rounds: number;
-	audit_rounds: number;
 	child_pid: string;
 	rc: string;
-	verdict: string;
 	summary: string;
 	task: string;
 	last_event_at?: string;
 	last_event?: string;
 	legacy?: boolean;
-}
-
-interface GoldfishFinding {
-	severity: "blocking" | "note";
-	file: string;
-	line: number;
-	issue: string;
-	scenario: string;
-	fix: string;
-}
-
-interface GoldfishOutput {
-	verdict: "SHIP" | "FIX_FIRST" | "RETHINK";
-	summary: string;
-	findings: GoldfishFinding[];
-	model?: string;
 }
 
 const fail = (text: string): never => {
@@ -234,10 +204,8 @@ const legacyStatus = (h: string, n: string): JobStatus => {
 		repo: "",
 		read_only: false,
 		check_rounds: 0,
-		audit_rounds: 0,
 		child_pid: "",
 		rc,
-		verdict: "",
 		summary: "",
 		task: read(join(h, "task")),
 		legacy: true,
@@ -253,8 +221,6 @@ const stateLabel = (h: string) => {
 		if (st.state === "lost") return "lost (killed by a reboot or crash before it finished)";
 		if (st.state === "timeout") return "timed out";
 		if (st.state === "check_failed") return "check failed";
-		if (st.state === "audit_rethink") return "audit rethink";
-		if (st.state === "audit_failed") return "audit failed";
 		return `failed (exit ${st.rc || "1"})`;
 	}
 	const rc = read(join(h, "rc"));
@@ -274,7 +240,6 @@ function report(h: string) {
 	const tail = out ? tailText(out, 6000) : fallback || "(no output)";
 	const meta: string[] = [];
 	if (st?.worktree) meta.push(`Worktree: ${st.worktree}`);
-	if (st?.verdict) meta.push(`Goldfish: ${st.verdict}`);
 	if (st?.summary) meta.push(`Summary: ${st.summary}`);
 	const header = `Helper ${n} ${stateLabel(h)}. Task: ${read(join(h, "task")).slice(0, 300)}`;
 	const body = meta.length ? `${header}\n${meta.join("\n")}\n\n${tail}\n\nFull output: ${join(h, "out")}` : `${header}\n\n${tail}\n\nFull output: ${join(h, "out")}`;
@@ -302,34 +267,6 @@ const removeWorktreePath = (wtPath: string, repos: string[]) => {
 	for (const r of seen) git(r, ["worktree", "prune"]);
 };
 
-const parseGoldfish = (spec: string, cwd: string): { kind: GoldfishKind; targets: string[] } => {
-	const idx = spec.indexOf(":");
-	if (idx <= 0) fail(`bad --goldfish "${spec}" (expected KIND:TARGET[,TARGET...])`);
-	const kind = spec.slice(0, idx).trim();
-	if (kind !== "design" && kind !== "code" && kind !== "repo") fail(`bad --goldfish kind "${kind}" (expected design, code, or repo)`);
-	const rawTargets = spec.slice(idx + 1).split(",");
-	const targets: string[] = [];
-	for (const t of rawTargets) {
-		const trimmed = t.trim();
-		if (!trimmed) fail(`empty target in --goldfish "${spec}"`);
-		targets.push(resolve(cwd, trimmed));
-	}
-	if (!targets.length) fail(`no targets in --goldfish "${spec}"`);
-	return { kind, targets };
-};
-
-const formatFindings = (audit: GoldfishOutput) => {
-	const lines: string[] = [`Goldfish verdict: ${audit.verdict}`];
-	if (audit.summary) lines.push(`Summary: ${audit.summary}`);
-	const findings = Array.isArray(audit.findings) ? audit.findings : [];
-	for (const f of findings) {
-		lines.push(`- [${f.severity}] ${f.file}:${f.line} — ${f.issue}`);
-		if (f.scenario) lines.push(`  Scenario: ${f.scenario}`);
-		if (f.fix) lines.push(`  Fix: ${f.fix}`);
-	}
-	return lines.join("\n");
-};
-
 const childCleanEnv = (): Record<string, string | undefined> => {
 	const env: Record<string, string | undefined> = { ...process.env };
 	delete env.OMP_BOT_NAME;
@@ -350,9 +287,6 @@ if (cmd === "start") {
 	let checkCmd = "";
 	let checkRoundsExplicit: number | undefined;
 	let checkTimeout = 300;
-	let goldfishRaw = "";
-	let goldfishBase = "";
-	let auditRounds = 2;
 	let maxTime = 3600;
 	let stallTimeout = 600;
 	const taskWords: string[] = [];
@@ -365,9 +299,6 @@ if (cmd === "start") {
 		"--check",
 		"--check-rounds",
 		"--check-timeout",
-		"--goldfish",
-		"--base",
-		"--audit-rounds",
 		"--max-time",
 		"--stall-timeout",
 	]);
@@ -400,9 +331,6 @@ if (cmd === "start") {
 				else if (flag === "--check") checkCmd = val;
 				else if (flag === "--check-rounds") checkRoundsExplicit = parseIntClamped(val, "--check-rounds", 0, 5);
 				else if (flag === "--check-timeout") checkTimeout = parseIntClamped(val, "--check-timeout", 10, 3600);
-				else if (flag === "--goldfish") goldfishRaw = val;
-				else if (flag === "--base") goldfishBase = val;
-				else if (flag === "--audit-rounds") auditRounds = parseIntClamped(val, "--audit-rounds", 1, 3);
 				else if (flag === "--max-time") maxTime = parseIntClamped(val, "--max-time", 30, 28800);
 				else if (flag === "--stall-timeout") stallTimeout = parseIntClamped(val, "--stall-timeout", 0, 28800);
 				continue;
@@ -422,10 +350,8 @@ if (cmd === "start") {
 	if (live(h) || liveChild(h)) fail(`${name} is already running`);
 	if (cwdArg && worktreeRepo) fail("--cwd and --worktree are mutually exclusive");
 	if (worktreeRef && !worktreeRepo) fail("--ref requires --worktree");
-	if (goldfishBase && !goldfishRaw) fail("--base requires --goldfish");
 
 	const checkRounds = checkRoundsExplicit !== undefined ? checkRoundsExplicit : 2;
-	if (readOnly && goldfishRaw) fail("--read-only cannot be combined with --goldfish");
 	if (readOnly && ((checkRoundsExplicit !== undefined && checkRoundsExplicit > 0) || (Boolean(checkCmd) && checkRounds > 0))) {
 		fail("--read-only cannot be combined with --check-rounds > 0");
 	}
@@ -441,17 +367,6 @@ if (cmd === "start") {
 		if (!existsSync(cwd) || !statSync(cwd).isDirectory()) fail(`--cwd directory does not exist: ${cwd}`);
 	} else if (worktreeRepo) {
 		cwd = join(wtRoot, name);
-	}
-
-	let goldfish: GoldfishSpec | undefined;
-	if (goldfishRaw) {
-		const parsed = parseGoldfish(goldfishRaw, cwd);
-		goldfish = {
-			kind: parsed.kind,
-			targets: parsed.targets,
-			...(goldfishBase ? { base: goldfishBase } : {}),
-			rounds: auditRounds,
-		};
 	}
 
 	const task = (taskWords.length ? taskWords.join(" ") : await Bun.stdin.text()).trim() || fail("the task is empty");
@@ -504,8 +419,6 @@ if (cmd === "start") {
 	for (const f of ["rc", "out", "err", "log"]) writeFileSync(join(h, f), "");
 	rmSync(join(h, "check-last.txt"), { force: true });
 	rmSync(join(h, "check.out"), { force: true });
-	rmSync(join(h, "audit.out"), { force: true });
-	rmSync(join(h, "audit.err"), { force: true });
 	writeFileSync(join(h, "task"), task);
 	writeFileSync(join(h, "cwd"), cwd);
 
@@ -534,7 +447,6 @@ if (cmd === "start") {
 		check: checkCmd.trim(),
 		check_rounds: checkRounds,
 		check_timeout: checkTimeout,
-		...(goldfish ? { goldfish } : {}),
 		max_time: maxTime,
 		stall_timeout: stallTimeout,
 	};
@@ -551,10 +463,8 @@ if (cmd === "start") {
 		repo,
 		read_only: readOnly,
 		check_rounds: 0,
-		audit_rounds: 0,
 		child_pid: "",
 		rc: "",
-		verdict: "",
 		summary: "",
 		task,
 	};
@@ -1074,7 +984,6 @@ if (cmd === "start") {
 	};
 
 	const ompBin = process.env.OMP_HELPER_BIN || "omp";
-	const goldfishBin = process.env.OMP_GOLDFISH_AUDIT_BIN || "goldfish-audit";
 	let ompPass = 0;
 
 	const runOmpPass = async (prompt: string, label: string) => {
@@ -1183,7 +1092,6 @@ if (cmd === "start") {
 			process.exit(0);
 		}
 
-		let lastCheckFile = "";
 		if (job.check) {
 			const cr = await runCheckLoop();
 			if (cr.status === "killed") {
@@ -1203,156 +1111,10 @@ if (cmd === "start") {
 				finalize("check_failed", "1", { summary: cr.summary });
 				process.exit(0);
 			}
-			lastCheckFile = cr.checkFile;
 		}
 
-		if (!job.goldfish) {
-			finalize("done", "0");
-			process.exit(0);
-		}
-
-		const gf = job.goldfish;
-		while (true) {
-			if (stopping) {
-				finalize("killed", "killed");
-				process.exit(0);
-			}
-			const rem = remainingMs();
-			if (rem <= 0) {
-				finalize("timeout", "124", { summary: `Exceeded --max-time ${job.max_time}s` });
-				process.exit(0);
-			}
-
-			const auditArgs: string[] = ["--kind", gf.kind];
-			for (const target of gf.targets) auditArgs.push("--target", target);
-			if (gf.base) auditArgs.push("--base", gf.base);
-			if (lastCheckFile && existsSync(lastCheckFile)) auditArgs.push("--check-file", lastCheckFile);
-			auditArgs.push("--cwd", job.cwd);
-
-			const auditOutPath = join(h, "audit.out");
-			const auditErrPath = join(h, "audit.err");
-			const auditRes = await runDetached(goldfishBin, auditArgs, {
-				cwd: job.cwd,
-				env: childCleanEnv(),
-				timeoutMs: rem,
-				stdoutPath: auditOutPath,
-				stderrPath: auditErrPath,
-				append: false,
-			});
-
-			if (stopping) {
-				finalize("killed", "killed");
-				process.exit(0);
-			}
-			if (auditRes.timedOut || remainingMs() <= 0) {
-				finalize("timeout", "124", { summary: `Exceeded --max-time ${job.max_time}s` });
-				process.exit(0);
-			}
-
-			const rawAudit = readRaw(auditOutPath).trim();
-			const rawAuditErr = readRaw(auditErrPath).trim();
-			let parsed: GoldfishOutput | undefined;
-			if (auditRes.code === 0 && rawAudit) {
-				try {
-					const obj = JSON.parse(rawAudit) as GoldfishOutput;
-					if (obj && (obj.verdict === "SHIP" || obj.verdict === "FIX_FIRST" || obj.verdict === "RETHINK")) {
-						parsed = obj;
-					}
-				} catch {}
-			}
-			if (!parsed) {
-				const detail = auditRes.error || tailText(rawAuditErr || rawAudit, 500) || `exit ${auditRes.code}`;
-				const summary = `goldfish-audit failed: ${detail}`;
-				appendFileSync(join(h, "out"), `\n=== ${summary} ===\n`);
-				finalize("audit_failed", "1", { summary });
-				process.exit(0);
-			}
-
-			saveStatus({ verdict: parsed.verdict, summary: parsed.summary || "" });
-
-			if (parsed.verdict === "SHIP") {
-				appendFileSync(join(h, "out"), `\n=== Goldfish: SHIP ===\n${parsed.summary || ""}\n`);
-				finalize("done", "0", { verdict: "SHIP", summary: parsed.summary || "SHIP" });
-				process.exit(0);
-			}
-
-			if (parsed.verdict === "RETHINK") {
-				appendFileSync(join(h, "out"), `\n=== Goldfish: RETHINK ===\n${formatFindings(parsed)}\n`);
-				finalize("audit_rethink", "1", { verdict: "RETHINK", summary: parsed.summary || "RETHINK" });
-				process.exit(0);
-			}
-
-			if (st.audit_rounds >= gf.rounds) {
-				appendFileSync(join(h, "out"), `\n=== Goldfish: FIX_FIRST (rounds exhausted) ===\n${formatFindings(parsed)}\n`);
-				finalize("audit_failed", "1", { verdict: "FIX_FIRST", summary: parsed.summary || "Goldfish FIX_FIRST rounds exhausted" });
-				process.exit(0);
-			}
-
-			saveStatus({ audit_rounds: st.audit_rounds + 1 });
-			if (stopping) {
-				finalize("killed", "killed");
-				process.exit(0);
-			}
-			if (remainingMs() <= 0) {
-				finalize("timeout", "124", { summary: `Exceeded --max-time ${job.max_time}s` });
-				process.exit(0);
-			}
-
-			const findings = Array.isArray(parsed.findings) ? parsed.findings : [];
-			const blocking = findings
-				.filter(f => f && f.severity === "blocking")
-				.map(f => `- ${f.file}:${f.line} — ${f.issue}\n  Scenario: ${f.scenario}\n  Fix: ${f.fix}`)
-				.join("\n");
-			const fixPrompt = [
-				"Original task:",
-				job.task,
-				"",
-				`Goldfish blind audit returned FIX_FIRST (round ${st.audit_rounds} of ${gf.rounds}).`,
-				`Summary: ${parsed.summary || "(none)"}`,
-				"",
-				"Fix these concrete blocking defects:",
-				blocking || formatFindings(parsed),
-				"",
-				"Apply minimal, complete fixes for every blocking finding, then stop.",
-			].join("\n");
-
-			const fixRes = await runOmpPass(fixPrompt, `audit-fix ${st.audit_rounds}`);
-			if (stopping) {
-				finalize("killed", "killed");
-				process.exit(0);
-			}
-			if (fixRes.timedOut || remainingMs() <= 0) {
-				finalize("timeout", "124", { summary: fixRes.stallReason || `Exceeded --max-time ${job.max_time}s` });
-				process.exit(0);
-			}
-			if (fixRes.code !== 0) {
-				const rcStr = String(fixRes.code || 1);
-				finalize("failed", rcStr, { summary: `omp audit-fix pass exited ${rcStr}` });
-				process.exit(0);
-			}
-
-			if (job.check) {
-				const cr = await runCheckLoop();
-				if (cr.status === "killed") {
-					finalize("killed", "killed");
-					process.exit(0);
-				}
-				if (cr.status === "timeout") {
-					finalize("timeout", "124", { summary: cr.summary || `Exceeded --max-time ${job.max_time}s` });
-					process.exit(0);
-				}
-				if (cr.status === "omp_failed") {
-					const rcStr = String(cr.code || 1);
-					finalize("failed", rcStr, { summary: `omp fix pass exited ${rcStr}` });
-					process.exit(0);
-				}
-				if (cr.status === "check_failed") {
-					finalize("check_failed", "1", { summary: cr.summary });
-					process.exit(0);
-				}
-				lastCheckFile = cr.checkFile;
-			}
-		}
+		finalize("done", "0");
+		process.exit(0);
 	};
 
 	try {
