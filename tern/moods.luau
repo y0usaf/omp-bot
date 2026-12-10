@@ -1,7 +1,7 @@
 --!strict
 
 local SETTLE_MS = 8000
-local ACTIVE: { [string]: boolean } = { thinking = true, streaming = true, working = true, searching = true, writing = true, sending = true, waiting = true, blocked = true }
+local ACTIVE: { [string]: boolean } = { thinking = true, streaming = true, working = true, searching = true, writing = true, sending = true, pending = true, stumbled = true, blocked = true }
 local KNOWN: { [string]: boolean } = { finished = true, failed = true, idle = true, sleepy = true, ["poke-spin"] = true, ["poke-bounce"] = true, ["poke-nod"] = true }
 for mood in ACTIVE do
 	KNOWN[mood] = true
@@ -9,6 +9,8 @@ end
 local LOUD: { [string]: boolean } = { blocked = true, failed = true }
 local GATED: { [string]: boolean } = { idle = true, sleepy = true, greet = true, react = true }
 local SHOTS: { [string]: string } = { greet = "poke-spin", react = "poke-bounce" }
+local PROGRAMS: { [string]: string } = { pending = "waiting", stumbled = "failed", sleepy = "settle" }
+local ROWS = 3
 local FIDGETS = { "poke-nod", "poke-bounce" }
 local PERIODS = { 17, 23, 29 }
 local BREATH_S = 4.6
@@ -31,7 +33,7 @@ local minds: { [string]: Mind } = {}
 local sheets: { [string]: string } = {}
 local made: { [string]: { [string]: boolean } } = {}
 local extra: { [string]: { string } } = {}
-local cache: { [string]: { key: string, flip: boolean, text: { string } } } = {}
+local cache: { [string]: { key: string, flip: boolean, at: number, idle: string?, text: { string } } } = {}
 
 local function num(n: number): string
 	return string.format("%.6g", n)
@@ -46,8 +48,8 @@ end
 
 local bodies: { [string]: string | false } = {}
 
-local function body(shape: string, name: string, split: boolean?): string?
-	local file = shape .. (split and ".split.css" or ".css")
+local function body(shape: string, name: string): string?
+	local file = shape .. ".split.css"
 	local id = file .. " " .. name
 	if bodies[id] == nil then
 		local text = sheet(file)
@@ -65,6 +67,19 @@ local function body(shape: string, name: string, split: boolean?): string?
 		bodies[id] = found
 	end
 	return bodies[id] or nil
+end
+
+local function whole(raw: string): string
+	local rows = 0
+	for k, n in raw:gmatch('%.(%d+)%.svgz"%);background%-size:[%d.]+em (%d+)em') do
+		rows = math.max(rows, (tonumber(k) :: number) * ROWS + (tonumber(n) :: number))
+	end
+	if rows == 0 then
+		return raw
+	end
+	return (raw:gsub('url%("([^"]-)%.(%d+)%.svgz"%);background%-size:([%d.]+)em %d+em;background%-position:(%-?[%d.]+)em (%-?[%d.]+)em', function(file, k, cols, x, y)
+		return 'url("' .. file .. '.svgz");background-size:' .. cols .. "em " .. rows .. "em;background-position:" .. x .. "em " .. num((tonumber(y) :: number) - (tonumber(k) :: number) * ROWS) .. "em"
+	end))
 end
 
 local dirty: { [string]: boolean } = {}
@@ -97,7 +112,7 @@ local function twin(shape: string, name: string, flip: boolean): string
 	if not flip then
 		return name
 	end
-	local raw = body(shape, name, true)
+	local raw = body(shape, name)
 	if raw then
 		add(shape, name .. "-b", "@keyframes " .. name .. "-b" .. raw)
 	end
@@ -257,7 +272,7 @@ end
 local function fidget_loop(shape: string, clip: string, period: number, flip: boolean): string?
 	local manifest = deps.manifest(shape)
 	local seg = manifest.segments[clip .. ":intro"]
-	local raw = seg and body(shape, seg.name, true)
+	local raw = seg and body(shape, seg.name)
 	if not (seg and raw) then
 		return nil
 	end
@@ -297,7 +312,7 @@ local function program(manifest: any, mood: string, name: string): ({ string }?,
 	elseif mood == "streaming" then
 		return manifest.segments["rest>Streaming_A"] and { "rest>Streaming_A" } or {}, { "Streaming_A" }
 	end
-	local prog = manifest.programs[SHOTS[mood] or mood]
+	local prog = manifest.programs[SHOTS[mood] or PROGRAMS[mood] or mood]
 	if not prog then
 		return nil, nil
 	end
@@ -369,7 +384,17 @@ local function frame(shape: string, key: string, at: number): string?
 		return nil
 	end
 	local k = math.floor(at * (seg.frames - 1) + 0.5)
-	return "background-image: url(\"" .. image .. "\"); background-size: " .. size .. "; background-position: " .. num(-(k % cols)) .. "em " .. num(-(k // cols)) .. "em;"
+	local row = k // cols
+	local base = raw:match('url%("([^"]-)%.%d+%.svgz"%)')
+	if base then
+		image = base .. "." .. (row // ROWS) .. ".svgz"
+		size = raw:match('url%("' .. (image:gsub("%p", "%%%0")) .. '"%);background%-size:([^;}]+)')
+		if not size then
+			return nil
+		end
+		row %= ROWS
+	end
+	return "background-image: url(\"" .. image .. "\"); background-size: " .. size .. "; background-position: " .. num(-(k % cols)) .. "em " .. num(-row) .. "em;"
 end
 
 local function pose(shape: string, mood: string, name: string): string
@@ -444,8 +469,32 @@ local function rules(name: string, shape: string, card: string, now: number, res
 	local text = fallback(shape, card, flip, now)
 	local own = build(name, shape, card, list, now, flip)
 	table.move(own, 1, #own, #text + 1, text)
-	cache[card] = { key = table.concat(key, "|"), flip = flip, text = text }
+	local idle = (not STILL_ON) and phase_anims(shape, name, "idle", 0, true, now, flip)[1] or nil
+	cache[card] = { key = table.concat(key, "|"), flip = flip, at = now, idle = idle, text = text }
 	return text
+end
+
+local function idle(card: string): string?
+	return cache[card] and cache[card].idle
+end
+
+local function stamp(card: string): (boolean, number)
+	local got = cache[card]
+	return got ~= nil and got.flip, got and got.at or deps.epoch
+end
+
+local function asleep(shape: string, at: number): string?
+	local id = breath(shape, false)
+	return id and (id .. " " .. num(BREATH_S) .. "s ease-in-out " .. num(at) .. "s infinite")
+end
+
+local function working(name: string, shape: string, flip: boolean): (string?, number)
+	local manifest = deps.manifest(shape)
+	local seg = manifest.segments[variant(name, manifest)]
+	if not seg then
+		return nil, 0
+	end
+	return twin(shape, seg.name, flip), seg.frames / manifest.fps
 end
 
 local function snapshot(now: number): { [string]: any }
@@ -478,4 +527,11 @@ return {
 	flush = flush,
 	frame = frame,
 	body = body,
+	whole = whole,
+	idle = idle,
+	stamp = stamp,
+	asleep = asleep,
+	variant = variant,
+	working = working,
+	programs = PROGRAMS,
 }

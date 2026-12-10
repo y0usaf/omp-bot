@@ -412,7 +412,7 @@ while :; do
 	done <"%(fifo)s"
 done
 """
-MOODS = ("thinking", "streaming", "working", "searching", "writing", "sending", "waiting", "blocked", "failed", "finished", "sleepy", "poke-nod")
+MOODS = ("thinking", "streaming", "working", "searching", "writing", "sending", "pending", "blocked", "stumbled", "failed", "finished", "sleepy", "poke-nod")
 BODIES = ("streaming", "working", "blocked", "failed", "finished", "sleepy")
 
 

@@ -319,9 +319,8 @@ local current: { Bot } = {}
 local drawn: { Bot } = {}
 local drawn_shading: boolean? = nil
 local faces = ""
+local pane_faces: { [number]: string } = {}
 local EPOCH = tern.now()
-local phase = 0
-local phase_flip = false
 local avatars_css = ""
 local keyframes: { [string]: boolean } = {}
 local manifests: { [string]: any } = {}
@@ -331,16 +330,17 @@ local MARK_STATES = {
 	"streaming",
 	"thinking",
 	"searching",
-	"waiting",
+	"pending",
 	"writing",
 	"sending",
 	"blocked",
+	"stumbled",
 	"finished",
 	"failed",
 	"poke-spin",
 	"poke-bounce",
 	"poke-nod",
-	"settle",
+	"sleepy",
 }
 local LOOKED = ":root:not(#bot):not(#mk):not(#mk3) "
 
@@ -356,11 +356,12 @@ local function toned(shape: string, ink: string): string?
 	return if shape_manifest(shape).tone then second(ink) else nil
 end
 
-local function state_anim(manifest: any, st: string): string?
+local function state_anim(manifest: any, shape: string, st: string, work: string?): string?
 	local intro, loop
 	if st == "working" then
-		intro = { "rest>Working_A" }
-		loop = { "Working_A" }
+		local v = work or "Working_A"
+		intro = manifest.segments["rest>" .. v] and { "rest>" .. v } or {}
+		loop = { v }
 	elseif st == "streaming" then
 		intro = { "rest>Streaming_A" }
 		loop = { "Streaming_A" }
@@ -368,12 +369,12 @@ local function state_anim(manifest: any, st: string): string?
 		intro = {}
 		loop = { "rest" }
 	else
-		local prog = manifest.programs[st]
+		local prog = manifest.programs[moods.programs[st] or st]
 		if not prog then
 			return nil
 		end
 		intro = prog.intro
-		loop = prog.loop
+		loop = st == "sleepy" and {} or prog.loop
 	end
 	local anims = {}
 	local at = 0
@@ -382,6 +383,9 @@ local function state_anim(manifest: any, st: string): string?
 		local d = seg.frames / manifest.fps
 		anims[#anims + 1] = seg.name .. " " .. num(d) .. "s linear " .. num(at) .. "s 1 forwards"
 		at += d
+	end
+	if st == "sleepy" then
+		anims[#anims + 1] = moods.asleep(shape, at)
 	end
 	for _, key in ipairs(loop) do
 		local seg = manifest.segments[key]
@@ -468,12 +472,12 @@ local function show_avatars(bots: { Bot })
 		local idle_still = manifest.static.idle or ("marks/" .. shape .. "/rest.svgz")
 		local parts = { '--mk-s-idle: url("' .. idle_still .. '");' }
 		for _, st in ipairs(MARK_STATES) do
-			local anim = state_anim(manifest, st)
+			local anim = state_anim(manifest, shape, st)
 			if anim then
 				if not moods.still() then
 					parts[#parts + 1] = "--mk-a-" .. st .. ": " .. anim .. ";"
 				end
-				local still_img = manifest.static[st]
+				local still_img = manifest.static[moods.programs[st] or st]
 				if still_img and still_img ~= idle_still then
 					parts[#parts + 1] = '--mk-s-' .. st .. ': url("' .. still_img .. '");'
 				end
@@ -498,7 +502,10 @@ local function show_avatars(bots: { Bot })
 			local base_rt = ":root:not(#bot):not(#mk) "
 			local rest_url = 'url("marks/' .. got.shape .. '/rest.svgz")'
 			rules[#rules + 1] = base_rt .. live_sel .. "::before, " .. base_rt .. live_sel .. "::after, " .. top_sels(base_rt, top_dock, "::after") .. " { background-image: " .. rest_url .. "; }"
-			rules[#rules + 1] = base_rt .. live_sel .. ", " .. top_sels(base_rt, top_dock, "") .. " { --mk-overhang: " .. num(shape_manifest(got.shape).overhang or 0) .. "px; --mk-still: " .. rest_url .. "; " .. get_shape_vars(got.shape) .. " }"
+			local manifest = shape_manifest(got.shape)
+			local work = moods.variant(bot.name, manifest)
+			local own_work = not moods.still() and work ~= "Working_A" and state_anim(manifest, got.shape, "working", work)
+			rules[#rules + 1] = base_rt .. live_sel .. ", " .. top_sels(base_rt, top_dock, "") .. " { --mk-overhang: " .. num(manifest.overhang or 0) .. "px; --mk-still: " .. rest_url .. "; " .. get_shape_vars(got.shape) .. (own_work and (" --mk-a-working: " .. own_work .. ";") or "") .. " }"
 			for _, theme in ipairs({ "light", "dark" }) do
 				local root = theme == "dark" and ":root[data-theme='dark']:not(#bot):not(#mk) " or ":root:not(#bot):not(#mk) "
 				local own = theme == "dark" and ":root[data-theme='dark']:not(#bot):not(#mk):not(#mk3) " or ":root:not(#bot):not(#mk):not(#mk3) "
@@ -545,15 +552,10 @@ local function show_avatars(bots: { Bot })
 	for shape in shapes do
 		if not keyframes[shape] then
 			keyframes[shape] = true
-			local raw_kf = tern.fs.read(tern.plugin.dir .. "/marks/" .. shape .. ".split.css")
-			local wa = shape_manifest(shape).segments.Working_A
-			local kf = wa and moods.body(shape, wa.name, true)
-			if kf then
-				raw_kf = raw_kf .. "\n@keyframes " .. wa.name .. "-b" .. kf
-			end
-			tern.css("marks-" .. shape, raw_kf)
+			tern.css("marks-" .. shape, tern.fs.read(tern.plugin.dir .. "/marks/" .. shape .. ".split.css"))
 		end
 	end
+	moods.flush()
 	local text = table.concat(rules, "\n")
 	if text ~= avatars_css then
 		avatars_css = text
@@ -575,10 +577,10 @@ local REMOTE_MARK_TOML = 'schema = 1\nid = "omp-bot-remote-%s"\nname = "omp bots
 local REMOTE_CAP = 256 * 1024
 local PHONE_TILE = 200
 local PHONE_LOOPS = {
-	{ st = "working", look = "working", seg = "Working_A", still = "working", live = { "thinking", "streaming", "working", "searching", "writing", "waiting", "sending" } },
+	{ st = "working", look = "working", seg = "Working_A", still = "working", live = { "thinking", "streaming", "working", "searching", "writing", "pending", "sending" } },
 	{ st = "waiting", look = "blocked", seg = "blocked:after", still = "blocked", live = { "blocked" } },
 }
-local PHONE_POSES = { { st = "done", look = "finished", still = "finished", live = { "finished" } }, { st = "failed", look = "failed", still = "failed", live = { "failed" } } }
+local PHONE_POSES = { { st = "done", look = "finished", still = "finished", live = { "finished" } }, { st = "failed", look = "failed", still = "failed", live = { "failed", "stumbled" } } }
 local remote_css = ""
 local phone_images: { [string]: string } = {}
 local phone_clips: { [string]: any } = {}
@@ -673,6 +675,7 @@ local function phone_clip(shape: string, key: string): any
 		local manifest = shape_manifest(shape)
 		local seg = manifest.segments[key]
 		local body = seg and moods.body(shape, seg.name)
+		body = body and moods.whole(body)
 		local file = body and body:match('url%("([^"]+)"%)')
 		local cols, rows = (body or ""):match("background%-size:(%d+)em (%d+)em")
 		if not (file and cols and rows) or (body :: string):gsub('url%("' .. file:gsub("%p", "%%%0") .. '"%)', ""):find("url%(") then
@@ -690,9 +693,10 @@ local function phone_clip(shape: string, key: string): any
 				return "background-position:" .. pct(x, across) .. " " .. pct(y, down)
 			end)
 		local name = "omp-bot-remote-" .. shape .. "-" .. (seg.name:gsub("^mk%-" .. shape:gsub("%-", "%%-") .. "%-", ""))
+		local small = (file:gsub("([^/]+)$", "phone/%1"))
 		phone_clips[id] = {
 			keyframes = "@keyframes " .. name .. frames,
-			image = phone_image(file),
+			image = phone_image(tern.fs.exists(tern.plugin.dir .. "/" .. small) and small or file),
 			size = num(across * 100) .. "% " .. num(down * 100) .. "%",
 			animation = name .. " " .. num(seg.frames / manifest.fps) .. "s linear infinite",
 		}
@@ -1075,7 +1079,7 @@ local function mood_path(name: string): string
 	return STATE .. "/bots/" .. name .. "/mood"
 end
 
-local function show_faces(cx: WindowCx?, full: boolean?)
+local function show_faces(cx: WindowCx?, full: (boolean | number)?)
 	if not cx then
 		return
 	end
@@ -1109,6 +1113,7 @@ local function show_faces(cx: WindowCx?, full: boolean?)
 	end
 	local cards = {}
 	local rules = {}
+	local panes: { [number]: string } = {}
 	local default = default_image()
 	if default then
 		cards[#cards + 1] = "[data-program='omp']"
@@ -1134,28 +1139,34 @@ local function show_faces(cx: WindowCx?, full: boolean?)
 					rules[#rules + 1] = ":root[data-theme='dark']:not(#bot):not(#mk):not(#mk3):not(#mk4) " .. selector .. "::before { left: 0 !important; " .. tinted(got.ink.dark, got.shaded, toned(got.shape, got.ink.dark)) .. "}"
 				end
 				pane_bots[pane.pane] = { name = bot.name, shape = got.shape }
-				if full or not seen[pane.pane] then
+				local again = full == true or full == pane.pane
+				if again or not seen[pane.pane] then
 					moods.hear(bot.name, mood_path(bot.name), got.shape, now)
 				end
 				if not seen[pane.pane] or seen[pane.pane].name ~= bot.name then
 					moods.greet(bot.name, got.shape, now)
 				end
-				local mood_rules = moods.rules(bot.name, got.shape, card, now, full == true)
-				table.move(mood_rules, 1, #mood_rules, #rules + 1, rules)
-				local manifest = shape_manifest(got.shape)
-				local seg = manifest.segments.Working_A
-				if seg then
-					local period = seg.frames / manifest.fps
-					local anim_name = phase_flip and (seg.name .. "-b") or seg.name
-					local anim = anim_name .. " " .. num(period) .. "s linear " .. num(-(phase % period)) .. "s infinite"
+				local own = {}
+				local mood_rules = moods.rules(bot.name, got.shape, card, now, again)
+				table.move(mood_rules, 1, #mood_rules, 1, own)
+				local flip, at = moods.stamp(card)
+				local anim_name, period = moods.working(bot.name, got.shape, flip)
+				if anim_name then
+					local anim = anim_name .. " " .. num(period) .. "s linear " .. num(-(((at - EPOCH) / 1000) % period)) .. "s infinite"
 					local w_roots = { "#tabbar .tt.working .tn-dk-c" .. card .. "::before", "#banners .working .tn-dk-c" .. card .. "::before", "#sidebar .tn-dk-c[data-st='working']" .. card .. "::before" }
 					local function w_at(prefix: string): string
 						return prefix .. w_roots[1] .. ", " .. prefix .. w_roots[2] .. ", " .. prefix .. w_roots[3]
 					end
-					local held = "animation: none; " .. (moods.frame(got.shape, "Working_A", 0) or "")
-					rules[#rules + 1] = w_at(LOOKED) .. " { " .. (moods.still() and held or ("animation: " .. anim .. "; animation-play-state: running;")) .. " }"
-					rules[#rules + 1] = w_at(":root.sf-still:not(#bot):not(#mk):not(#mk3) ") .. " { " .. held .. " }"
+					local held = "animation: none; " .. (moods.frame(got.shape, moods.variant(bot.name, shape_manifest(got.shape)), 0) or "")
+					own[#own + 1] = w_at(LOOKED) .. " { " .. (moods.still() and held or ("animation: " .. anim .. "; animation-play-state: running;")) .. " }"
+					own[#own + 1] = w_at(":root.sf-still:not(#bot):not(#mk):not(#mk3) ") .. " { " .. held .. " }"
 				end
+				local fidget = moods.idle(card)
+				if fidget then
+					local _, _, live_sel, top_dock = bot_sels(bot.name)
+					own[#own + 1] = LOOKED .. live_sel .. ", " .. top_sels(LOOKED, top_dock, "") .. " { --mk-a-idle: " .. fidget .. "; }"
+				end
+				panes[pane.pane] = table.concat(own, "\n")
 			end
 		end
 	end
@@ -1176,6 +1187,20 @@ local function show_faces(cx: WindowCx?, full: boolean?)
 	if text ~= faces then
 		faces = text
 		tern.css("faces", text)
+	end
+	for id, was in pane_faces do
+		if not panes[id] then
+			pane_faces[id] = nil
+			if was ~= "" then
+				tern.css("faces-" .. id, "")
+			end
+		end
+	end
+	for id, own in panes do
+		if pane_faces[id] ~= own then
+			pane_faces[id] = own
+			tern.css("faces-" .. id, own)
+		end
 	end
 	if mood_timer then
 		mood_timer:cancel()
@@ -1739,13 +1764,11 @@ end
 
 show(roster())
 
-local function resync(cx: WindowCx?)
+local function resync(cx: WindowCx?, pane: number?)
 	if not cx then
 		return
 	end
-	phase = (tern.now() - EPOCH) / 1000
-	phase_flip = not phase_flip
-	show_faces(cx, true)
+	show_faces(cx, pane or true)
 end
 
 local function mood_event(event: string, ev: any)
@@ -1779,7 +1802,7 @@ end
 for _, event in ipairs({ "agent_state", "agent_finished", "command_started", "command_finished" }) do
 	tern.on(event, function(ev, cx: WindowCx)
 		mood_event(event, ev)
-		resync(cx)
+		resync(cx, type(ev) == "table" and type(ev.pane) == "number" and ev.pane or nil)
 	end)
 end
 

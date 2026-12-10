@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+import gzip, json, os, re, sys
+
+PHONE = ("Working_A", "blocked:after", "poke-bounce:intro")
+GRID = 4
+marks = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tern", "marks")
+TOKEN = re.compile(r"[Mlz]|-?\d+(?:\.\d+)?")
+KEYFRAMES = re.compile(r"@keyframes ([\w-]+)(\{(?:[^{}]|\{[^{}]*\})*\})\n?")
+URL = re.compile(r'url\("marks/[^/"]+/([^"]+)"\)')
+
+
+def kept(manifest):
+    keep = {"rest"} | {key for key in manifest["segments"] if key.startswith("static:")}
+    for prog in manifest["programs"].values():
+        keep.update(prog["intro"], prog["loop"])
+    working = manifest.get("chains", {}).get("working", ["Working_A"])
+    for name in working + ["Streaming_A"]:
+        keep.update((name, "rest>" + name))
+    return {key for key in keep if key in manifest["segments"]}
+
+
+def coarse(d):
+    out, at, x, y = [], 0, 0.0, 0.0
+    toks = TOKEN.findall(d)
+    qx = qy = 0
+    while at < len(toks):
+        tok = toks[at]
+        if tok == "M":
+            x, y = float(toks[at + 1]), float(toks[at + 2])
+            qx, qy = round(x / GRID), round(y / GRID)
+            out.append("M%d %d" % (qx, qy))
+            at += 3
+        elif tok == "l":
+            at += 1
+            steps = []
+            while at < len(toks) and toks[at] not in "Mlz":
+                x += float(toks[at])
+                y += float(toks[at + 1])
+                at += 2
+                nx, ny = round(x / GRID), round(y / GRID)
+                if (nx, ny) != (qx, qy):
+                    steps.append("%d %d" % (nx - qx, ny - qy))
+                qx, qy = nx, ny
+            if steps:
+                out.append("l" + " ".join(steps))
+        else:
+            out.append("z")
+            at += 1
+    return "".join(out)
+
+
+def phone_copy(src, dst):
+    svg = gzip.open(src).read().decode()
+    paths = re.findall(r' d="([^"]+)"', svg)
+    if any(set(re.sub(r"[\d\s.-]", "", d)) - set("Mlz") for d in paths):
+        svg_out = svg
+    else:
+        svg_out = re.sub(r' d="([^"]+)"', lambda m: ' d="%s"' % coarse(m.group(1)), svg)
+        svg_out = re.sub(r"scale\(([\d.]+)\)", lambda m: "scale(%.8g)" % (float(m.group(1)) * GRID), svg_out)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    with open(dst, "wb") as fh:
+        fh.write(gzip.compress(svg_out.encode(), 9, mtime=0))
+
+
+def trim(shape):
+    with open(os.path.join(marks, shape + ".json")) as fh:
+        manifest = json.load(fh)
+    keep = kept(manifest)
+    manifest["segments"] = {key: seg for key, seg in manifest["segments"].items() if key in keep}
+    if "streaming" in manifest.get("chains", {}):
+        manifest["chains"]["streaming"] = ["Streaming_A"]
+    names = {seg["name"] for seg in manifest["segments"].values()}
+    split = os.path.join(marks, shape + ".split.css")
+    with open(split) as fh:
+        text = fh.read()
+    text = KEYFRAMES.sub(lambda m: m.group(0) if m.group(1) in names else "", text)
+    with open(split, "w") as fh:
+        fh.write(text)
+    with open(os.path.join(marks, shape + ".json"), "w") as fh:
+        fh.write(json.dumps(manifest, separators=(",", ":")))
+    whole = os.path.join(marks, shape + ".css")
+    if os.path.exists(whole):
+        os.remove(whole)
+    used = {"rest.svgz"} | {os.path.basename(p) for p in manifest.get("static", {}).values()}
+    for name in URL.findall(text):
+        used.add(name)
+        used.add(re.sub(r"\.\d+\.svgz$", ".svgz", name))
+    d = os.path.join(marks, shape)
+    for name in os.listdir(d):
+        if name.endswith(".svgz") and name not in used:
+            os.remove(os.path.join(d, name))
+    for key in PHONE:
+        seg = manifest["segments"].get(key)
+        found = seg and re.search(r"@keyframes " + re.escape(seg["name"]) + r"\{[^}]*?" + URL.pattern, text)
+        if found:
+            name = re.sub(r"\.\d+\.svgz$", ".svgz", found.group(1))
+            phone_copy(os.path.join(d, name), os.path.join(d, "phone", name))
+
+
+for name in sorted(os.listdir(marks)):
+    if name.endswith(".json"):
+        trim(name[: -len(".json")])

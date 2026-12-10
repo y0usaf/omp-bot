@@ -15,11 +15,11 @@ import test_tern_side_mark as side
 from test_tern_side_mark import OMP, ROOT, TERN, FakeModelHandler, Serve, read_png
 
 SHAPES = sorted(name[: -len(".json")] for name in os.listdir(os.path.join(ROOT, "tern", "marks")) if name.endswith(".json"))
-STATES = ("idle", "thinking", "streaming", "working", "searching", "writing", "waiting", "sending", "blocked", "finished", "failed", "poke-spin", "poke-bounce", "poke-nod", "settle")
-PHONE_LOOKS = dict({s: "working" for s in ("thinking", "streaming", "working", "searching", "writing", "waiting", "sending")}, blocked="blocked", finished="finished", failed="failed", **{"poke-spin": "poke", "poke-bounce": "poke", "poke-nod": "poke"})
+STATES = ("idle", "thinking", "streaming", "working", "searching", "writing", "pending", "sending", "blocked", "stumbled", "finished", "failed", "poke-spin", "poke-bounce", "poke-nod", "sleepy")
+PHONE_LOOKS = dict({s: "working" for s in ("thinking", "streaming", "working", "searching", "writing", "pending", "sending")}, blocked="blocked", stumbled="failed", finished="finished", failed="failed", **{"poke-spin": "poke", "poke-bounce": "poke", "poke-nod": "poke"})
 PHONE_CLIPS = ("workinga", "blocked-after", "poke-bounce-intro")
 CAP = 256 * 1024
-MARGIN = 8 * 1024
+MARGIN = 56 * 1024
 SWAP_PX = 24
 DWELL_MS = 420
 WALK_S = 420
@@ -274,8 +274,39 @@ class MarkTransitionTest(unittest.TestCase):
         still = [name for name, n in moved.items() if n < len(STATES)]
         self.assertEqual(still, [], "marks that never show their new state")
 
+    def test_an_idle_bot_under_the_chat_fidgets_on_its_sidebar_loop(self):
+        base = tempfile.mkdtemp(prefix="omp-chat-fidget-")
+        self.addCleanup(shutil.rmtree, base, True)
+        serve = Driven(base)
+        self.addCleanup(serve.close)
+        serve.bots([{"name": "Lloyd", "tint": "red", "cwd": "~", "avatar": {"shape": "whale"}}])
+        for cmd in (("plugins", "fixtures"), ("size", "900", "700", "1"), ("appearance", "light"), ("layout", "dock"), ("tabs", "vertical"), ("tabs", "autohide", "off"), ("rename", "Lloyd")):
+            serve.ctl(*cmd)
+        serve.start("Lloyd", ["Lloyd"])
+        serve.landed("a/c/idle", 1)
+        path = os.path.join(base, "cfg/plugin-data/omp-bot/moods.json")
+        deadline = time.time() + 20
+        moods = {}
+        while "Lloyd" not in moods:
+            self.assertLess(time.time(), deadline, "the sidebar never took Lloyd's pane")
+            serve.ctl("wait", "250")
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as fh:
+                    moods = json.load(fh)
+        fidget = moods["Lloyd"]["fidget"]
+        serve.ctl("wait", "6000")
+        rect = serve.ctl("dump", "[data-role^='omp.bot.mark.live/Lloyd/']")["elements"][0]["rect"]
+        scale = serve.ctl("dump", "html")["header"]["viewport"]["deviceScaleFactor"]
+        poses = set()
+        for ms in range(0, fidget["period"] * 1000, 250):
+            serve.ctl("motion-at", str(ms))
+            png = serve.ctl("shot", "chat-idle-%d" % ms)["png"]
+            poses.add(tuple(tuple(row) for row in side.ink_mask(png, rect, scale)))
+        serve.ctl("thaw")
+        self.assertGreaterEqual(len(poses), 2, "the bot under the chat stands still for a whole fidget period of its sidebar mark")
+
     @unittest.skipUnless(OMP, "omp is not on PATH")
-    def test_a_failed_turn_settles_to_idle_with_the_sidebar(self):
+    def test_a_failed_turn_keeps_its_face_until_the_next_input(self):
         base = tempfile.mkdtemp(prefix="omp-mark-settle-")
         self.addCleanup(shutil.rmtree, base, True)
         model = ThreadingHTTPServer(("127.0.0.1", 0), CutShort)
@@ -298,10 +329,14 @@ class MarkTransitionTest(unittest.TestCase):
             self.assertLess(time.time(), deadline, "the bot never showed its failed turn")
             time.sleep(0.05)
         failed = time.time()
+        while time.time() - failed < 11:
+            self.assertTrue(serve.ctl("dump", mark % "failed")["elements"], "the failed turn faded before the next input")
+            time.sleep(0.5)
+        serve.ctl("type", '"x"')
+        deadline = time.time() + 10
         while not serve.ctl("dump", mark % "idle")["elements"]:
-            self.assertLess(time.time() - failed, 11, "the bot under the chat and its pill still show the failed turn 11 s on, though the sidebar settled at 8 s")
+            self.assertLess(time.time(), deadline, "typing to a failed bot did not clear its failed face")
             time.sleep(0.05)
-        self.assertGreater(time.time() - failed, 6, "the failed turn settled before its 8 s")
 
     def phone_packages(self, base):
         serve = Driven(base, ROOT)
@@ -327,7 +362,7 @@ class MarkTransitionTest(unittest.TestCase):
             with open(os.path.join(data, "remote-" + shape, "marks.css"), encoding="utf-8") as fh:
                 css = fh.read()
             size = sum(os.path.getsize(os.path.join(data, "remote-" + shape, name)) for name in os.listdir(os.path.join(data, "remote-" + shape)))
-            self.assertLess(size, CAP - MARGIN, shape + "'s phone package leaves under 8 KiB of Tern's 256 KiB")
+            self.assertLess(size, CAP - MARGIN, shape + "'s phone package leaves under 56 KiB of Tern's 256 KiB")
             for clip in PHONE_CLIPS:
                 self.assertIn("omp-bot-remote-" + shape + "-" + clip + "{", css, shape + "'s phone package dropped its " + clip + " clip")
         fixtures = os.path.join(root, "fixtures")
