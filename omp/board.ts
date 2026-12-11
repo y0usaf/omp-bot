@@ -648,20 +648,21 @@ export default function board(api) {
 	});
 	api.on("agent_end", async (event, ctx) => {
 		if (ctx.agent?.kind === "sub") return;
-		fresh = [];
-		answering = "";
 		awaiting = 0;
 		const stop = event.messages?.findLast(message => message.role === "assistant")?.stopReason;
 		const failed = stop === "aborted" || stop === "error" || stop === "length";
-		if ((event.willContinue && !event.awaitingAsyncWork) || ctx.hasPendingMessages()) {
+		if (event.willContinue && !event.awaitingAsyncWork) {
 			if (failed) backoff();
 			return;
 		}
+		fresh = [];
+		answering = "";
 		if (failed) {
 			unacked = [];
 			backoff();
 			return;
 		}
+		if (ctx.hasPendingMessages()) return;
 		retryMs = 0;
 		retryAt = 0;
 		const seqs = unacked;

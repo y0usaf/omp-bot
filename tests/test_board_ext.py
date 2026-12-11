@@ -15,7 +15,9 @@ BUN = shutil.which("bun")
 class BoardExtensionTests(unittest.TestCase):
     def setUp(self):
         self.h = Harness()
-        self.seq = self.h.post("Alpha", topic="t/ext", to=["Bravo"], body="hello")["seq"]
+        posted = self.h.post("Alpha", topic="t/ext", to=["Bravo"], body="hello")
+        self.seq = posted["seq"]
+        self.mention_id = posted["id"]
 
     def tearDown(self):
         self.h.close()
@@ -55,6 +57,15 @@ class BoardExtensionTests(unittest.TestCase):
     def test_fallback_retry_acks_the_mention_once(self):
         self.assertEqual(self.run_scenario("fallback"), {"main": 1})
         self.assertEqual(self.acked(), [1])
+
+    def test_failed_mention_turn_with_queued_input_is_not_acked_later(self):
+        self.assertEqual(self.run_scenario("interrupted"), {"main": 1})
+        self.assertEqual(self.acked(), [0])
+
+    def test_board_post_keeps_reply_to_across_a_fallback_retry(self):
+        self.assertEqual(self.run_scenario("retried_reply"), {"main": 1, "posted": True})
+        replies = [row for row in self.h.read("Bravo", topic="t/ext")["posts"] if row.get("body") == "the answer"]
+        self.assertEqual([row.get("reply_to") for row in replies], [self.mention_id])
 
     def test_undelivered_mentions_stop_after_three_sends(self):
         self.assertEqual(self.run_scenario("unstarted"), {"main": 3, "warned": 1})

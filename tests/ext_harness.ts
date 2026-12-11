@@ -15,7 +15,8 @@ Date.now = () => now;
 function api() {
 	const out = { sent: [], handlers: {}, warned: [] };
 	out.on = (event, handler) => (out.handlers[event] = handler);
-	out.registerTool = () => {};
+	out.tools = {};
+	out.registerTool = tool => (out.tools[tool.name] = tool);
 	out.registerMessageRenderer = () => {};
 	out.setLabel = () => {};
 	out.sendMessage = message => out.sent.push(message);
@@ -82,6 +83,25 @@ const scenarios = {
 		await main.handlers.agent_end(ended("stop"), mainCtx);
 		await settle();
 		return { main: main.sent.length };
+	},
+	async interrupted() {
+		const { main, mainCtx } = await delivered();
+		main.handlers.before_agent_start({ prompt: main.sent[0]?.content }, mainCtx);
+		const busy = { ...mainCtx, hasPendingMessages: () => true };
+		await main.handlers.agent_end(ended("aborted"), busy);
+		main.handlers.before_agent_start({ prompt: "an unrelated user message" }, mainCtx);
+		await main.handlers.agent_end(ended("stop"), mainCtx);
+		await settle();
+		return { main: main.sent.length };
+	},
+	async retried_reply() {
+		const { main, mainCtx } = await delivered();
+		main.handlers.before_agent_start({ prompt: main.sent[0]?.content }, mainCtx);
+		await main.handlers.agent_end(ended("error", { willContinue: true }), mainCtx);
+		const answer = await main.tools.board_post.execute("call", { topic: "t/ext", body: "the answer" }, undefined, undefined, mainCtx);
+		await main.handlers.agent_end(ended("stop"), mainCtx);
+		await settle();
+		return { main: main.sent.length, posted: answer?.details?.ok === true };
 	},
 	async unstarted() {
 		const { main, tick } = await delivered();
