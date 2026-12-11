@@ -396,7 +396,7 @@ end
 
 local function state_anim(manifest: any, shape: string, st: string, work: string?): string?
 	local intro, loop
-	if st == "working" then
+	if st == "working" or st == "thinking" then
 		local v = work or "Working_A"
 		intro = manifest.segments["rest>" .. v] and { "rest>" .. v } or {}
 		loop = { v }
@@ -515,7 +515,7 @@ local function show_avatars(bots: { Bot })
 				if not moods.still() then
 					parts[#parts + 1] = "--mk-a-" .. st .. ": " .. anim .. ";"
 				end
-				local still_img = manifest.static[moods.programs[st] or st]
+				local still_img = st == "thinking" and idle_still or manifest.static[moods.programs[st] or st]
 				if still_img and still_img ~= idle_still then
 					parts[#parts + 1] = '--mk-s-' .. st .. ': url("' .. still_img .. '");'
 				end
@@ -544,7 +544,7 @@ local function show_avatars(bots: { Bot })
 			local manifest = shape_manifest(got.shape)
 			local work = moods.variant(bot.name, manifest)
 			local own_work = not moods.still() and work ~= "Working_A" and state_anim(manifest, got.shape, "working", work)
-			rules[#rules + 1] = base_rt .. live_sel .. ", " .. top_sels(base_rt, top_dock, "") .. " { --mk-overhang: " .. num(manifest.overhang or 0) .. "px; --mk-still: " .. rest_url .. "; " .. get_shape_vars(got.shape) .. (own_work and (" --mk-a-working: " .. own_work .. ";") or "") .. " }"
+			rules[#rules + 1] = base_rt .. live_sel .. ", " .. top_sels(base_rt, top_dock, "") .. " { --mk-overhang: " .. num(manifest.overhang or 0) .. "px; --mk-still: " .. rest_url .. "; " .. get_shape_vars(got.shape) .. (own_work and (" --mk-a-working: " .. own_work .. "; --mk-a-thinking: " .. own_work .. ";") or "") .. " }"
 			for _, theme in ipairs({ "light", "dark" }) do
 				local root = theme == "dark" and ":root[data-theme='dark']:not(#bot):not(#mk) " or ":root:not(#bot):not(#mk) "
 				local own = theme == "dark" and ":root[data-theme='dark']:not(#bot):not(#mk):not(#mk3) " or ":root:not(#bot):not(#mk):not(#mk3) "

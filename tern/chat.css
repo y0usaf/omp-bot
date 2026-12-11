@@ -128,13 +128,14 @@
 }
 .tv:has(> .tv-dock > .sf-dock > .sf-col > .sf-col[data-role^='omp.bot.top/']) > .tv-grid .sf-chat-reader.sf-main {
 	padding-top: 60px;
-	padding-bottom: 44px;
+	padding-bottom: 32px;
 	--av-pad: calc(var(--av-size, 28px) + var(--av-gap, 10px));
 }
-.tv:has(> .tv-dock > .sf-dock > .sf-col > .sf-col[data-role^='omp.bot.top/']) > .tv-grid .sf-chat-reader.sf-main [data-role^='omp.assistant'] {
+.tv:has(> .tv-dock > .sf-dock > .sf-col > .sf-col[data-role^='omp.bot.top/']) > .tv-grid .sf-chat-reader.sf-main > :is([data-role='omp.assistant'], [data-role='omp.assistant.rewound']) {
 	position: relative;
 }
-.tv:has(> .tv-dock > .sf-dock > .sf-col > .sf-col[data-role^='omp.bot.top/']) > .tv-grid .sf-chat-reader.sf-main [data-role^='omp.assistant'] > .sf-md {
+.tv:has(> .tv-dock > .sf-dock > .sf-col > .sf-col[data-role^='omp.bot.top/']) > .tv-grid .sf-chat-reader.sf-main > :is([data-role='omp.assistant'], [data-role='omp.assistant.rewound']) > .sf-md {
+	position: relative;
 	padding-left: var(--bot-md-pad-left, var(--av-pad));
 	min-height: var(--av-size, 28px);
 }
@@ -142,12 +143,11 @@
 	padding-left: var(--av-pad);
 	min-height: var(--av-size, 28px);
 }
-.tv:has(> .tv-dock > .sf-dock > .sf-col > .sf-col[data-role^='omp.bot.top/']) > .tv-grid .sf-chat-reader.sf-main [data-role^='omp.assistant']::before,
-.tv:has(> .tv-dock > .sf-dock > .sf-col > .sf-col[data-role^='omp.bot.top/']) > .tv-grid .sf-chat-reader.sf-main > .sf-row[data-role='omp.working']::before {
+.tv:has(> .tv-dock > .sf-dock > .sf-col > .sf-col[data-role^='omp.bot.top/']) > .tv-grid .sf-chat-reader.sf-main > :is([data-role='omp.assistant'], [data-role='omp.assistant.rewound']) > .sf-md:not(.sf-md ~ .sf-md)::before {
 	content: '';
 	position: absolute;
-	left: 0;
-	top: calc((var(--bubble-h, 44px) - var(--av-size, 28px)) / 2);
+	left: calc(-1 * var(--av-pad) - 1px);
+	top: calc((var(--bubble-h, 44px) - var(--av-size, 28px)) / 2 - 1px);
 	width: var(--av-size, 28px);
 	height: var(--av-size, 28px);
 	border-radius: 999px;
@@ -157,9 +157,6 @@
 	background-repeat: no-repeat;
 	background-size: contain;
 	pointer-events: none;
-}
-.tv:has(> .tv-dock > .sf-dock > .sf-col > .sf-col[data-role^='omp.bot.top/']) > .tv-grid .sf-chat-reader.sf-main > .sf-row[data-role='omp.working']::before {
-	top: 0;
 }
 :root:not(#bot):not(#mk) .tv:has(> .tv-dock > .sf-dock > .sf-col > .sf-col[data-role^='omp.bot.top/']) .sf-chat-reader .sf-kbd[data-role='omp.composer.send']:not(.sf-kbd-tap) {
 	background: var(--bot-send) !important;

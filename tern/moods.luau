@@ -306,7 +306,7 @@ local function breath(shape: string, flip: boolean): string?
 end
 
 local function program(manifest: any, mood: string, name: string): ({ string }?, { string }?)
-	if mood == "working" then
+	if mood == "working" or mood == "thinking" then
 		local v = variant(name, manifest)
 		return manifest.segments["rest>" .. v] and { "rest>" .. v } or {}, { v }
 	elseif mood == "streaming" then
