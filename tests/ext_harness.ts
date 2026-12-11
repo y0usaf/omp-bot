@@ -73,6 +73,16 @@ const scenarios = {
 		await settle();
 		return { main: main.sent.length };
 	},
+	async fallback() {
+		const { main, mainCtx, tick } = await delivered();
+		main.handlers.before_agent_start({ prompt: main.sent[0]?.content }, mainCtx);
+		await main.handlers.agent_end(ended("error", { willContinue: true }), mainCtx);
+		tick();
+		await settle();
+		await main.handlers.agent_end(ended("stop"), mainCtx);
+		await settle();
+		return { main: main.sent.length };
+	},
 	async unstarted() {
 		const { main, tick } = await delivered();
 		for (let round = 0; round < 3; round++) {

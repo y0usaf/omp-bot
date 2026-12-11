@@ -652,12 +652,16 @@ export default function board(api) {
 		answering = "";
 		awaiting = 0;
 		const stop = event.messages?.findLast(message => message.role === "assistant")?.stopReason;
-		if (stop === "aborted" || stop === "error" || stop === "length") {
+		const failed = stop === "aborted" || stop === "error" || stop === "length";
+		if ((event.willContinue && !event.awaitingAsyncWork) || ctx.hasPendingMessages()) {
+			if (failed) backoff();
+			return;
+		}
+		if (failed) {
 			unacked = [];
 			backoff();
 			return;
 		}
-		if ((event.willContinue && !event.awaitingAsyncWork) || ctx.hasPendingMessages()) return;
 		retryMs = 0;
 		retryAt = 0;
 		const seqs = unacked;

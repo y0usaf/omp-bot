@@ -52,6 +52,10 @@ class BoardExtensionTests(unittest.TestCase):
     def test_error_backs_off_even_when_continuing(self):
         self.assertEqual(self.run_scenario("errored"), {"main": 1})
 
+    def test_fallback_retry_acks_the_mention_once(self):
+        self.assertEqual(self.run_scenario("fallback"), {"main": 1})
+        self.assertEqual(self.acked(), [1])
+
     def test_undelivered_mentions_stop_after_three_sends(self):
         self.assertEqual(self.run_scenario("unstarted"), {"main": 3, "warned": 1})
 
