@@ -128,7 +128,7 @@
 }
 .tv:has(> .tv-dock > .sf-dock > .sf-col > .sf-col[data-role^='omp.bot.top/']) > .tv-grid .sf-chat-reader.sf-main {
 	padding-top: 60px;
-	padding-bottom: 12px;
+	padding-bottom: 44px;
 	--av-pad: calc(var(--av-size, 28px) + var(--av-gap, 10px));
 }
 .tv:has(> .tv-dock > .sf-dock > .sf-col > .sf-col[data-role^='omp.bot.top/']) > .tv-grid .sf-chat-reader.sf-main [data-role^='omp.assistant'] {
@@ -179,12 +179,13 @@
 .sf-chat-reader.sf-dock > .sf-col:not([data-role]) > .sf-row[data-role^='omp.bot.chat.'] {
 	gap: 10px;
 	max-width: var(--rd-measure);
-	margin: 0 0 calc(var(--bot-gap) - 4px);
+	margin: 10px 0 -4px;
 	padding: 0;
 	font-family: var(--sans);
 }
 :root.tn-phone:not(#bot) .sf-chat-reader.sf-dock > .sf-col:not([data-role]) > .sf-row[data-role^='omp.bot.chat.'] {
 	width: calc(100% - 32px);
+	margin: 4px 0 calc(var(--bot-gap) - 4px);
 	padding-left: var(--tv-px);
 }
 :root:not(#bot):not(#mk) .sf-chat-reader.sf-dock > .sf-col:not([data-role]) > .sf-row[data-role^='omp.bot.chat.'] > .sf-col[data-role^='omp.bot.mark.live/'] {
