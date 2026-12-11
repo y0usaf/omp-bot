@@ -21,7 +21,7 @@ def render_template(template, ctx):
     return PLACEHOLDER.sub(sub, template)
 
 
-HOPS = 4
+HOPS = 16
 
 
 def deliver_wake(state, target_bot, text):

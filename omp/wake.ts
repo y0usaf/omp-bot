@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { jsx, type UiNode } from "@oh-my-pi/pi-tui";
 import { ROOT, ROSTER, STATE } from "./paths";
 
-const HOPS = 4;
+const HOPS = 16;
 
 export const HELPER = join(ROOT, "bin", "omp-bot-helper");
 
