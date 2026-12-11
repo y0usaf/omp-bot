@@ -173,8 +173,8 @@
 :root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble'] {
 	display: flex;
 	flex-direction: column;
-	align-self: flex-start;
-	max-width: min(100%, var(--carly-bubble, 560px));
+	align-self: center;
+	width: min(100%, var(--carly-bubble, 560px));
 	margin: 3px 0 5px;
 	padding: 0;
 	gap: 0;
@@ -183,9 +183,7 @@
 	box-shadow: none;
 }
 :root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble'].collapsed {
-	align-self: stretch;
-	max-width: none;
-	margin: 0 -6px;
+	margin: 0;
 }
 :root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble'] > .sf-card-head,
 :root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble'] > .sf-card-body {

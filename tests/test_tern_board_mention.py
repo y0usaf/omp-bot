@@ -264,7 +264,7 @@ class BoardMentionTest(unittest.TestCase):
             caption = self.one(serve, head + text)
             right = self.one(serve, head + end)["rect"]
             return {
-                "left": box[0], "width": box[2], "height": box[3],
+                "height": box[3],
                 "padding": (round(mark[0] - box[0], 2), round(box[0] + box[2] - right[0] - right[2], 2)),
                 "icon": tuple(mark[2:]), "text_offset": round(caption["rect"][0] - box[0], 2),
                 "font": (caption["fontSize"], caption["fontWeight"]),
@@ -322,7 +322,6 @@ class BoardMentionTest(unittest.TestCase):
             self.assertEqual(serve.ctl("tree", HEAD)["nodes"][0]["text"], "Robert\u00b7dispatch/work", "the head is not Robert's name and the topic")
             for card in SAID.values():
                 self.assertTrue(self.folded(serve, card), card + " is not folded to its head")
-            reply = self.one(serve, REPLY)["rect"]
             collapsed = self.one(serve, CARD)["rect"]
             for theme in ("light", "dark"):
                 serve.ctl("appearance", theme)
@@ -343,7 +342,6 @@ class BoardMentionTest(unittest.TestCase):
             body = serve.ctl("tree", BODY)["nodes"][0]["text"]
             self.assertIn("Line 1 of Robert's report", body)
             self.assertEqual(round((under["rect"][3] - 13) / line), 24, "the opened mention does not show all 24 lines")
-            self.assertEqual(card["rect"][0], reply[0], "the opened bubble left the bot side")
             self.assertLessEqual(card["rect"][2], 560, "the opened bubble is wider than a chat bubble")
             for theme in ("light", "dark"):
                 serve.ctl("appearance", theme)
