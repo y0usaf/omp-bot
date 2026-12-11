@@ -323,6 +323,16 @@ local function on(p: { string }): string
 	return "light-dark(" .. ink(p[1]) .. ", " .. ink(p[2]) .. ")"
 end
 
+local function blend(a: string, b: string, t: number): string
+	local out = "#"
+	for i = 1, 3 do
+		local x = tonumber(a:sub(2 * i, 2 * i + 1), 16)
+		local y = tonumber(b:sub(2 * i, 2 * i + 1), 16)
+		out ..= string.format("%02x", math.floor(x + (y - x) * t + 0.5))
+	end
+	return out
+end
+
 local function bubble(root: string, bot: Bot): string
 	local hue = tint(bot)
 	local c = hue.bubble
@@ -331,9 +341,15 @@ local function bubble(root: string, bot: Bot): string
 	local text = { "#1c1c1e", "#f2f3f5" }
 	local wash = { toward(c[1], 1, 0.91), toward(c[2], 0, 0.84) }
 	local ring = { toward(c[1], 1, 0.72), toward(c[2], 0, 0.56) }
+	local reply_bg = { blend(c[1], "#ffffff", 0.85), blend(c[2], "#21252e", 0.76) }
+	local reply_ring = { blend(c[1], "#ffffff", 0.62), blend(c[2], "#2b303c", 0.56) }
+	local reply_link = { legible(hue.text[1], reply_bg[1], 0), legible(hue.text[2], reply_bg[2], 1) }
 	local name = { legible(hue.text[1], wash[1], 0), legible(hue.text[2], wash[2], 1) }
-	local disc = { backing(c[1], toward(c[1], 1, 0.88), toward(c[1], 0, 0.75)), backing(c[2], toward(c[2], 0, 0.78), toward(c[2], 1, 0.9)) }
-	return chat .. " { --carly-out: " .. pair(c) .. "; --frost-you-ink: " .. on(c) .. "; --bot-send: " .. pair(hue.primary) .. "; --bot-send-ink: " .. on(hue.primary) .. "; --bot-disc: " .. pair(disc) .. "; --bot-ring: " .. pair(ring) .. "; }\n"
+	local disc = {
+		if ratio(c[1], "#f8f9fa") >= 3 then "transparent" else toward(c[1], 0, 0.75),
+		if ratio(c[2], "#15171c") >= 3 then "transparent" else toward(c[2], 1, 0.9),
+	}
+	return chat .. " { --carly-out: " .. pair(c) .. "; --frost-you-ink: " .. on(c) .. "; --bot-send: " .. pair(hue.primary) .. "; --bot-send-ink: " .. on(hue.primary) .. "; --bot-disc: " .. pair(disc) .. "; --bot-ring: " .. pair(ring) .. "; --bot-bubble: " .. pair(reply_bg) .. "; --bot-bubble-ring: " .. pair(reply_ring) .. "; --bot-bubble-link: " .. pair(reply_link) .. "; }\n"
 		.. root .. said .. " { --bubble-wash: " .. pair(wash) .. "; --bubble-ink: " .. pair(name) .. "; --bubble-ring: " .. pair(ring) .. "; --bubble-text: " .. pair(text) .. "; --bubble-disc: " .. pair(disc) .. "; }"
 end
 
