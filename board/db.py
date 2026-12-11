@@ -7,7 +7,7 @@ import threading
 
 from . import ulid
 
-HOPS_DEFAULT = 8
+HOPS_DEFAULT = 16
 HOP_WINDOW_MS = 3600000
 ACKED_TTL_MS = 3600000
 UNACKED_TTL_MS = 86400000
@@ -375,17 +375,48 @@ class Board:
             raise BoardError("bad_request", "too many recipients")
         return sorted(names)
 
-    def _wake(self, conn, bot, seq, chain, hop, recipients, now):
+    def _reply_cycles(self, conn, chain, hop, reply_to, bot, topic, body, recipients):
+        history = []
+        recipient = bot
+        while reply_to and len(history) < hop:
+            prior = conn.execute(
+                "SELECT p.author, p.body, p.reply_to FROM posts p "
+                "JOIN mentions m ON m.seq = p.seq AND m.bot = ? "
+                "WHERE p.id = ? AND p.chain = ? AND p.topic = ? AND p.author != m.bot",
+                (recipient, reply_to, chain, topic),
+            ).fetchone()
+            if prior is None:
+                break
+            author, prior_body, reply_to = prior
+            history.append((author, recipient, prior_body))
+            recipient = author
+
+        blocked = set()
+        for period in range(2, (len(history) + 1) // 2 + 1):
+            author, name, prior_body = history[period - 1]
+            if (author == bot and name in recipients and prior_body == body
+                    and history[:period - 1] == history[period:2 * period - 1]):
+                blocked.add(name)
+        return blocked
+
+    def _wake(self, conn, seq, chain, hop, recipients, now, reply_to, bot, topic, body):
         if not recipients:
             return [], []
         if hop >= self.hops:
             return [], [{"bot": name, "reason": "chain_cap"} for name in recipients]
+        blocked = self._reply_cycles(conn, chain, hop, reply_to, bot, topic, body, recipients)
+        woken = []
+        skipped = []
         for name in recipients:
+            if name in blocked:
+                skipped.append({"bot": name, "reason": "chain_cycle"})
+                continue
             conn.execute(
                 "INSERT INTO mentions (bot, seq, chain, hop, at, acked) VALUES (?, ?, ?, ?, ?, 0)",
                 (name, seq, chain, hop, now),
             )
-        return list(recipients), []
+            woken.append(name)
+        return woken, skipped
 
     def _audit(self, conn, bot, topic, body, now):
         chain_sender = self._chain_sender(conn, bot, now)
@@ -486,7 +517,7 @@ class Board:
                     "INSERT INTO mentions (bot, seq, chain, hop, at, acked) VALUES (?, ?, ?, 0, ?, 1)",
                     (bot, seq, chain, now),
                 )
-            woken, skipped = self._wake(conn, bot, seq, chain, hop, recipients, now)
+            woken, skipped = self._wake(conn, seq, chain, hop, recipients, now, reply_to, bot, topic, body)
             pending = self._pending(conn, bot)
         response = {
             "ok": True,
@@ -499,8 +530,8 @@ class Board:
             "skipped": skipped,
             "pending": pending,
         }
-        if recipients and not woken:
-            response["reason"] = "chain_cap"
+        if skipped and not woken:
+            response["reason"] = skipped[0]["reason"]
         return response
 
     def _read_id(self, conn, ident, post_id):

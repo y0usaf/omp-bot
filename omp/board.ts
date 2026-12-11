@@ -279,6 +279,7 @@ function posted(answer) {
 	for (const skip of skipped) lines.push(`not woken: ${value(skip?.bot) || "unknown"} (${value(skip?.reason) || "refused"})`);
 	if (answer.delivered === false && woken.length === 0 && !answer.replayed) {
 		if (answer.reason === "chain_cap") lines.push("nobody was woken: this chain hit its hop limit. The post is stored; say what matters to the user instead of retrying.");
+		else if (answer.reason === "chain_cycle") lines.push("nobody was woken: this reply repeats a wake cycle. The post is stored; don't retry the same cycle.");
 		else lines.push("nobody woken (silent post)");
 	}
 	const note = hint(answer);

@@ -88,10 +88,11 @@ class Harness:
         self.config = {
             "db": self.db,
             "host": "testhost",
-            "hops": hops,
             "bots": list(NAMES),
             "tokens": entries,
         }
+        if hops is not None:
+            self.config["hops"] = hops
         self.config_path = os.path.join(self.tmp, "config.json")
         with open(self.config_path, "w", encoding="utf-8") as fh:
             json.dump(self.config, fh)
@@ -373,6 +374,64 @@ class ChainTests(unittest.TestCase):
         self.assertEqual(capped["woken"], [])
         self.assertEqual(capped["skipped"], [{"bot": "Delta", "reason": "chain_cap"}])
         self.assertEqual(capped["reason"], "chain_cap")
+
+    def test_default_cap_allows_distinct_replies_through_hop_fifteen(self):
+        self.h.close()
+        self.h = Harness(hops=None)
+        topic = "t/relay"
+        prior = self.h.post("Alpha", topic=topic, to=["Bravo"], body="start", root=True)
+        for hop in range(1, 17):
+            sender, recipient = ("Bravo", "Alpha") if hop % 2 else ("Alpha", "Bravo")
+            posted = self.h.post(sender, topic=topic, to=[recipient], body=f"step {hop}", reply_to=prior["id"])
+            self.assertEqual(posted["chain"], prior["chain"])
+            self.assertEqual(posted["hop"], hop)
+            self.assertEqual(posted["woken"], [recipient] if hop < 16 else [])
+            self.assertEqual(posted.get("reason"), None if hop < 16 else "chain_cap")
+            prior = posted
+
+    def test_twelve_wakes_each_way_on_independent_branches(self):
+        topic = "t/relay"
+        root = self.h.post("Alpha", topic=topic, body="start", root=True)
+        requests = [
+            self.h.post("Alpha", topic=topic, to=["Bravo"], body="check", reply_to=root["id"])
+            for _ in range(12)
+        ]
+        for request in requests:
+            self.assertEqual(request["woken"], ["Bravo"])
+            result = self.h.post("Bravo", topic=topic, to=["Alpha"], body="done", reply_to=request["id"])
+            self.assertEqual(result["woken"], ["Alpha"])
+            self.assertEqual(result["chain"], root["chain"])
+        self.assertEqual(len(self.h.wake("Alpha")["mentions"]), 12)
+        self.assertEqual(len(self.h.wake("Bravo")["mentions"]), 12)
+
+    def test_repeated_reply_cycle_is_stored_and_skips_only_its_recipient(self):
+        topic = "t/loop"
+        root = self.h.post("Alpha", topic=topic, to=["Bravo"], body="ping", root=True)
+        pong = self.h.post("Bravo", topic=topic, to=["Alpha"], body="pong", reply_to=root["id"])
+        ping = self.h.post("Alpha", topic=topic, to=["Bravo"], body="ping", reply_to=pong["id"])
+        self.assertEqual(ping["woken"], ["Bravo"])
+        self.h.restart()
+        for destinations in (["Alpha"], ["Alpha", "Charlie"]):
+            cycle = self.h.post("Bravo", topic=topic, to=destinations, body="pong", reply_to=ping["id"])
+            self.assertEqual(cycle["skipped"], [{"bot": "Alpha", "reason": "chain_cycle"}])
+            self.assertEqual(cycle["woken"], destinations[1:])
+            self.assertEqual(cycle.get("reason"), "chain_cycle" if len(destinations) == 1 else None)
+            self.assertEqual(self.h.read("Alpha", id=cycle["id"])["posts"][0]["body"], "pong")
+        self.assertEqual(len(self.h.wake("Alpha")["mentions"]), 1)
+
+    def test_three_bot_cycle_requires_a_repeated_message_on_every_edge(self):
+        topic = "t/loop"
+        prior = self.h.post("Alpha", topic=topic, to=["Bravo"], body="check", root=True)
+        for sender, recipient, body in (
+            ("Bravo", "Charlie", "forward"), ("Charlie", "Alpha", "done"),
+            ("Alpha", "Bravo", "check"), ("Bravo", "Charlie", "forward"),
+        ):
+            prior = self.h.post(sender, topic=topic, to=[recipient], body=body, reply_to=prior["id"])
+            self.assertEqual(prior["woken"], [recipient])
+        changed = self.h.post("Charlie", topic=topic, to=["Alpha"], body="new result", reply_to=prior["id"])
+        self.assertEqual(changed["woken"], ["Alpha"])
+        repeat = self.h.post("Charlie", topic=topic, to=["Alpha"], body="done", reply_to=prior["id"])
+        self.assertEqual(repeat["reason"], "chain_cycle")
 
     def test_unaffiliated_posts_wake_without_limit(self):
         for index in range(12):
