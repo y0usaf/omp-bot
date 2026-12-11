@@ -170,11 +170,16 @@
 .sf-chat-reader.sf-dock > .sf-col:not([data-role]):has(> .sf-row[data-role^='omp.bot.chat.']) + .sf-row[data-role='omp.hud.activity'] > .sf-tray-dots {
 	pointer-events: auto;
 }
+:root:not(#bot) .sf-chat-reader.sf-main > .sf-col:has(> .sf-col[data-role='omp.bot.said']) {
+	align-self: flex-start;
+	width: 100%;
+	max-width: var(--carly-bubble, var(--rd-measure, 100%));
+	margin-inline: max(0px, calc((100% - var(--carly-col, var(--rd-measure, 100%))) / 2)) auto;
+}
 :root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble'] {
 	display: flex;
 	flex-direction: column;
-	align-self: center;
-	width: min(100%, var(--carly-bubble, 560px));
+	width: 100%;
 	margin: 3px 0 5px;
 	padding: 0;
 	gap: 0;
