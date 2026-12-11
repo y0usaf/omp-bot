@@ -12,7 +12,7 @@ import unittest
 import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_tern_side_mark import OMP, ROOT, TERN, FakeModel, Serve, read_png
+from test_tern_side_mark import OMP, ROOT, TERN, FakeModel, FakeModelHandler, Serve, read_png
 
 BOTS = [
     {"name": "Mint", "tint": "green", "cwd": "~"},
@@ -42,6 +42,8 @@ SHOTS = os.environ.get("BUBBLE_SHOTS")
 DESKTOP = ("1100", "760", "2")
 PHONE = ("390", "844", "3")
 REPLY = "[data-role^='omp.assistant'] > .sf-md"
+NATIVE = ".sf-tool.collapsed > .sf-tool-head"
+MARK = " [data-role^='omp.bot.mark.event/']"
 
 
 def rgb(css):
@@ -180,6 +182,21 @@ def phone_fixtures(root):
     return fixtures
 
 
+class BoardModelHandler(FakeModelHandler):
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+        messages = req["messages"]
+        if "composer-prediction" in str(messages[-1].get("content")):
+            self.complete({"role": "assistant", "content": "NO_PREDICTION"})
+        elif any(m.get("role") == "tool" for m in messages) or not req.get("tools"):
+            self.complete({"role": "assistant", "content": "All set."})
+        else:
+            self.complete({"role": "assistant", "tool_calls": [{
+                "index": 0, "id": "style-fixture", "type": "function",
+                "function": {"name": "bash", "arguments": json.dumps({"command": "echo hi"})},
+            }]}, "tool_calls")
+
+
 @unittest.skipUnless(TERN and OMP, "tern or omp is not on PATH")
 class BoardMentionTest(unittest.TestCase):
     def start(self, base, board, model, serve, *size):
@@ -197,6 +214,10 @@ class BoardMentionTest(unittest.TestCase):
             self.assertLess(time.time(), deadline, "the mentions never showed as messages from Lloyd, Robert, CU-Bot and Wren")
             time.sleep(0.25)
         serve.ctl("wait", "1500")
+        if not serve.ctl("dump", NATIVE)["elements"]:
+            serve.ctl("click", ".sf-tool.collapsible > .sf-tool-head")
+            serve.ctl("wait", "400")
+        self.assertTrue(self.one(serve, NATIVE)["visible"])
 
     def keep(self, serve, name, size):
         if SHOTS:
@@ -205,6 +226,10 @@ class BoardMentionTest(unittest.TestCase):
             serve.ctl("wait", "600")
             found = serve.ctl("dump", "[data-role^='omp.bot.said/'] > .sf-card[data-role='omp.bot.bubble']")
             rects = [e["rect"] for e in found["elements"]]
+            if name.endswith("-collapsed"):
+                rects.append(self.one(serve, NATIVE)["rect"])
+                serve.ctl("hover", NATIVE)
+                serve.ctl("wait", "300")
             x0, y0 = min(r[0] for r in rects) - 12, min(r[1] for r in rects) - 12
             x1 = max(max(r[0] + r[2] for r in rects), self.one(serve, REPLY)["rect"][0] + 260) + 12
             y1 = max(r[1] + r[3] for r in rects) + 12
@@ -232,6 +257,27 @@ class BoardMentionTest(unittest.TestCase):
         body = serve.ctl("dump", selector + " > .sf-card-body")["elements"]
         return "collapsible" in classes and "collapsed" in classes and not any(e["visible"] for e in body) and card["rect"][2] == head[2] and card["rect"][3] == head[3]
 
+    def matches_native_row(self, serve):
+        def geometry(head, icon, text, end):
+            box = self.one(serve, head)["rect"]
+            mark = self.one(serve, head + icon)["rect"]
+            caption = self.one(serve, head + text)
+            right = self.one(serve, head + end)["rect"]
+            return {
+                "left": box[0], "width": box[2], "height": box[3],
+                "padding": (round(mark[0] - box[0], 2), round(box[0] + box[2] - right[0] - right[2], 2)),
+                "icon": tuple(mark[2:]), "text_offset": round(caption["rect"][0] - box[0], 2),
+                "font": (caption["fontSize"], caption["fontWeight"]),
+            }
+
+        copy = serve.ctl("dump", NATIVE + " > .sf-tool-copy")["elements"]
+        end = " > .sf-tool-copy" if any(e["visible"] for e in copy) else " > .sf-chev"
+        native = geometry(NATIVE, " > .sf-tool-ic", " .sf-tool-title", end)
+        board = geometry(HEAD, MARK, " [data-role='omp.bot.bubble.name']", " > .sf-chev")
+        if SHOTS:
+            print("Folded board:", board, "Native tool:", native, flush=True)
+        self.assertEqual(board, native)
+
     def coloured(self, serve, theme, where, opened):
         png = serve.ctl("shot", "check-" + where.split()[-1] + "-" + theme + ("-open" if opened else ""))["png"]
         washes = {}
@@ -245,7 +291,7 @@ class BoardMentionTest(unittest.TestCase):
             self.assertGreaterEqual(chroma(wash), chroma(ink) * 0.4, what + " is a faint wash, not " + name + "'s colour: " + str(wash))
             self.assertLessEqual(min(abs(hue(wash) - hue(ink)), 360 - abs(hue(wash) - hue(ink))), 15, what + " is not " + name + "'s hue: " + str(wash))
             for role in ("name", "label"):
-                self.assertGreaterEqual(contrast(rgb(self.one(serve, card + " [data-role='omp.bot.bubble.%s']" % role)["color"]), wash), 4.5, what + ": its " + role + " is hard to read")
+                self.assertGreaterEqual(contrast(over(self.one(serve, card + " [data-role='omp.bot.bubble.%s']" % role)["color"], wash), wash), 4.5, what + ": its " + role + " is hard to read")
             mark = self.one(serve, card + " [data-role='omp.bot.bubble.head'] > [data-role='omp.bot.mark.event/%s']" % name)
             disc = rgb(mark["backgroundColor"])
             self.assertGreaterEqual(contrast(ink, disc), 3, what + ": the avatar sinks into its backing " + str(disc))
@@ -266,8 +312,7 @@ class BoardMentionTest(unittest.TestCase):
     def test_a_mention_is_a_folded_bubble_from_its_bot(self):
         base = tempfile.mkdtemp(prefix="omp-board-mention-")
         board = Board(base)
-        model = FakeModel()
-        model.gate.set()
+        model = FakeModel(BoardModelHandler)
         serve = Serve(base)
         try:
             self.start(base, board, model, serve, *DESKTOP)
@@ -277,18 +322,14 @@ class BoardMentionTest(unittest.TestCase):
             self.assertEqual(serve.ctl("tree", HEAD)["nodes"][0]["text"], "Robert\u00b7dispatch/work", "the head is not Robert's name and the topic")
             for card in SAID.values():
                 self.assertTrue(self.folded(serve, card), card + " is not folded to its head")
-            reader = self.one(serve, ".sf-chat-reader.sf-main")["rect"]
             reply = self.one(serve, REPLY)["rect"]
-            pill = self.one(serve, CARD)["rect"]
-            self.assertEqual(pill[0], reply[0], "Robert's bubble does not sit on the bot side with the reply")
-            self.assertLess(pill[2], 260, "Robert's folded bubble is a wall, not a compact pill")
-            self.assertLess(pill[0] + pill[2], reader[0] + reader[2] / 2, "Robert's folded bubble reaches across the chat")
-            self.assertLessEqual(pill[3], 34, "Robert's folded bubble is taller than one row")
+            collapsed = self.one(serve, CARD)["rect"]
             for theme in ("light", "dark"):
                 serve.ctl("appearance", theme)
                 serve.ctl("wait", "400")
                 self.coloured(serve, theme, "desktop", False)
                 self.keep(serve, "desktop-" + theme + "-collapsed", DESKTOP)
+            self.matches_native_row(serve)
             serve.ctl("appearance", "light")
             serve.ctl("wait", "400")
             self.toggle(serve, SAID["Lloyd"], True)
@@ -302,7 +343,7 @@ class BoardMentionTest(unittest.TestCase):
             body = serve.ctl("tree", BODY)["nodes"][0]["text"]
             self.assertIn("Line 1 of Robert's report", body)
             self.assertEqual(round((under["rect"][3] - 13) / line), 24, "the opened mention does not show all 24 lines")
-            self.assertEqual(card["rect"][0], pill[0], "the opened bubble left the bot side")
+            self.assertEqual(card["rect"][0], reply[0], "the opened bubble left the bot side")
             self.assertLessEqual(card["rect"][2], 560, "the opened bubble is wider than a chat bubble")
             for theme in ("light", "dark"):
                 serve.ctl("appearance", theme)
@@ -321,7 +362,7 @@ class BoardMentionTest(unittest.TestCase):
             serve.ctl("wait", "400")
             self.toggle(serve, CARD, False)
             self.assertTrue(self.folded(serve, CARD), "a second click did not fold Robert's bubble")
-            self.assertEqual(self.one(serve, CARD)["rect"][2], pill[2], "the refolded bubble is not the compact pill again")
+            self.assertEqual(self.one(serve, CARD)["rect"][2], collapsed[2], "the refolded bubble did not return to its original width")
         finally:
             serve.close()
             model.shutdown()
@@ -334,8 +375,7 @@ class BoardMentionTest(unittest.TestCase):
         base = os.path.join(root, "phone")
         os.makedirs(base)
         board = Board(base)
-        model = FakeModel()
-        model.gate.set()
+        model = FakeModel(BoardModelHandler)
         serve = None
         try:
             serve = Serve(base, phone_fixtures(root))
@@ -345,14 +385,12 @@ class BoardMentionTest(unittest.TestCase):
             self.assertTrue(serve.wait_for_sheet("plugin:local:omp-bot-remote:styles"), "the phone styles did not load")
             view = self.one(serve, ".sf-chat-reader.sf-main")["rect"]
             self.assertTrue(self.folded(serve, CARD), "Robert's mention is not folded on a phone")
-            pill = self.one(serve, CARD)["rect"]
-            self.assertEqual(pill[0], self.one(serve, REPLY)["rect"][0], "Robert's bubble does not sit on the bot side on a phone")
-            self.assertLess(pill[2], view[2] * 0.75, "Robert's folded bubble fills the phone")
             for theme in ("light", "dark"):
                 serve.ctl("appearance", theme)
                 serve.ctl("wait", "400")
                 self.coloured(serve, theme, "a phone", False)
                 self.keep(serve, "phone-" + theme + "-collapsed", PHONE)
+            self.matches_native_row(serve)
             serve.ctl("appearance", "light")
             serve.ctl("wait", "400")
             for card in SAID.values():
@@ -366,8 +404,13 @@ class BoardMentionTest(unittest.TestCase):
                 self.keep(serve, "phone-" + theme + "-expanded", PHONE)
             serve.ctl("appearance", "light")
             serve.ctl("wait", "400")
-            for card in reversed(list(SAID.values())):
-                self.toggle(serve, card, False)
+            self.toggle(serve, SAID["Wren"], False)
+            self.toggle(serve, OTHER, False)
+            serve.ctl("hover", BODY)
+            serve.ctl("wheel", "0", "-600")
+            serve.ctl("wait", "400")
+            self.toggle(serve, CARD, False)
+            self.toggle(serve, SAID["Lloyd"], False)
             self.assertTrue(self.folded(serve, CARD), "a second tap did not fold Robert's bubble on a phone")
         finally:
             if serve:

@@ -99,9 +99,9 @@ def tiles(path, rect, scale):
 
 
 class FakeModel(ThreadingHTTPServer):
-    def __init__(self):
+    def __init__(self, handler=None):
         self.gate = threading.Event()
-        super().__init__(("127.0.0.1", 0), FakeModelHandler)
+        super().__init__(("127.0.0.1", 0), handler or FakeModelHandler)
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
 
@@ -125,8 +125,10 @@ class FakeModelHandler(BaseHTTPRequestHandler):
         if "hold" in said and "composer-prediction" not in said:
             self.server.gate.wait(120)
         text = "NO_PREDICTION" if "composer-prediction" in said else "All set."
-        chunks = [{"role": "assistant", "content": text}, {}]
-        body = "".join("data: " + json.dumps({"id": "c1", "object": "chat.completion.chunk", "created": 0, "model": "fake-1", "choices": [{"index": 0, "delta": delta, "finish_reason": None if delta else "stop"}]}) + "\n\n" for delta in chunks)
+        self.complete({"role": "assistant", "content": text})
+
+    def complete(self, delta, finish="stop"):
+        body = "".join("data: " + json.dumps({"id": "c1", "object": "chat.completion.chunk", "created": 0, "model": "fake-1", "choices": [{"index": 0, "delta": chunk, "finish_reason": None if chunk else finish}]}) + "\n\n" for chunk in (delta, {}))
         self.send("text/event-stream", (body + "data: [DONE]\n\n").encode())
 
 
