@@ -293,3 +293,28 @@
 :root.tn-phone .sf-chat-reader:not(.sf-folded) .sf-meter[data-role='omp.composer.context'] .sf-mt-total {
 	top: -14px;
 }
+.tn-pane.agent .tv > .tv-back {
+	left: calc(var(--tv-px, 0px) + max(16px, (100% - 2 * var(--tv-px, 0px) - var(--tv-aside, 0px) - var(--rd-measure, 880px)) / 2));
+	right: auto;
+	flex-direction: row;
+	clip-path: inset(0 calc(100% - 28px) 0 0 round 14px);
+}
+.tn-pane.agent .tv > .tv-back.scrolled {
+	bottom: calc(20px + var(--tv-dock-h, 0px));
+}
+.tn-pane.agent .tv > .tv-back:is(:hover, :focus-visible) {
+	clip-path: inset(0 round 14px);
+}
+.tn-pane.agent .tv > .tv-back:is(:hover, :focus-visible) .lbl {
+	padding: 0 3px 0 10px;
+}
+html.tn-phone .tn-pane.agent .tv > .tv-back {
+	clip-path: none;
+	transform: translateY(8px);
+}
+html.tn-phone .tn-pane.agent .tv > .tv-back.far {
+	transform: none;
+}
+html.tn-phone .tn-pane.agent .tv > .tv-back.far:active {
+	transform: scale(0.97);
+}
