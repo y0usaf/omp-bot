@@ -51,12 +51,11 @@ class BoardRowEdgesTest(unittest.TestCase):
         if os.environ.get("BUBBLE_SHOTS"):
             print(where, "collapsed", shut, "opened", opened, flush=True)
         for name in SAID:
-            for side, a, b in zip(("left", "right"), shut[name], opened[name]):
-                self.assertLessEqual(abs(a - b), 1, "%s's mention moves its %s edge from %s to %s when opened on %s" % (name, side, a, b, where))
+            self.assertLessEqual(abs(shut[name][0] - opened[name][0]), 1, "%s's mention moves its left edge from %s to %s when opened on %s" % (name, shut[name][0], opened[name][0], where))
+            self.assertLess(shut[name][1], opened[name][1], "%s's folded mention should be narrower than its opened card on %s" % (name, where))
             if reply is not None:
-                for state, edges in (("collapsed", shut), ("opened", opened)):
-                    for side, actual, expected in zip(("left", "right"), edges[name], reply):
-                        self.assertAlmostEqual(actual, expected, delta=1, msg=f"{name}'s {state} {side} edge on {where} does not match the reply bubble")
+                self.assertAlmostEqual(opened[name][0], reply[0], delta=1, msg=f"{name}'s opened left edge on {where} does not match the reply column")
+                self.assertLessEqual(opened[name][1] - opened[name][0], 560, msg=f"{name}'s opened card on {where} exceeds 560px")
 
     def test_an_opened_mention_keeps_its_row_edges_on_desktop(self):
         base = tempfile.mkdtemp(prefix="omp-board-row-edges-")

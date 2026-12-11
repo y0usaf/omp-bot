@@ -328,13 +328,13 @@ local function bubble(root: string, bot: Bot): string
 	local c = hue.bubble
 	local chat = root .. ".tv:has(> .tv-dock > .sf-dock > .sf-col > .sf-col[data-role='omp.bot.top/" .. bot.name .. "']) .sf-chat-reader"
 	local said = ".sf-col[data-role='omp.bot.said/" .. bot.name .. "']"
-	local text = { "#1c1c1e", "#ffffff" }
-	local wash = { rich(c[1], 1, text[1], 0.5), rich(c[2], 0, text[2], 0.4) }
-	local ring = { toward(c[1], 1, 0.2), toward(c[2], 0, 0.1) }
+	local text = { "#1c1c1e", "#f2f3f5" }
+	local wash = { toward(c[1], 1, 0.91), toward(c[2], 0, 0.84) }
+	local ring = { toward(c[1], 1, 0.72), toward(c[2], 0, 0.56) }
 	local name = { legible(hue.text[1], wash[1], 0), legible(hue.text[2], wash[2], 1) }
-	local disc = { backing(c[1], toward(c[1], 1, 0.92), toward(c[1], 0, 0.75)), backing(c[2], toward(c[2], 0, 0.8), toward(c[2], 1, 0.9)) }
-	return chat .. " { --carly-out: " .. pair(c) .. "; --frost-you-ink: " .. on(c) .. "; --bot-send: " .. pair(hue.primary) .. "; --bot-send-ink: " .. on(hue.primary) .. "; }\n"
-		.. root .. said .. " { --bubble-wash: " .. pair(wash) .. "; --bubble-ink: " .. pair(name) .. "; --bubble-ring: " .. pair(ring) .. "; --bubble-text: " .. pair(text) .. "; --bubble-disc: " .. pair(disc) .. "; --t1: " .. pair(text) .. "; --t2: light-dark(rgb(28 28 30 / 86%), rgb(255 255 255 / 86%)); --t3: light-dark(rgb(28 28 30 / 70%), rgb(255 255 255 / 70%)); }"
+	local disc = { backing(c[1], toward(c[1], 1, 0.88), toward(c[1], 0, 0.75)), backing(c[2], toward(c[2], 0, 0.78), toward(c[2], 1, 0.9)) }
+	return chat .. " { --carly-out: " .. pair(c) .. "; --frost-you-ink: " .. on(c) .. "; --bot-send: " .. pair(hue.primary) .. "; --bot-send-ink: " .. on(hue.primary) .. "; --bot-disc: " .. pair(disc) .. "; --bot-ring: " .. pair(ring) .. "; }\n"
+		.. root .. said .. " { --bubble-wash: " .. pair(wash) .. "; --bubble-ink: " .. pair(name) .. "; --bubble-ring: " .. pair(ring) .. "; --bubble-text: " .. pair(text) .. "; --bubble-disc: " .. pair(disc) .. "; }"
 end
 
 local current: { Bot } = {}
@@ -514,6 +514,7 @@ local function show_avatars(bots: { Bot })
 		rules[#rules + 1] = top_sels(":root:not(#bot):not(#mk) ", top_dock, "::before") .. " { content: " .. css_str(bot.name) .. "; }"
 		rules[#rules + 1] = bubble(":root:not(#bot):not(#mk) ", bot)
 		if img then
+			rules[#rules + 1] = ":root:not(#bot):not(#mk) .tv:has(> .tv-dock > .sf-dock > .sf-col > .sf-col[data-role='omp.bot.top/" .. bot.name .. "']) .sf-chat-reader { --bot-face: " .. img .. "; }"
 			table.move(looked_marks(img, still_sel, hero_sel, live_sel, nil, top_dock .. " ~ .tv-layer"), 1, 4, #rules + 1, rules)
 			table.move(looked_marks(img, still_sel, hero_sel, live_sel, nil, top_dock .. " ~ .tv-fx"), 1, 4, #rules + 1, rules)
 		else
@@ -533,7 +534,9 @@ local function show_avatars(bots: { Bot })
 				local own = theme == "dark" and ":root[data-theme='dark']:not(#bot):not(#mk):not(#mk3) " or ":root:not(#bot):not(#mk):not(#mk3) "
 				local ink = (got.ink :: any)[theme]
 				local tone = toned(got.shape, ink)
-				rules[#rules + 1] = own .. still_sel .. " { background-image: " .. face(bot, theme) .. "; }"
+				local f = face(bot, theme)
+				rules[#rules + 1] = root .. ".tv:has(> .tv-dock > .sf-dock > .sf-col > .sf-col[data-role='omp.bot.top/" .. bot.name .. "']) .sf-chat-reader { --bot-face: " .. f .. "; }"
+				rules[#rules + 1] = own .. still_sel .. " { background-image: " .. f .. "; }"
 				rules[#rules + 1] = top_sels(own, top_dock, "::after") .. " { " .. tinted(ink, got.shaded, tone) .. "}"
 				rules[#rules + 1] = own .. hero_sel .. "::before { background-image: " .. hero(bot, theme) .. "; }"
 				rules[#rules + 1] = root .. live_sel .. " { --mk-ink: " .. ink .. "; }"
@@ -984,6 +987,7 @@ local function show_remote(bots: { Bot })
 		rules[#rules + 1] = bubble(PHONE, bot)
 		local img = look_url(bot.name)
 		if img then
+			rules[#rules + 1] = PHONE .. ".tv:has(> .tv-dock > .sf-dock > .sf-col > .sf-col[data-role='omp.bot.top/" .. bot.name .. "']) .sf-chat-reader { --bot-face: " .. img .. "; }"
 			rules[#rules + 1] = PHONE .. card .. paint:format(img)
 			table.move(looked_marks(img, still_sel, hero_sel, live_sel, PHONE, top .. " ~ .tv-layer"), 1, 4, #rules + 1, rules)
 			table.move(looked_marks(img, still_sel, hero_sel, live_sel, PHONE, top .. " ~ .tv-fx"), 1, 4, #rules + 1, rules)
@@ -993,7 +997,9 @@ local function show_remote(bots: { Bot })
 				local root = theme == "dark" and ":root.tn-phone[data-theme='dark']:not(#bot):not(#mk) " or PHONE
 				local ink = (got.ink :: any)[theme]
 				local tone = toned(got.shape, ink)
-				rules[#rules + 1] = root .. card .. ", " .. root .. still_sel .. paint:format(face(bot, theme))
+				local f = face(bot, theme)
+				rules[#rules + 1] = root .. ".tv:has(> .tv-dock > .sf-dock > .sf-col > .sf-col[data-role='omp.bot.top/" .. bot.name .. "']) .sf-chat-reader { --bot-face: " .. f .. "; }"
+				rules[#rules + 1] = root .. card .. ", " .. root .. still_sel .. paint:format(f)
 				rules[#rules + 1] = top_sels(root, top, "::after") .. " { " .. tinted(ink, got.shaded, tone) .. "}"
 				rules[#rules + 1] = root .. hero_sel .. "::before { background-image: " .. hero(bot, theme) .. "; }"
 				if got.shaded or tone then
