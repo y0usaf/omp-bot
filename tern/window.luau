@@ -339,8 +339,8 @@ local function bubble(root: string, bot: Bot): string
 	local chat = root .. ".tv:has(> .tv-dock > .sf-dock > .sf-col > .sf-col[data-role='omp.bot.top/" .. bot.name .. "']) .sf-chat-reader"
 	local said = ".sf-col[data-role='omp.bot.said/" .. bot.name .. "']"
 	local text = { "#1c1c1e", "#f2f3f5" }
-	local wash = { toward(c[1], 1, 0.91), toward(c[2], 0, 0.84) }
-	local ring = { toward(c[1], 1, 0.72), toward(c[2], 0, 0.56) }
+	local wash = { blend(c[1], "#ffffff", 0.90), blend(c[2], "#1c2028", 0.82) }
+	local ring = { blend(c[1], "#ffffff", 0.68), blend(c[2], "#2a2f3b", 0.60) }
 	local reply_bg = { blend(c[1], "#ffffff", 0.85), blend(c[2], "#21252e", 0.76) }
 	local reply_ring = { blend(c[1], "#ffffff", 0.62), blend(c[2], "#2b303c", 0.56) }
 	local reply_link = { legible(hue.text[1], reply_bg[1], 0), legible(hue.text[2], reply_bg[2], 1) }

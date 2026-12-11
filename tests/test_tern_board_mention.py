@@ -291,8 +291,9 @@ class BoardMentionTest(unittest.TestCase):
             disc = over(mark["backgroundColor"], bg)
             self.assertGreaterEqual(contrast(ink, disc), 2.5, what + ": the avatar sinks into its backing " + str(disc))
             if not opened:
-                self.assertLess(chroma(bg), 20, what + " should stay unboxed/quiet when folded: " + str(bg))
-                self.assertGreaterEqual(contrast(over(self.one(serve, card + " [data-role='omp.bot.bubble.name']")["color"], page), page), 4.5, what + ": its name is hard to read")
+                self.assertGreaterEqual(chroma(bg), 8, what + " should carry a subtle tinted bubble when folded: " + str(bg))
+                self.assertLessEqual(min(abs(hue(bg) - hue(ink)), 360 - abs(hue(bg) - hue(ink))), 20, what + " folded bubble is not " + name + "'s hue: " + str(bg))
+                self.assertGreaterEqual(contrast(over(self.one(serve, card + " [data-role='omp.bot.bubble.name']")["color"], bg), bg), 4.5, what + ": its name is hard to read")
                 self.assertGreater(inked(png, [v * serve.ctl("dump", "html")["header"]["viewport"]["deviceScaleFactor"] for v in mark["rect"]], ink), 20, what + ": the avatar is not drawn in " + name + "'s colour")
             else:
                 wash = rgb(top["backgroundColor"])

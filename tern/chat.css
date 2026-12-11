@@ -147,7 +147,7 @@
 	content: '';
 	position: absolute;
 	left: 0;
-	top: 4px;
+	top: calc((var(--bubble-h, 44px) - var(--av-size, 28px)) / 2);
 	width: var(--av-size, 28px);
 	height: var(--av-size, 28px);
 	border-radius: 999px;
@@ -236,29 +236,22 @@
 	transition: background-color 0.16s ease, border-color 0.16s ease;
 }
 :root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble'] > .sf-card-head {
-	min-height: 0;
-	padding: 8px 12px 7px 10px;
+	box-sizing: border-box;
+	min-height: var(--bubble-h, var(--cc-dock-h, 44px));
+	padding: 6px 14px 6px 11px;
 	gap: 8px;
-	border-radius: 12px 12px 0 0;
+	border-radius: var(--bubble-r, 22px) var(--bubble-r, 22px) 0 0;
 	cursor: pointer;
 }
-:root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble']:not(.collapsed) > .sf-card-head,
-:root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble']:not(.collapsed) > .sf-card-body {
-	border-left: 3px solid var(--bubble-ink, var(--l2));
-}
 :root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble'].collapsed > .sf-card-head {
-	min-height: var(--av-size, 28px);
-	padding: 2px 10px 2px 4px;
-	gap: 8px;
-	border: 0;
-	border-radius: 999px;
-	background: transparent;
+	border-radius: var(--bubble-r, 22px);
 }
 :root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble'].collapsed > .sf-card-head:hover {
-	background: var(--l1);
+	border-color: var(--bubble-ink, var(--l3));
 }
-:root.tn-phone:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble'].collapsed > .sf-card-head {
-	min-height: 28px;
+:root.tn-phone:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble'] > .sf-card-head {
+	min-height: var(--bubble-h, 38px);
+	padding: 5px 12px 5px 10px;
 }
 :root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble']:not(.collapsed) > .sf-card-head {
 	border-bottom: 1px solid var(--bubble-ring, var(--l2));
@@ -319,13 +312,13 @@
 	box-shadow: inset 0 0 0 1px var(--l2);
 }
 :root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble'] > .sf-card-body {
-	padding: 6px 14px 8px 39px;
-	border-radius: 0 0 12px 12px;
+	padding: 6px 16px 8px 40px;
+	border-radius: 0 0 var(--bubble-r, 22px) var(--bubble-r, 22px);
 	border-top: 0;
 	color: var(--t1);
 }
 :root.tn-phone:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble'] > .sf-card-body {
-	padding: 6px 12px 8px 37px;
+	padding: 6px 13px 8px 37px;
 }
 :root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble'] > .sf-card-body .md a {
 	color: inherit;
