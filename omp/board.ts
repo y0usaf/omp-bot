@@ -96,12 +96,15 @@ const holderId = ctx => {
 let session;
 let timer: { unref?: () => void } | undefined;
 let pulling = false;
+let acking = false;
+let active = false;
 let awaiting = 0;
 let root = false;
 let mayRoot = true;
 let answering = "";
 let fresh = [];
 let unacked = [];
+const pendingAck = new Set<number>();
 let retryMs = 0;
 let retryAt = 0;
 let misses = 0;
@@ -452,6 +455,7 @@ async function report() {
 function pause(cause: Halt["cause"], seqs = unacked) {
 	if (halt) return;
 	halt = { id: ulid(), cause, seqs, reported: false };
+	active = false;
 	unacked = [];
 	fresh = [];
 	answering = "";
@@ -519,12 +523,37 @@ async function resume(args, ctx) {
 	ctx.ui.notify("Automatic wakes resumed after manual review.", "info");
 }
 
+async function flushAck() {
+	if (acking || pendingAck.size === 0) return;
+	acking = true;
+	try {
+		while (pendingAck.size > 0) {
+			const seqs = [...pendingAck];
+			const answer = await call({ op: "wake", action: "ack", seqs });
+			if (!answer.ok) throw new Error(failure(answer));
+			for (const seq of seqs) pendingAck.delete(seq);
+		}
+		retryMs = 0;
+		retryAt = 0;
+	} catch (error) {
+		warn("ack failed", error);
+		backoff();
+	} finally {
+		acking = false;
+	}
+}
+
 async function tick() {
 	if (halt) return report();
 	if (existsSync(BOARD_HALT)) return;
-	if (pulling || !session || !host || !session.isIdle() || session.hasPendingMessages()) return;
+	if (pulling || acking || active || !session || !host || !session.isIdle() || session.hasPendingMessages()) return;
+	if (unacked.length && !awaiting) return;
 	if (awaiting && Date.now() - awaiting < 30000) return;
 	if (Date.now() < retryAt) return;
+	if (pendingAck.size > 0) {
+		await flushAck();
+		if (pendingAck.size > 0 || halt || acking || active || !session.isIdle() || session.hasPendingMessages()) return;
+	}
 	if (awaiting && ++misses >= TRIES) return pause("delivery");
 	pulling = true;
 	try {
@@ -532,8 +561,10 @@ async function tick() {
 		const mentions = Array.isArray(answer?.mentions) ? answer.mentions : [];
 		if (!answer.ok || mentions.length === 0) return;
 		const bodies = await Promise.all(mentions.map(mention => call({ op: "read", id: value(mention.id) }).then(answer => value(answer?.posts?.[0]?.body), () => "")));
-		if (halt || !session.isIdle() || session.hasPendingMessages()) return;
+		if (halt || acking || active || pendingAck.size > 0 || (unacked.length && !awaiting) || !session.isIdle() || session.hasPendingMessages()) return;
 		fresh = mentions;
+		root = false;
+		answering = mentions.length === 1 ? value(mentions[0]?.id) : "";
 		awaiting = Date.now();
 		unacked = mentions.map(mention => Number(mention.seq)).filter(seq => seq > 0);
 		host.sendMessage({ customType: "board-mention", content: stub(mentions), display: true, attribution: "agent", details: { mentions: mentions.map((mention, at) => ({ ...mention, body: bodies[at] })) } }, { triggerTurn: true });
@@ -760,11 +791,18 @@ export default function board(api) {
 	api.on("session_switch", (_event, ctx) => {
 		if (!session || ctx.agent?.kind === "sub") return;
 		session = ctx;
+		active = false;
 		unacked = [];
 		fresh = [];
 		answering = "";
 		awaiting = misses = 0;
 		void restore();
+	});
+	api.on("agent_start", (_event, ctx) => {
+		if (ctx.agent?.kind === "sub") return;
+		active = true;
+		awaiting = 0;
+		misses = 0;
 	});
 	api.on("before_agent_start", (event, ctx) => {
 		if (ctx.agent?.kind === "sub") return;
@@ -799,6 +837,7 @@ export default function board(api) {
 			if (failed) backoff();
 			return;
 		}
+		active = false;
 		fresh = [];
 		answering = "";
 		if (failed) {
@@ -811,13 +850,9 @@ export default function board(api) {
 		if (unacked.length) wakeErrors = 0;
 		retryMs = 0;
 		retryAt = 0;
-		const seqs = unacked;
+		for (const seq of unacked) pendingAck.add(seq);
 		unacked = [];
-		if (seqs.length === 0) return;
-		try {
-			await call({ op: "wake", action: "ack", seqs });
-		} catch (error) {
-			warn("ack failed", error);
-		}
+		if (pendingAck.size === 0) return;
+		await flushAck();
 	});
 }

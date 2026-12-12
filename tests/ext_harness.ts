@@ -219,6 +219,45 @@ const scenarios = {
 		poll();
 		return { busy, queued, idle: { shutdowns, kept: existsSync(restart) } };
 	},
+	async agent_start_long_turn() {
+		const { main, mainCtx, tick } = await delivered();
+		main.handlers.agent_start({}, mainCtx);
+		now += 34000;
+		await tick();
+		const answer = await main.tools.board_post.execute("call", { topic: "t/ext", body: "agy reply" }, undefined, undefined, mainCtx);
+		await main.handlers.agent_end(
+			{
+				messages: [
+					{ role: "assistant", stopReason: "stop", content: [{ type: "toolCall" }, { type: "text" }] },
+					{ role: "toolResult", content: [{ type: "text", text: "ok" }] },
+				],
+			},
+			mainCtx,
+		);
+		await tick();
+		return { main: main.sent.length, posted: answer?.details?.ok === true };
+	},
+	async ack_inflight_race() {
+		const { main, mainCtx, tick } = await delivered();
+		main.handlers.agent_start({}, mainCtx);
+		const ending = main.handlers.agent_end(ended("stop"), mainCtx);
+		const raced = tick();
+		await Promise.all([ending, raced]);
+		await tick();
+		return { main: main.sent.length };
+	},
+	async ack_retry_without_redelivery() {
+		const { main, mainCtx, tick } = await delivered();
+		main.handlers.agent_start({}, mainCtx);
+		const sock = process.env.OMP_BOARD_SOCK;
+		process.env.OMP_BOARD_SOCK += ".missing";
+		await main.handlers.agent_end(ended("stop"), mainCtx);
+		process.env.OMP_BOARD_SOCK = sock;
+		now += 31000;
+		await tick();
+		await tick();
+		return { main: main.sent.length, warned: main.warned.length };
+	},
 };
 
 console.log(JSON.stringify(await scenarios[process.argv[2]]()));

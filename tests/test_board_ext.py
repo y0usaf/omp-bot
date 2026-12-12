@@ -131,6 +131,20 @@ class BoardExtensionTests(unittest.TestCase):
             },
         )
 
+    def test_agent_start_long_turn_does_not_redeliver_before_agent_end(self):
+        self.assertEqual(self.run_scenario("agent_start_long_turn"), {"main": 1, "posted": True})
+        self.assertEqual(self.acked(), [1])
+        replies = [row for row in self.h.read("Bravo", topic="t/ext")["posts"] if row.get("body") == "agy reply"]
+        self.assertEqual([row.get("reply_to") for row in replies], [self.mention_id])
+
+    def test_tick_during_inflight_ack_does_not_redeliver(self):
+        self.assertEqual(self.run_scenario("ack_inflight_race"), {"main": 1})
+        self.assertEqual(self.acked(), [1])
+
+    def test_failed_ack_retries_without_redelivering_completed_turn(self):
+        self.assertEqual(self.run_scenario("ack_retry_without_redelivery"), {"main": 1, "warned": 1})
+        self.assertEqual(self.acked(), [1])
+
 
 class RelaunchTests(unittest.TestCase):
     def test_relaunch_execs_configured_launcher(self):
