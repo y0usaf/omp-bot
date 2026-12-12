@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { STATE } from "./paths.ts";
+import { BOARD_HALT, STATE } from "./paths.ts";
 import { announceDone, installQuietDone } from "./quiet.ts";
 
 const DIR = join(STATE, "bots", process.env.OMP_BOT_NAME ?? "-", "checks");
@@ -85,6 +85,7 @@ export default function (pi) {
 	};
 
 	const sweep = () => {
+		if (existsSync(BOARD_HALT)) return;
 		for (const [id, entry] of watched) {
 			const seen = readJson(join(DIR, `${id}.status`));
 			if (seen?.state === "passed") {
@@ -117,7 +118,7 @@ export default function (pi) {
 	};
 
 	pi.on("agent_end", async (event, ctx) => {
-		if (ctx.agent?.kind !== "sub" || event.willContinue || ctx.hasPendingMessages()) return;
+		if (ctx.agent?.kind !== "sub" || event.willContinue || ctx.hasPendingMessages() || existsSync(BOARD_HALT)) return;
 		if (!mine) mine = take(ctx.agent.id);
 		if (!mine?.command) return;
 		const reason = event.messages?.findLast(message => message.role === "assistant")?.stopReason;

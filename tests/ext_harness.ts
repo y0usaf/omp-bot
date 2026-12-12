@@ -15,6 +15,10 @@ Date.now = () => now;
 function api() {
 	const out = { sent: [], handlers: {}, warned: [] };
 	out.on = (event, handler) => (out.handlers[event] = handler);
+	out.commands = {};
+	out.registerCommand = (name, options) => (out.commands[name] = options);
+	out.entries = [];
+	out.appendEntry = (customType, data) => out.entries.push({ customType, data });
 	out.tools = {};
 	out.registerTool = tool => (out.tools[tool.name] = tool);
 	out.registerMessageRenderer = () => {};
@@ -26,6 +30,8 @@ function api() {
 
 function context(kind, extra = {}) {
 	const ctx = { agent: { kind }, isIdle: () => true, hasPendingMessages: () => false, timers: [], ...extra };
+	ctx.ui = { setStatus: (_, text) => (ctx.status = text), notify: () => {} };
+	ctx.abort = () => (ctx.aborted = true);
 	ctx.setTimeout = fn => (ctx.timers.push(fn), {});
 	ctx.setInterval = fn => (ctx.timers.push(fn), {});
 	return ctx;
@@ -34,12 +40,14 @@ function context(kind, extra = {}) {
 const settle = () => Bun.sleep(400);
 const ended = (stopReason, more = {}) => ({ messages: [{ role: "assistant", stopReason }], ...more });
 
-async function delivered() {
+const blocked = { role: "assistant", stopReason: "error", errorMessage: "private provider detail (code=misalignment_policy_violation)" };
+
+async function delivered(branch = []) {
 	const { default: board } = await import(join(ROOT, "omp/board.ts"));
 	const main = api();
 	const child = api();
 	board(main);
-	const mainCtx = context("main");
+	const mainCtx = context("main", { sessionManager: { getBranch: () => branch } });
 	main.handlers.session_start({}, mainCtx);
 	board(child);
 	child.handlers.session_start({}, context("sub"));
@@ -102,6 +110,81 @@ const scenarios = {
 		await main.handlers.agent_end(ended("stop"), mainCtx);
 		await settle();
 		return { main: main.sent.length, posted: answer?.details?.ok === true };
+	},
+	async terminal() {
+		const { main, mainCtx, tick } = await delivered();
+		for (let i = 0; i < 3; ++i) {
+			main.handlers.before_agent_start({ prompt: main.sent.at(-1)?.content }, mainCtx);
+			await main.handlers.agent_end(ended("error"), mainCtx);
+			now += 1000;
+			await tick();
+			now += 60000;
+			await tick();
+		}
+		await main.handlers.agent_end(ended("stop"), mainCtx);
+		now += 86400000;
+		await tick();
+		return { main: main.sent.length, warned: main.warned.length, status: mainCtx.status };
+	},
+	async policy() {
+		const { main, mainCtx, tick } = await delivered();
+		main.handlers.before_agent_start({ prompt: main.sent[0]?.content }, mainCtx);
+		await main.handlers.agent_end({ messages: [blocked], willContinue: true }, mainCtx);
+		await main.handlers.agent_end(ended("stop"), mainCtx);
+		await main.commands["board-resume"].handler("reviewed", mainCtx);
+		now += 86400000;
+		await tick();
+		return { main: main.sent.length, aborted: mainCtx.aborted, status: mainCtx.status, reviewed: main.entries.length };
+	},
+	async direct() {
+		const { main, mainCtx } = await delivered();
+		for (let i = 0; i < 3; i++) {
+			main.handlers.before_agent_start({ prompt: "manual input" }, mainCtx);
+			await main.handlers.agent_end(ended("error"), mainCtx);
+		}
+		return { main: main.sent.length, status: mainCtx.status };
+	},
+	async failed_alert() {
+		const { main, mainCtx, tick } = await delivered();
+		const sock = process.env.OMP_BOARD_SOCK;
+		process.env.OMP_BOARD_SOCK += ".missing";
+		await main.handlers.agent_end({ messages: [blocked] }, mainCtx);
+		process.env.OMP_BOARD_SOCK = sock;
+		now += 31000;
+		await tick();
+		now += 86400000;
+		await tick();
+		return { main: main.sent.length, warned: main.warned.length };
+	},
+	async restored() {
+		const branch = [
+			{ type: "custom_message", customType: "board-mention", details: { mentions: [{ seq: 1 }] } },
+			{ type: "message", message: { role: "assistant", stopReason: "toolUse" } },
+			{ type: "message", message: { role: "toolResult" } },
+			{ type: "message", message: blocked },
+			{ type: "custom", customType: "session_activation" },
+		];
+		const { main, mainCtx } = await delivered(branch);
+		const { default: wake } = await import(join(ROOT, "omp/wake.ts"));
+		const note = api();
+		const ctx = context("main");
+		wake(note);
+		await note.handlers.session_start({}, ctx);
+		const held = join(process.env.OMP_BOT_STATE, "bots", process.env.OMP_BOT_NAME, "wake.json");
+		writeFileSync(held, JSON.stringify({ id: "test", text: "held" }));
+		ctx.timers[0]();
+		ctx.timers[1]();
+		return { main: main.sent.length, status: mainCtx.status, notes: note.sent.length, held: existsSync(held) };
+	},
+	async reviewed() {
+		const { main, mainCtx, tick } = await delivered();
+		await main.commands["board-resume"].handler("reviewed", mainCtx);
+		await tick();
+		return { main: main.sent.length, reviewed: main.entries.length, status: mainCtx.status ?? null };
+	},
+	async recovered() {
+		const { main } = await delivered([{ type: "message", message: blocked }, { type: "message", message: ended("stop").messages[0] }]);
+		return { main: main.sent.length };
 	},
 	async unstarted() {
 		const { main, tick } = await delivered();

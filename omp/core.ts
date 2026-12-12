@@ -1,6 +1,6 @@
 import { closeSync, existsSync, openSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { STATE } from "./paths";
+import { BOARD_HALT, STATE } from "./paths";
 
 const LOOP_ABORTS = 6;
 const LOOP_TAIL = 32768;
@@ -65,7 +65,7 @@ export default function core(pi) {
 		};
 		c.setInterval(() => {
 			const file = (c as any).sessionManager?.getSessionFile?.();
-			if (file && abortedRun(file) >= LOOP_ABORTS) {
+			if (file && !existsSync(BOARD_HALT) && abortedRun(file) >= LOOP_ABORTS) {
 				relaunch(`omp-bot: ${LOOP_ABORTS} aborted turns in a row, restarting`);
 				return;
 			}

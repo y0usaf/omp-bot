@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { jsx, type UiNode } from "@oh-my-pi/pi-tui";
-import { ROOT, ROSTER, STATE } from "./paths";
+import { BOARD_HALT, ROOT, ROSTER, STATE } from "./paths";
 
 const HOPS = 16;
 
@@ -95,6 +95,7 @@ export default function wake(pi) {
 	pi.on("session_start", async (_event, ctx) => {
 		if (ctx.agent?.kind === "sub") return;
 		const tick = () => {
+			if (existsSync(BOARD_HALT)) return;
 			if (!ctx.isIdle() || ctx.hasPendingMessages()) return;
 			if (current) {
 				if (!ended) return;

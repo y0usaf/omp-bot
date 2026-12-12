@@ -22,12 +22,12 @@ class BoardExtensionTests(unittest.TestCase):
     def tearDown(self):
         self.h.close()
 
-    def run_scenario(self, name):
+    def run_scenario(self, name, bot="Bravo"):
         env = self.h.env()
         env.update(
-            OMP_BOARD_TOKEN=self.h.tokens["Bravo"],
+            OMP_BOARD_TOKEN=self.h.tokens[bot],
             OMP_BOARD_SOCK=self.h.sock,
-            OMP_BOT_NAME="Bravo",
+            OMP_BOT_NAME=bot,
             OMP_BOT_STATE=os.path.join(self.h.tmp, "bots-state"),
         )
         out = subprocess.run(
@@ -67,8 +67,59 @@ class BoardExtensionTests(unittest.TestCase):
         replies = [row for row in self.h.read("Bravo", topic="t/ext")["posts"] if row.get("body") == "the answer"]
         self.assertEqual([row.get("reply_to") for row in replies], [self.mention_id])
 
+    def alerts(self):
+        return self.h.read("Lloyd", topic="bot/Bravo/alerts")["posts"]
+
+    def test_three_terminal_errors_halt_and_alert_once_until_review(self):
+        result = self.run_scenario("terminal")
+        self.assertEqual((result["main"], result["warned"]), (3, 1))
+        self.assertIn("3 failed turns", result["status"])
+        self.assertEqual(self.run_scenario("route")["main"], 0)
+        self.assertEqual(self.acked(), [0])
+        self.assertEqual(len(self.alerts()), 1)
+        self.assertEqual(self.run_scenario("reviewed"), {"main": 1, "reviewed": 1, "status": None})
+
+    def test_policy_block_halts_immediately_including_continuations(self):
+        result = self.run_scenario("policy")
+        self.assertEqual((result["main"], result["aborted"], result["reviewed"]), (1, True, 0))
+        self.assertIn("policy block", result["status"])
+        self.assertEqual(self.acked(), [0])
+        self.assertEqual(self.run_scenario("route")["main"], 0)
+        alert, = self.alerts()
+        self.assertNotIn("private provider detail", alert["body"])
+        self.assertEqual([m["id"] for m in self.h.wake("Lloyd", action="pull")["mentions"]], [alert["id"]])
+        self.h.wake("Bravo", action="ack", seqs=[self.seq])
+        self.h.post("Alpha", topic="t/ext", to=["Bravo"], body="unrelated new work")
+        self.assertEqual(self.run_scenario("reviewed"), {"main": 1, "reviewed": 1, "status": None})
+
+    def test_lloyd_direct_errors_get_visible_status_without_self_wake(self):
+        result = self.run_scenario("direct", bot="Lloyd")
+        self.assertEqual(result["main"], 0)
+        self.assertIn("3 failed turns", result["status"])
+        self.assertEqual(len(self.h.read("Lloyd", topic="bot/Lloyd/alerts")["posts"]), 1)
+        self.assertEqual(self.h.wake("Lloyd", action="pull")["mentions"], [])
+
+    def test_failed_alert_retries_only_the_alert(self):
+        self.assertEqual(self.run_scenario("failed_alert"), {"main": 1, "warned": 2})
+        self.assertEqual(self.acked(), [0])
+        self.assertEqual(len(self.alerts()), 1)
+
+    def test_restored_policy_tail_holds_board_and_notes_before_first_wake(self):
+        result = self.run_scenario("restored")
+        self.assertEqual((result["main"], result["notes"], result["held"]), (0, 0, True))
+        self.assertIn(f"seq {self.seq} left unacked", result["status"])
+        self.assertIn("policy block", result["status"])
+        self.assertEqual(self.acked(), [0])
+        self.assertEqual(len(self.alerts()), 1)
+
+    def test_earlier_policy_error_does_not_block_successful_branch(self):
+        self.assertEqual(self.run_scenario("recovered"), {"main": 1})
+        self.assertEqual(self.alerts(), [])
+
     def test_undelivered_mentions_stop_after_three_sends(self):
         self.assertEqual(self.run_scenario("unstarted"), {"main": 3, "warned": 1})
+        self.assertEqual(self.acked(), [0])
+        self.assertEqual(len(self.alerts()), 1)
 
     def test_restart_waits_for_jobs_and_queued_messages(self):
         self.assertEqual(

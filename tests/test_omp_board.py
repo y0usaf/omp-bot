@@ -18,7 +18,7 @@ DAEMON = os.environ.get("OMP_BOARD_DAEMON") or os.path.join(ROOT, "bin", "omp-bo
 CMD_PREFIX = [DAEMON] if os.environ.get("OMP_BOARD_DAEMON") else [sys.executable, DAEMON]
 
 ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
-NAMES = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel", "Zulu", "Yankee"]
+NAMES = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel", "Zulu", "Yankee", "Lloyd"]
 CLAIM_KEYS = {"topic", "unit", "holder", "epoch", "lease_until", "done", "mine"}
 
 _MS = 0

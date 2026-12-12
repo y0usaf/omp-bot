@@ -233,7 +233,7 @@ if [ -n "$ext" ]; then
 fi
 for t in "$@"; do
 	if [ -n "${named[$t]:-}" ]; then echo "named $t ${named[$t]}"
-	elif [ -e "/nix/store/$t" ]; then echo "store $t"
+	elif [[ -e /nix/store/$t && ( /nix/store/$t != "$root" || -x "$root" ) ]]; then echo "store $t"
 	elif [ ! -e "$cache/store/$t" ]; then echo "copy $t"
 	fi
 done'
