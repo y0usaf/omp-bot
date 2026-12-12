@@ -24,7 +24,7 @@ local QUIET = ":not([data-st='working']):not([data-st='waiting']):not([data-st='
 local CALM_ENV = tern.getenv("OMP_BOT_STILL")
 local STILL_ON = CALM_ENV ~= nil and CALM_ENV ~= "" and CALM_ENV ~= "0"
 
-type Mind = { base: string, since: number, ends: number?, shot: string?, shot_at: number, shot_ends: number, bridged: boolean, shape: string }
+type Mind = { base: string, since: number, anim_since: number, ends: number?, shot: string?, shot_at: number, shot_ends: number, bridged: boolean, shape: string }
 type Phase = { mood: string, at: number }
 type Deps = { hash: (string) -> number, manifest: (string) -> any, epoch: number }
 
@@ -127,10 +127,14 @@ local function seconds(manifest: any, keys: { string }): number
 	return total
 end
 
+local function visual(mood: string): string
+	return mood == "thinking" and "working" or mood
+end
+
 local function mind(name: string, now: number, shape: string): Mind
 	local m = minds[name]
 	if not m then
-		m = { base = "idle", since = now, ends = nil, shot = nil, shot_at = 0, shot_ends = 0, bridged = false, shape = shape }
+		m = { base = "idle", since = now, anim_since = now, ends = nil, shot = nil, shot_at = 0, shot_ends = 0, bridged = false, shape = shape }
 		minds[name] = m
 	end
 	m.shape = shape
@@ -164,8 +168,12 @@ local function set(name: string, mood: string, shape: string, now: number, bridg
 	if ACTIVE[mood] and mood ~= "blocked" and not ACTIVE[base_of(m, now)] then
 		shoot(m, "react", shape, now)
 	end
+	local same_visual = visual(m.base) == visual(mood) and m.ends == ends
 	m.base = mood
 	m.since = now
+	if not same_visual then
+		m.anim_since = now
+	end
 	m.ends = ends
 	return true
 end
@@ -220,7 +228,7 @@ local function phases(name: string, now: number): { Phase }
 		list[#list + 1] = { mood = "idle", at = math.max(m.ends, shot and m.shot_ends or 0) }
 		return list
 	end
-	list[#list + 1] = { mood = base, at = shot and m.shot_ends or math.max(m.since, m.shot_ends) }
+	list[#list + 1] = { mood = base, at = shot and m.shot_ends or math.max(m.anim_since, m.shot_ends) }
 	if m.ends then
 		list[#list + 1] = { mood = "idle", at = m.ends }
 	end
@@ -459,7 +467,7 @@ local function rules(name: string, shape: string, card: string, now: number, res
 	local list = phases(name, now)
 	local key = { shape }
 	for _, phase in ipairs(list) do
-		key[#key + 1] = phase.mood .. "@" .. num(phase.at)
+		key[#key + 1] = visual(phase.mood) .. "@" .. num(phase.at)
 	end
 	local was = cache[card]
 	if was and not resync and was.key == table.concat(key, "|") then
@@ -472,6 +480,10 @@ local function rules(name: string, shape: string, card: string, now: number, res
 	local idle = (not STILL_ON) and phase_anims(shape, name, "idle", 0, true, now, flip)[1] or nil
 	cache[card] = { key = table.concat(key, "|"), flip = flip, at = now, idle = idle, text = text }
 	return text
+end
+
+local function forget(card: string)
+	cache[card] = nil
 end
 
 local function idle(card: string): string?
@@ -522,6 +534,7 @@ return {
 	greet = greet,
 	next_change = next_change,
 	rules = rules,
+	forget = forget,
 	snapshot = snapshot,
 	still = still,
 	flush = flush,

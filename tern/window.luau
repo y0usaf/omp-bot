@@ -1235,6 +1235,7 @@ local function show_faces(cx: WindowCx?, full: (boolean | number)?)
 	for id, was in pane_faces do
 		if not panes[id] then
 			pane_faces[id] = nil
+			moods.forget("[data-pane='" .. id .. "']")
 			if was ~= "" then
 				tern.css("faces-" .. id, "")
 			end
@@ -1870,9 +1871,10 @@ local function mood_event(event: string, ev: any)
 		return
 	end
 	local now = tern.now()
-	if event == "title" then
+	if event == "title" or event == "agent_state" or event == "command_started" or event == "command_finished" then
 		moods.hear(who.name, mood_path(who.name), who.shape, now)
 	elseif event == "agent_finished" then
+		moods.hear(who.name, mood_path(who.name), who.shape, now)
 		moods.finish(who.name, tostring(ev.result), who.shape, now)
 	end
 end
@@ -1895,7 +1897,7 @@ end
 for _, event in ipairs({ "agent_state", "agent_finished", "command_started", "command_finished" }) do
 	tern.on(event, function(ev, cx: WindowCx)
 		mood_event(event, ev)
-		resync(cx, type(ev) == "table" and type(ev.pane) == "number" and ev.pane or nil)
+		show_faces(cx)
 	end)
 end
 
