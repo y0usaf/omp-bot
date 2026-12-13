@@ -258,6 +258,37 @@ const scenarios = {
 		await tick();
 		return { main: main.sent.length, warned: main.warned.length };
 	},
+	async safeguard_handoff() {
+		const safeguardError = {
+			role: "assistant",
+			stopReason: "error",
+			errorId: 0x1200,
+			errorMessage: "Antigravity safeguard: Google's agent answers the user's own new message only, not a turn in progress",
+		};
+		const { main, mainCtx, tick } = await delivered();
+		for (let i = 0; i < 2; i++) {
+			main.handlers.before_agent_start({ prompt: main.sent.at(-1)?.content }, mainCtx);
+			await main.handlers.agent_end(ended("error"), mainCtx);
+			now += 60000;
+			await tick();
+		}
+		main.handlers.before_agent_start({ prompt: main.sent.at(-1)?.content }, mainCtx);
+		await main.handlers.agent_end({ messages: [safeguardError], willContinue: true }, mainCtx);
+		const abortedAfterHandoff = Boolean(mainCtx.aborted);
+		const statusAfterHandoff = mainCtx.status ?? null;
+		await main.handlers.agent_end(ended("stop"), mainCtx);
+		await settle();
+		return { aborted: abortedAfterHandoff, status: statusAfterHandoff, main: main.sent.length };
+	},
+	async restored_safeguard() {
+		const safeguardEntry = {
+			type: "message",
+			message: { role: "assistant", stopReason: "error", errorId: 0x1200, errorMessage: "Antigravity safeguard: local handoff" },
+		};
+		const failedEntry = { type: "message", message: { role: "assistant", stopReason: "error", errorId: 0x21000, errorMessage: "429" } };
+		const { main, mainCtx } = await delivered([safeguardEntry, failedEntry, safeguardEntry, failedEntry]);
+		return { main: main.sent.length, status: mainCtx.status ?? null };
+	},
 };
 
 console.log(JSON.stringify(await scenarios[process.argv[2]]()));

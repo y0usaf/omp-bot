@@ -404,8 +404,14 @@ let reports = 0;
 let errors = 0;
 let wakeErrors = 0;
 
+const SAFEGUARD = 0x1200;
+
 function policy(message) {
 	return message?.stopReason === "error" && /policy[_ -]violation|blocked by (?:our |the )?safety|safety[_ -](?:block|policy)|content[_ -]filter/i.test(`${value(message.errorMessage)} ${value(message.code)}`);
+}
+
+function safeguard(message) {
+	return message?.stopReason === "error" && typeof message?.errorId === "number" && (message.errorId & SAFEGUARD) === SAFEGUARD;
 }
 
 function describe(issue: Halt) {
@@ -495,6 +501,7 @@ function restore() {
 		if (entry.message?.role === "user") break;
 		if (entry.message?.role !== "assistant") continue;
 		if (entry.message.stopReason === "toolUse" && errors && !seqs.length) continue;
+		if (safeguard(entry.message)) continue;
 		if (entry.message.stopReason !== "error") break;
 		errors++;
 		if (policy(entry.message)) cause = "policy";
@@ -823,18 +830,20 @@ export default function board(api) {
 		const final = event.messages?.findLast(message => message.role === "assistant");
 		const stop = final?.stopReason;
 		const failed = stop === "aborted" || stop === "error" || stop === "length";
-		if (stop === "error" || (unacked.length && failed && !ctx.hasPendingMessages())) {
+		const blocked = policy(final);
+		const continuing = Boolean(event.willContinue && !event.awaitingAsyncWork);
+		const handoff = safeguard(final);
+		if (blocked || (!continuing && (stop === "error" || (unacked.length && failed && !ctx.hasPendingMessages())))) {
 			errors++;
 			if (unacked.length) wakeErrors++;
-			const blocked = policy(final);
 			if (blocked || errors >= TRIES || wakeErrors >= TRIES) {
 				const alert = pause(blocked ? "policy" : "errors");
 				if (event.willContinue) ctx.abort?.();
 				return alert;
 			}
 		}
-		if (event.willContinue && !event.awaitingAsyncWork) {
-			if (failed) backoff();
+		if (continuing) {
+			if (failed && !handoff) backoff();
 			return;
 		}
 		active = false;

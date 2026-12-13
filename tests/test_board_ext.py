@@ -145,6 +145,15 @@ class BoardExtensionTests(unittest.TestCase):
         self.assertEqual(self.run_scenario("ack_retry_without_redelivery"), {"main": 1, "warned": 1})
         self.assertEqual(self.acked(), [1])
 
+    def test_safeguard_handoff_does_not_count_or_abort_fallback(self):
+        self.assertEqual(self.run_scenario("safeguard_handoff"), {"aborted": False, "status": None, "main": 3})
+        self.assertEqual(self.acked(), [1])
+        self.assertEqual(self.alerts(), [])
+
+    def test_restored_safeguard_handoffs_do_not_double_count_failed_turns(self):
+        self.assertEqual(self.run_scenario("restored_safeguard"), {"main": 1, "status": None})
+        self.assertEqual(self.alerts(), [])
+
 
 class RelaunchTests(unittest.TestCase):
     def test_relaunch_execs_configured_launcher(self):
