@@ -13,7 +13,7 @@ let now = Date.now();
 Date.now = () => now;
 
 function api() {
-	const out = { sent: [], handlers: {}, warned: [] };
+	const out = { sent: [], user: [], handlers: {}, warned: [] };
 	out.on = (event, handler) => (out.handlers[event] = handler);
 	out.commands = {};
 	out.registerCommand = (name, options) => (out.commands[name] = options);
@@ -24,6 +24,7 @@ function api() {
 	out.registerMessageRenderer = () => {};
 	out.setLabel = () => {};
 	out.sendMessage = message => out.sent.push(message);
+	out.sendUserMessage = async message => out.user.push(message);
 	out.logger = { warn: (...args) => out.warned.push(args) };
 	return out;
 }
@@ -175,6 +176,29 @@ const scenarios = {
 		ctx.timers[0]();
 		ctx.timers[1]();
 		return { main: main.sent.length, status: mainCtx.status, notes: note.sent.length, held: existsSync(held) };
+	},
+	async wakeDelivery() {
+		const { default: wake } = await import(join(ROOT, "omp/wake.ts"));
+		const dir = join(process.env.OMP_BOT_STATE, "bots", process.env.OMP_BOT_NAME, "wake");
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "a-note.json"), JSON.stringify({ id: "a-note", text: "agent note", hop: 1 }));
+		writeFileSync(join(dir, "b-brief.json"), JSON.stringify({ id: "b-brief", text: "scheduled briefing", hop: 1, user: true }));
+		const note = api();
+		note.state = process.env.OMP_BOT_STATE;
+		const ctx = context("main");
+		wake(note);
+		await note.handlers.session_start({}, ctx);
+		ctx.timers[0]();
+		ctx.timers[1]();
+		await settle();
+		const selfSent = note.sent.length;
+		const userSent = note.user.length;
+		await note.handlers.agent_end(ended("stop"), ctx);
+		ctx.timers[1]();
+		await settle();
+		ctx.timers[1]();
+		await settle();
+		return { self: selfSent, user: userSent, sent: note.sent.length, users: note.user.length, held: existsSync(join(process.env.OMP_BOT_STATE, "bots", process.env.OMP_BOT_NAME, "wake.json")) };
 	},
 	async reviewed() {
 		const { main, mainCtx, tick } = await delivered();

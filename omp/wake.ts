@@ -72,7 +72,7 @@ export default function wake(pi) {
 			const path = join(queue, file);
 			const sent = readJson(path);
 			if (sent && typeof sent.text === "string") {
-				const note = { id: sent.id, text: sent.text, hop: Number(sent.hop) || 1 };
+				const note = { id: sent.id, text: sent.text, hop: Number(sent.hop) || 1, user: sent.user === true };
 				writeFileSync(held, JSON.stringify(note));
 				rmSync(path, { force: true });
 				return note;
@@ -106,10 +106,18 @@ export default function wake(pi) {
 			if (!entry) return;
 			current = entry;
 			ended = false;
-			pi.sendMessage(
-				{ customType: "self-note", content: words(entry), display: true, attribution: "agent", details: entry },
-				{ triggerTurn: true },
-			);
+			if (entry.user) {
+				pi.sendUserMessage(entry.text).catch((error: unknown) => {
+					current = undefined;
+					rmSync(held, { force: true });
+					writeFileSync(join(queue, `${entry.id}.json`), JSON.stringify(entry));
+				});
+			} else {
+				pi.sendMessage(
+					{ customType: "self-note", content: words(entry), display: true, attribution: "agent", details: entry },
+					{ triggerTurn: true },
+				);
+			}
 		};
 		ctx.setTimeout(() => ctx.setInterval(tick, 1000), 5000);
 	});

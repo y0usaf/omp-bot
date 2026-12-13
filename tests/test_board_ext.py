@@ -154,6 +154,23 @@ class BoardExtensionTests(unittest.TestCase):
         self.assertEqual(self.run_scenario("restored_safeguard"), {"main": 1, "status": None})
         self.assertEqual(self.alerts(), [])
 
+    def test_scheduled_wake_goes_as_user_message(self):
+        env = self.h.env()
+        env.update(
+            OMP_BOARD_TOKEN=self.h.tokens["Bravo"],
+            OMP_BOARD_SOCK=self.h.sock,
+            OMP_BOT_NAME="Bravo",
+            OMP_BOT_STATE=os.path.join(self.h.tmp, "wake-state"),
+        )
+        out = subprocess.run(
+            [BUN, os.path.join(ROOT, "tests", "ext_harness.ts"), "wakeDelivery"],
+            env=env, cwd=self.h.tmp, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        res = json.loads(out.stdout.strip().splitlines()[-1])
+        self.assertEqual(res["self"], 1)
+        self.assertEqual(res["users"], 1)
+
 
 class RelaunchTests(unittest.TestCase):
     def test_relaunch_execs_configured_launcher(self):
@@ -189,3 +206,4 @@ class RelaunchTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
