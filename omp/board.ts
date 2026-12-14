@@ -474,6 +474,13 @@ function pause(cause: Halt["cause"], seqs = unacked) {
 	retryAt = retryMs = 0;
 	resumeTimer = undefined;
 	persist(halt);
+	if (cause === "overflow" && process.env.OMP_BOT_NAME) {
+		try {
+			const marker = join(STATE, "bots", process.env.OMP_BOT_NAME, "restart");
+			mkdirSync(dirname(marker), { recursive: true });
+			writeFileSync(marker, "");
+		} catch {}
+	}
 	visible(`${describe(halt)} After resolution: /board-resume reviewed`);
 	return report();
 }
