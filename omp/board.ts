@@ -397,12 +397,13 @@ function backoff() {
 
 const warn = (what, error) => host?.logger?.warn?.(`board: ${what}`, { error: error === undefined ? undefined : reason(error) });
 
-type Halt = { id: string; cause: "policy" | "errors" | "delivery"; seqs: number[]; reported: boolean };
+type Halt = { id: string; cause: "policy" | "errors" | "delivery" | "overflow"; seqs: number[]; reported: boolean };
 let halt: Halt | undefined;
 let reporting = false;
 let reports = 0;
 let errors = 0;
 let wakeErrors = 0;
+let resumeTimer: { unref?: () => void } | undefined;
 
 const SAFEGUARD = 0x1200;
 
@@ -410,12 +411,16 @@ function policy(message) {
 	return message?.stopReason === "error" && /policy[_ -]violation|blocked by (?:our |the )?safety|safety[_ -](?:block|policy)|content[_ -]filter/i.test(`${value(message.errorMessage)} ${value(message.code)}`);
 }
 
+function overflow(message) {
+	return message?.stopReason === "error" && /exceeds the maximum allowed input length|context_length_exceeded|past the \d+ limit/i.test(`${value(message.errorMessage)} ${value(message.code)}`);
+}
+
 function safeguard(message) {
 	return message?.stopReason === "error" && typeof message?.errorId === "number" && (message.errorId & SAFEGUARD) === SAFEGUARD;
 }
 
 function describe(issue: Halt) {
-	const why = issue.cause === "policy" ? "provider policy block; do not retry the blocked request" : issue.cause === "delivery" ? `${TRIES} deliveries started no turn` : `${TRIES} failed turns`;
+	const why = issue.cause === "policy" ? "provider policy block; do not retry the blocked request" : issue.cause === "overflow" ? "context window overflow; do not retry oversized request" : issue.cause === "delivery" ? `${TRIES} deliveries started no turn` : `${TRIES} failed turns`;
 	const pending = issue.seqs.length ? ` Board seq ${issue.seqs.join(", ")} left unacked.` : "";
 	return `${process.env.OMP_BOT_NAME}: automatic wakes paused (${why}).${pending} Operator review required.`;
 }
@@ -467,6 +472,7 @@ function pause(cause: Halt["cause"], seqs = unacked) {
 	answering = "";
 	awaiting = 0;
 	retryAt = retryMs = 0;
+	resumeTimer = undefined;
 	persist(halt);
 	visible(`${describe(halt)} After resolution: /board-resume reviewed`);
 	return report();
@@ -477,7 +483,7 @@ function restore() {
 	if (existsSync(BOARD_HALT)) {
 		try {
 			const saved = JSON.parse(readFileSync(BOARD_HALT, "utf8"));
-			if (!/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(saved?.id) || !["policy", "errors", "delivery"].includes(saved.cause)) throw new Error();
+			if (!/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(saved?.id) || !["policy", "errors", "delivery", "overflow"].includes(saved.cause)) throw new Error();
 			if (!Array.isArray(saved.seqs) || !saved.seqs.every(Number.isSafeInteger) || typeof saved.reported !== "boolean") throw new Error();
 			halt = saved;
 			visible(`${describe(saved)} After resolution: /board-resume reviewed`);
@@ -831,13 +837,14 @@ export default function board(api) {
 		const stop = final?.stopReason;
 		const failed = stop === "aborted" || stop === "error" || stop === "length";
 		const blocked = policy(final);
+		const over = overflow(final);
 		const continuing = Boolean(event.willContinue && !event.awaitingAsyncWork);
 		const handoff = safeguard(final);
-		if (blocked || (!continuing && (stop === "error" || (unacked.length && failed && !ctx.hasPendingMessages())))) {
+		if (blocked || over || (!continuing && (stop === "error" || (unacked.length && failed && !ctx.hasPendingMessages())))) {
 			errors++;
 			if (unacked.length) wakeErrors++;
-			if (blocked || errors >= TRIES || wakeErrors >= TRIES) {
-				const alert = pause(blocked ? "policy" : "errors");
+			if (blocked || over || errors >= TRIES || wakeErrors >= TRIES) {
+				const alert = pause(blocked ? "policy" : over ? "overflow" : "errors");
 				if (event.willContinue) ctx.abort?.();
 				return alert;
 			}
@@ -850,11 +857,32 @@ export default function board(api) {
 		fresh = [];
 		answering = "";
 		if (failed) {
+			const hadUnacked = unacked.length > 0;
 			unacked = [];
 			backoff();
+			if (stop === "error" && !hadUnacked && errors === 1 && !resumeTimer) {
+				const activeClaims = [...agent(ctx).leases.entries()].filter(([, l]) => l.until > Date.now()).map(([u]) => u);
+				if (activeClaims.length > 0) {
+					resumeTimer = ctx.setTimeout(() => {
+						resumeTimer = undefined;
+						if (halt || active || !session?.isIdle?.() || session.hasPendingMessages?.()) return;
+						const live = [...agent(ctx).leases.entries()].filter(([, l]) => l.until > Date.now()).map(([u]) => u);
+						if (live.length === 0) return;
+						api.sendMessage({
+							customType: "board-mention",
+							content: `${STUB}\nPrevious turn ended with a transient error while holding claim(s): ${live.join(", ")}. Resume or report.\n</board-mention>`,
+							display: true,
+							attribution: "agent",
+							details: { mentions: [] },
+						}, { triggerTurn: true });
+					}, RETRY_MIN_MS);
+					resumeTimer?.unref?.();
+				}
+			}
 			return;
 		}
 		errors = 0;
+		resumeTimer = undefined;
 		if (ctx.hasPendingMessages()) return;
 		if (unacked.length) wakeErrors = 0;
 		retryMs = 0;
