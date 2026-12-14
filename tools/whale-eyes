@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+import gzip
+import json
+import math
+import os
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+NS = "http://www.w3.org/2000/svg"
+HREF = ("href", "{http://www.w3.org/1999/xlink}href")
+TONE = "#00f"
+LAYER = "*"
+ORB = (1730.0, 1535.0, 720.0)
+CHORD = (13.0, 94.0)
+STEP = 9.0
+GAP = 28.0
+ET.register_namespace("", NS)
+ET.register_namespace("xlink", "http://www.w3.org/1999/xlink")
+
+
+def parse(text):
+    n = [int(v) for v in re.findall(r"-?\d+", text)]
+    x, y, pts = n[0], n[1], [(n[0], n[1])]
+    for k in range(2, len(n) - 1, 2):
+        x, y = x + n[k], y + n[k + 1]
+        pts.append((x, y))
+    return pts
+
+
+def rel(pts):
+    pts = [(round(x), round(y)) for x, y in pts]
+    out = [pts[0]]
+    for p in pts[1:]:
+        if p != out[-1]:
+            out.append(p)
+    if len(out) > 1 and out[-1] == out[0]:
+        out.pop()
+    steps = " ".join("%d %d" % (b[0] - a[0], b[1] - a[1]) for a, b in zip(out, out[1:]))
+    return "%d %d" % out[0] + (" " + steps if steps else "")
+
+
+def svg_rings(d):
+    return re.findall(r"M[^M]*", d)
+
+
+def svg_ring(pts):
+    head, _, tail = rel(pts).partition(" ")
+    x, _, rest = tail.partition(" ")
+    return "M%s %s" % (head, x) + ("l" + rest if rest else "") + "z"
+
+
+def area(p):
+    return 0.5 * sum(p[i][0] * p[i - 1][1] - p[i - 1][0] * p[i][1] for i in range(len(p))) * -1
+
+
+def centroid(p):
+    a, cx, cy = 0.0, 0.0, 0.0
+    for i in range(len(p)):
+        x0, y0 = p[i - 1]
+        x1, y1 = p[i]
+        c = x0 * y1 - x1 * y0
+        a, cx, cy = a + c, cx + (x0 + x1) * c, cy + (y0 + y1) * c
+    return cx / (3 * a), cy / (3 * a)
+
+
+def inside(p, ring):
+    px, py = p
+    hit = False
+    for i in range(len(ring)):
+        (x0, y0), (x1, y1) = ring[i - 1], ring[i]
+        if (y0 > py) != (y1 > py) and px < x0 + (py - y0) * (x1 - x0) / (y1 - y0):
+            hit = not hit
+    return hit
+
+
+def solve(m, v):
+    m = [row[:] + [b] for row, b in zip(m, v)]
+    n = len(m)
+    for i in range(n):
+        k = max(range(i, n), key=lambda r: abs(m[r][i]))
+        m[i], m[k] = m[k], m[i]
+        for r in range(n):
+            if r != i:
+                f = m[r][i] / m[i][i]
+                m[r] = [a - f * b for a, b in zip(m[r], m[i])]
+    return [m[i][n] / m[i][i] for i in range(n)]
+
+
+def apply(t, p):
+    return (t[0] * p[0] + t[1] * p[1] + t[2], t[3] * p[0] + t[4] * p[1] + t[5])
+
+
+def fit(src, dst):
+    ata = [[0.0] * 3 for _ in range(3)]
+    bx, by = [0.0] * 3, [0.0] * 3
+    for (x, y), (u, v) in zip(src, dst):
+        row = (x, y, 1.0)
+        for i in range(3):
+            for j in range(3):
+                ata[i][j] += row[i] * row[j]
+            bx[i] += row[i] * u
+            by[i] += row[i] * v
+    a, b, c = solve(ata, bx)
+    d, e, f = solve(ata, by)
+    t = (a, b, c, d, e, f)
+    return t, max(math.hypot(apply(t, p)[0] - r[0], apply(t, p)[1] - r[1]) for p, r in zip(src, dst))
+
+
+def invert(t):
+    det = t[0] * t[4] - t[1] * t[3]
+    return (
+        t[4] / det,
+        -t[1] / det,
+        (t[1] * t[5] - t[4] * t[2]) / det,
+        -t[3] / det,
+        t[0] / det,
+        (t[3] * t[2] - t[0] * t[5]) / det,
+    ), math.sqrt(abs(det))
+
+
+def rot2(v, rad):
+    c, s = math.cos(rad), math.sin(rad)
+    return (v[0] * c - v[1] * s, v[0] * s + v[1] * c)
+
+
+def clip_poly(ring, n, k, o):
+    ins = lambda p: (p[0] - o[0]) * n[0] + (p[1] - o[1]) * n[1] >= k
+    out = []
+    for i in range(len(ring)):
+        a, b = ring[i - 1], ring[i]
+        if ins(a) != ins(b):
+            da = (a[0] - o[0]) * n[0] + (a[1] - o[1]) * n[1] - k
+            db = (b[0] - o[0]) * n[0] + (b[1] - o[1]) * n[1] - k
+            t = da / (da - db)
+            out.append((a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t))
+        if ins(b):
+            out.append(b)
+    return out
+
+
+def belly_segment():
+    n = max(2, math.ceil(abs(CHORD[1] - CHORD[0]) / STEP))
+    return [
+        (
+            ORB[0] + ORB[2] * math.cos(math.radians(CHORD[0] + (CHORD[1] - CHORD[0]) * i / n)),
+            ORB[1] + ORB[2] * math.sin(math.radians(CHORD[0] + (CHORD[1] - CHORD[0]) * i / n)),
+        )
+        for i in range(n + 1)
+    ]
+
+
+def belly_cut():
+    m = math.radians(sum(CHORD) / 2)
+    return ((math.cos(m), math.sin(m)), ORB[2] * math.cos(math.radians((CHORD[1] - CHORD[0]) / 2)), ORB[:2])
+
+
+def body_of(rings):
+    return max(range(len(rings)), key=lambda i: abs(area(rings[i])))
+
+
+def map_eyes(b_rings, t_w):
+    bi = body_of(b_rings)
+    b_body = b_rings[bi]
+    b_eyes = [r for i, r in enumerate(b_rings) if i != bi and inside(centroid(r), b_body)]
+    if not b_eyes:
+        return []
+    bc = centroid(b_body)
+    br = math.sqrt(abs(area(b_body)) / math.pi)
+    _, s_w = invert(t_w)
+    theta = math.atan2(t_w[3], t_w[0])
+    wc = apply(t_w, ORB[:2])
+    wr = ORB[2] * s_w
+    eas = [abs(area(e)) for e in b_eyes]
+    ecs = [centroid(e) for e in b_eyes]
+    tot_a = sum(eas) or 1.0
+    mb = (
+        sum(c[0] * a for c, a in zip(ecs, eas)) / tot_a,
+        sum(c[1] * a for c, a in zip(ecs, eas)) / tot_a,
+    )
+    max_eye_r = math.sqrt(max(eas) / math.pi) / br
+    s_eye = min(1.12, 0.285 / max(max_eye_r, 0.1))
+    u = ((mb[0] - bc[0]) / br, (mb[1] - bc[1]) / br)
+    u_loc = rot2(u, -theta)
+    v_loc = (0.95 * u_loc[0], 0.40 * u_loc[1] + 0.067)
+    mw = rot2((v_loc[0] * wr, v_loc[1] * wr), theta)
+    mw = (wc[0] + mw[0], wc[1] + mw[1])
+    k = s_eye * (wr / br)
+    eyes = [[(mw[0] + (p[0] - mb[0]) * k, mw[1] + (p[1] - mb[1]) * k) for p in e] for e in b_eyes]
+    shift = [0.0, 0.0]
+    lim = wr - GAP * s_w
+    for _ in range(6):
+        far = max(
+            (p for r in eyes for p in r),
+            key=lambda p: math.hypot(p[0] + shift[0] - wc[0], p[1] + shift[1] - wc[1]),
+        )
+        d = math.hypot(far[0] + shift[0] - wc[0], far[1] + shift[1] - wc[1])
+        if d <= lim:
+            break
+        f = (d - lim) / d
+        shift[0] -= (far[0] + shift[0] - wc[0]) * f
+        shift[1] -= (far[1] + shift[1] - wc[1]) * f
+    return [[(p[0] + shift[0], p[1] + shift[1]) for p in r] for r in eyes]
+
+
+def tone_rings(t_w, eyes, seg, cut):
+    inv, _ = invert(t_w)
+    out = [[apply(t_w, p) for p in seg]]
+    for eye in eyes:
+        hole = clip_poly([apply(inv, p) for p in eye], *cut)
+        if len(hole) >= 3 and abs(area(hole)) > 1:
+            out.append([apply(t_w, p) for p in hole])
+    return out
+
+
+def rewrite_sheet(whale_path, blob_path, rest_body, seg, cut):
+    w_root = ET.fromstring(gzip.open(whale_path).read())
+    b_root = ET.fromstring(gzip.open(blob_path).read())
+    w_defs = {e.get("id"): e for d in w_root.findall("{%s}defs" % NS) for e in d}
+    b_defs = {e.get("id"): e for d in b_root.findall("{%s}defs" % NS) for e in d}
+    w_cells = [el for el in w_root if el.tag == "{%s}g" % NS]
+    b_cells = [el for el in b_root if el.tag == "{%s}g" % NS]
+    done_nodes = set()
+    changed = 0
+    for wc, bc in zip(w_cells, b_cells):
+        wref = next((e.get(h) for e in wc.iter() for h in HREF if e.get(h)), None)
+        bref = next((e.get(h) for e in bc.iter() for h in HREF if e.get(h)), None)
+        ws = w_defs[wref[1:]] if wref else wc
+        bs = b_defs[bref[1:]] if bref else bc
+        if id(ws) in done_nodes:
+            continue
+        done_nodes.add(id(ws))
+        wp0 = next((p for p in ws.iter("{%s}path" % NS) if not p.get("fill") and not p.get("fill-opacity")), None)
+        bp0 = next((p for p in bs.iter("{%s}path" % NS) if not p.get("fill") and not p.get("fill-opacity")), None)
+        if wp0 is None or bp0 is None:
+            continue
+        w_texts = svg_rings(wp0.get("d"))
+        w_rings = [parse(r) for r in w_texts]
+        wbi = body_of(w_rings)
+        if len(w_rings[wbi]) != len(rest_body):
+            continue
+        t_w, err = fit(rest_body, w_rings[wbi])
+        if err >= 3:
+            continue
+        b_rings = [parse(r) for r in svg_rings(bp0.get("d"))]
+        eyes = map_eyes(b_rings, t_w)
+        outside = [w_texts[i] for i in range(len(w_rings)) if i != wbi and not inside(centroid(w_rings[i]), w_rings[wbi])]
+        wp0.set("d", "".join([w_texts[wbi]] + [svg_ring(e) for e in eyes] + outside))
+        tp = next((p for p in ws.iter("{%s}path" % NS) if p.get("fill") == TONE), None)
+        if tp is not None:
+            tp.set("d", "".join(svg_ring(r) for r in tone_rings(t_w, eyes, seg, cut)))
+        changed += 1
+    if changed:
+        with open(whale_path, "wb") as f:
+            f.write(gzip.compress(ET.tostring(w_root), 9, mtime=0))
+    return changed
+
+
+def rewrite_avatar_frame(text, rest_body, rest_eyes, seg, cut):
+    layers = text.split(";")
+    op, _, body = layers[0].partition("~")
+    texts = body.split("|")
+    rings = [parse(r) for r in texts]
+    bi = body_of(rings)
+    t_w, err = fit(rest_body, rings[bi])
+    if err >= 3:
+        raise SystemExit("whale avatar frame mismatch: %g" % err)
+    eyes = [[apply(t_w, p) for p in e] for e in rest_eyes]
+    outside = [texts[i] for i in range(len(rings)) if i != bi and not inside(centroid(rings[i]), rings[bi])]
+    layers[0] = op + "~" + "|".join([texts[bi]] + [rel(e) for e in eyes] + outside)
+    tone = tone_rings(t_w, eyes, seg, cut)
+    out = [l for l in layers if not l.startswith(LAYER + "~")]
+    out.append(LAYER + "~" + "|".join(rel(r) for r in tone))
+    return ";".join(out)
+
+
+def main():
+    root = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tern")
+    marks = os.path.join(root, "marks")
+    whale_dir = os.path.join(marks, "whale")
+    blob_dir = os.path.join(marks, "blob")
+    rest_svg = ET.fromstring(gzip.open(os.path.join(whale_dir, "rest.svgz")).read())
+    rest_rings = [parse(r) for r in svg_rings(next(rest_svg.iter("{%s}path" % NS)).get("d"))]
+    rest_body = rest_rings[body_of(rest_rings)]
+    seg = belly_segment()
+    cut = belly_cut()
+    total = 0
+    for fn in sorted(os.listdir(whale_dir)):
+        if not fn.endswith(".svgz") or re.search(r"\.\d+\.svgz$", fn):
+            continue
+        blob_path = os.path.join(blob_dir, fn)
+        if not os.path.isfile(blob_path):
+            continue
+        total += rewrite_sheet(os.path.join(whale_dir, fn), blob_path, rest_body, seg, cut)
+    new_rest_svg = ET.fromstring(gzip.open(os.path.join(whale_dir, "rest.svgz")).read())
+    new_rest_rings = [parse(r) for r in svg_rings(next(new_rest_svg.iter("{%s}path" % NS)).get("d"))]
+    rbi = body_of(new_rest_rings)
+    rest_eyes = [new_rest_rings[i] for i in range(len(new_rest_rings)) if i != rbi and inside(centroid(new_rest_rings[i]), new_rest_rings[rbi])]
+    av_path = os.path.join(root, "avatars.json")
+    with open(av_path) as f:
+        avatars = json.load(f)
+    mark = avatars["marks"]["whale"]
+    mark["rest"] = rewrite_avatar_frame(mark["rest"], rest_body, rest_eyes, seg, cut)
+    mark["hero"]["frame"] = rewrite_avatar_frame(mark["hero"]["frame"], rest_body, rest_eyes, seg, cut)
+    mark["still"]["frame"] = rewrite_avatar_frame(mark["still"]["frame"], rest_body, rest_eyes, seg, cut)
+    with open(av_path, "w") as f:
+        f.write(json.dumps(avatars, indent="\t"))
+    print("whale: rewrote %d frames" % total)
+
+
+if __name__ == "__main__":
+    main()
