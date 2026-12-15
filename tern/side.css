@@ -46,7 +46,7 @@
 	background-repeat: no-repeat;
 	background-size: 1em 1em;
 	background-position: 0 0;
-	filter: drop-shadow(1000px 0 0 var(--mk-ink, transparent)) !important;
+	filter: drop-shadow(1000px 0 0 var(--mk-ink, transparent)) var(--mk-edge, drop-shadow(0 0 0 transparent)) !important;
 	opacity: 1 !important;
 	pointer-events: none;
 }

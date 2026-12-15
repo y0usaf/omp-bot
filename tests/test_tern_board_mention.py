@@ -288,8 +288,7 @@ class BoardMentionTest(unittest.TestCase):
             top = self.one(serve, card + " > .sf-card-head")
             bg = over(top["backgroundColor"], page)
             mark = self.one(serve, card + " [data-role='omp.bot.bubble.head'] > [data-role='omp.bot.mark.event/%s']" % name)
-            disc = over(mark["backgroundColor"], bg)
-            self.assertGreaterEqual(contrast(ink, disc), 2.5, what + ": the avatar sinks into its backing " + str(disc))
+            self.assertEqual(over(mark.get("backgroundColor", "rgba(0, 0, 0, 0)"), bg), bg, what + ": the avatar still sits on a disc")
             if not opened:
                 self.assertGreaterEqual(chroma(bg), 8, what + " should carry a subtle tinted bubble when folded: " + str(bg))
                 self.assertLessEqual(min(abs(hue(bg) - hue(ink)), 360 - abs(hue(bg) - hue(ink))), 20, what + " folded bubble is not " + name + "'s hue: " + str(bg))

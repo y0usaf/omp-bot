@@ -12,6 +12,8 @@ local TONE: "white" | "black" | "tint" = "white"
 local LOOKS_PATH = (tern.getenv("XDG_CONFIG_HOME") or ((tern.getenv("HOME") or "") .. "/.config")) .. "/omp-bot/looks.json"
 local LOOK_ZOOM = "200.124%"
 local LOOK_EDGE = "drop-shadow(0.75px 0 0 rgba(30, 34, 43, 0.85)) drop-shadow(-0.75px 0 0 rgba(30, 34, 43, 0.85)) drop-shadow(0 0.75px 0 rgba(30, 34, 43, 0.85)) drop-shadow(0 -0.75px 0 rgba(30, 34, 43, 0.85))"
+local EDGE_DARK = "drop-shadow(0.75px 0 0 rgba(242, 243, 245, 0.65)) drop-shadow(-0.75px 0 0 rgba(242, 243, 245, 0.65)) drop-shadow(0 0.75px 0 rgba(242, 243, 245, 0.65)) drop-shadow(0 -0.75px 0 rgba(242, 243, 245, 0.65))"
+local NO_EDGE = "drop-shadow(0 0 0 transparent)"
 local DECK = tern.fs.read(tern.plugin.dir .. "/deck.css")
 local SIDE = tern.fs.read(tern.plugin.dir .. "/side.css")
 local HOST = tern.context == "host"
@@ -231,7 +233,7 @@ local function tinted(ink: string, shaded: boolean, tone: string?): string
 		rows[#rows + 1] = num(gain - d) .. " 0 " .. num(d) .. " 0 " .. num(c - gain * 0.15)
 	end
 	rows[#rows + 1] = shaded and "0 0 0 1.667 -0.667" or "0 0 0 1 0"
-	return "filter: color-matrix(" .. table.concat(rows, " ") .. ") !important; " .. (shaded and SHADE or "")
+	return "filter: color-matrix(" .. table.concat(rows, " ") .. ") var(--mk-edge, " .. NO_EDGE .. ") !important; " .. (shaded and SHADE or "")
 end
 
 local function still(mark: any, ink: string, shaded: boolean?): string
@@ -295,6 +297,13 @@ local function ratio(a: string, b: string): number
 	return (math.max(x, y) + 0.05) / (math.min(x, y) + 0.05)
 end
 
+local function edge_of(ink: string, dark: boolean): string?
+	if ratio(ink, if dark then "#15171c" else "#f8f9fa") < 3 then
+		return if dark then EDGE_DARK else LOOK_EDGE
+	end
+	return nil
+end
+
 local function legible(hex: string, under: string, to: number): string
 	for step = 0, 20 do
 		local c = toward(hex, to, step / 20)
@@ -333,6 +342,13 @@ local function blend(a: string, b: string, t: number): string
 	return out
 end
 
+local function darken(root: string): string
+	if root:find(":root.tn-phone", 1, true) then
+		return (root:gsub(":root%.tn%-phone", ":root.tn-phone[data-theme='dark']", 1))
+	end
+	return (root:gsub(":root", ":root[data-theme='dark']", 1))
+end
+
 local function bubble(root: string, bot: Bot): string
 	local hue = tint(bot)
 	local c = hue.bubble
@@ -345,12 +361,12 @@ local function bubble(root: string, bot: Bot): string
 	local reply_ring = { blend(c[1], "#ffffff", 0.62), blend(c[2], "#2b303c", 0.56) }
 	local reply_link = { legible(hue.text[1], reply_bg[1], 0), legible(hue.text[2], reply_bg[2], 1) }
 	local name = { legible(hue.text[1], wash[1], 0), legible(hue.text[2], wash[2], 1) }
-	local disc = {
-		if ratio(c[1], "#f8f9fa") >= 3 then "transparent" else toward(c[1], 0, 0.75),
-		if ratio(c[2], "#15171c") >= 3 then "transparent" else toward(c[2], 1, 0.9),
-	}
-	return chat .. " { --carly-out: " .. pair(c) .. "; --frost-you-ink: " .. on(c) .. "; --bot-send: " .. pair(hue.primary) .. "; --bot-send-ink: " .. on(hue.primary) .. "; --bot-disc: " .. pair(disc) .. "; --bot-ring: " .. pair(ring) .. "; --bot-bubble: " .. pair(reply_bg) .. "; --bot-bubble-ring: " .. pair(reply_ring) .. "; --bot-bubble-link: " .. pair(reply_link) .. "; }\n"
-		.. root .. said .. " { --bubble-wash: " .. pair(wash) .. "; --bubble-ink: " .. pair(name) .. "; --bubble-ring: " .. pair(ring) .. "; --bubble-text: " .. pair(text) .. "; --bubble-disc: " .. pair(disc) .. "; }"
+	local edge = { edge_of(c[1], false) or "none", edge_of(c[2], true) or "none" }
+	local dark = darken(root)
+	return chat .. " { --carly-out: " .. pair(c) .. "; --frost-you-ink: " .. on(c) .. "; --bot-send: " .. pair(hue.primary) .. "; --bot-send-ink: " .. on(hue.primary) .. "; --bot-edge: " .. edge[1] .. "; --bot-ring: " .. pair(ring) .. "; --bot-bubble: " .. pair(reply_bg) .. "; --bot-bubble-ring: " .. pair(reply_ring) .. "; --bot-bubble-link: " .. pair(reply_link) .. "; }\n"
+		.. root .. said .. " { --bubble-wash: " .. pair(wash) .. "; --bubble-ink: " .. pair(name) .. "; --bubble-ring: " .. pair(ring) .. "; --bubble-text: " .. pair(text) .. "; --bubble-edge: " .. edge[1] .. "; }\n"
+		.. dark .. ".tv:has(> .tv-dock > .sf-dock > .sf-col > .sf-col[data-role='omp.bot.top/" .. bot.name .. "']) .sf-chat-reader { --bot-edge: " .. edge[2] .. "; }\n"
+		.. dark .. said .. " { --bubble-edge: " .. edge[2] .. "; }"
 end
 
 local current: { Bot } = {}
@@ -495,7 +511,9 @@ local function show_avatars(bots: { Bot })
 		for _, theme in ipairs({ "light", "dark" }) do
 			local root = theme == "dark" and ":root[data-theme='dark']:not(#bot):not(#mk) " or ":root:not(#bot):not(#mk) "
 			local ink = (look(nobody).ink :: any)[theme]
-			rules[#rules + 1] = root .. ".sf-dock .sf-col[data-role^='omp.bot.mark.live/'] { --mk-ink: " .. ink .. "; }"
+			local edge = edge_of(ink, theme == "dark") or NO_EDGE
+			rules[#rules + 1] = root .. ".sf-dock .sf-col[data-role^='omp.bot.mark.live/'] { --mk-ink: " .. ink .. "; --mk-edge: " .. edge .. "; }"
+			rules[#rules + 1] = top_sels(root, TOP_DOCK, "") .. " { --mk-edge: " .. edge .. "; }"
 			rules[#rules + 1] = top_sels(root, TOP_DOCK, "::after") .. " { " .. tinted(ink, false) .. "}"
 			rules[#rules + 1] = root .. ".sf-col[data-role^='omp.bot.mark.still/'], " .. root .. ".sf-col[data-role^='omp.bot.mark.event/'] { background-image: " .. face(nobody, theme) .. "; }"
 			rules[#rules + 1] = root .. ".sf-col[data-role^='omp.bot.mark.hero/']::before { background-image: " .. hero(nobody, theme) .. "; }"
@@ -555,7 +573,9 @@ local function show_avatars(bots: { Bot })
 				rules[#rules + 1] = own .. still_sel .. " { background-image: " .. f .. "; }"
 				rules[#rules + 1] = top_sels(own, top_dock, "::after") .. " { " .. tinted(ink, got.shaded, tone) .. "}"
 				rules[#rules + 1] = own .. hero_sel .. "::before { background-image: " .. hero(bot, theme) .. "; }"
-				rules[#rules + 1] = root .. live_sel .. " { --mk-ink: " .. ink .. "; }"
+				local edge = edge_of(ink, theme == "dark") or NO_EDGE
+				rules[#rules + 1] = root .. live_sel .. " { --mk-ink: " .. ink .. "; --mk-edge: " .. edge .. "; }"
+				rules[#rules + 1] = top_sels(root, top_dock, "") .. " { --mk-edge: " .. edge .. "; }"
 				if got.shaded or tone then
 					rules[#rules + 1] = own .. live_sel .. "::before, " .. own .. live_sel .. "::after { left: 0 !important; " .. tinted(ink, got.shaded, tone) .. "}"
 				end
@@ -772,8 +792,10 @@ local function phone_marks(shape: string, group: { Bot }, bare: boolean?): strin
 		lives[#lives + 1] = live
 		names[#names + 1] = bot.name
 		tops[#tops + 1] = top
-		rules[#rules + 1] = PHONE_MARKS .. card .. ", " .. PHONE_MARKS .. live .. " { --mk-ink: " .. ink.light .. "; }"
-		rules[#rules + 1] = PHONE_MARKS_DARK .. card .. ", " .. PHONE_MARKS_DARK .. live .. " { --mk-ink: " .. ink.dark .. "; }"
+		local edge_light = edge_of(ink.light, false) or NO_EDGE
+		local edge_dark = edge_of(ink.dark, true) or NO_EDGE
+		rules[#rules + 1] = PHONE_MARKS .. card .. ", " .. PHONE_MARKS .. live .. " { --mk-ink: " .. ink.light .. "; --mk-edge: " .. edge_light .. "; }"
+		rules[#rules + 1] = PHONE_MARKS_DARK .. card .. ", " .. PHONE_MARKS_DARK .. live .. " { --mk-ink: " .. ink.dark .. "; --mk-edge: " .. edge_dark .. "; }"
 		if manifest.tone then
 			for _, theme in ipairs({ "light", "dark" }) do
 				local root = theme == "dark" and PHONE_TONE_DARK or PHONE_TONE
@@ -846,7 +868,7 @@ local function phone_marks(shape: string, group: { Bot }, bare: boolean?): strin
 		.. PHONE_TILE
 		.. "% !important; height: "
 		.. PHONE_TILE
-		.. "% !important; margin: 0 !important; padding: 0 !important; border: 0 !important; border-radius: 0 !important; box-shadow: none !important; transform: none !important; background-color: transparent !important; background-repeat: no-repeat !important; filter: drop-shadow(1000px 0 0 var(--mk-ink, transparent)) !important; opacity: 1 !important; pointer-events: none; }"
+		.. "% !important; margin: 0 !important; padding: 0 !important; border: 0 !important; border-radius: 0 !important; box-shadow: none !important; transform: none !important; background-color: transparent !important; background-repeat: no-repeat !important; filter: drop-shadow(1000px 0 0 var(--mk-ink, transparent)) var(--mk-edge, " .. NO_EDGE .. ") !important; opacity: 1 !important; pointer-events: none; }"
 	local rest = phone_image("marks/" .. shape .. "/rest.svgz")
 	local rest_var = img(rest)
 	rules[#rules + 1] = each(PHONE_MARKS, "::before") .. " { " .. still("marks/" .. shape .. "/rest.svgz") .. " --mk-still-img: " .. rest_var .. "; }"
@@ -1014,8 +1036,10 @@ local function show_remote(bots: { Bot })
 				local ink = (got.ink :: any)[theme]
 				local tone = toned(got.shape, ink)
 				local f = face(bot, theme)
+				local edge = edge_of(ink, theme == "dark") or NO_EDGE
 				rules[#rules + 1] = root .. ".tv:has(> .tv-dock > .sf-dock > .sf-col > .sf-col[data-role='omp.bot.top/" .. bot.name .. "']) .sf-chat-reader { --bot-face: " .. f .. "; }"
 				rules[#rules + 1] = root .. card .. ", " .. root .. still_sel .. paint:format(f)
+				rules[#rules + 1] = root .. card .. ", " .. root .. live_sel .. ", " .. top_sels(root, top, "") .. " { --mk-edge: " .. edge .. "; }"
 				rules[#rules + 1] = top_sels(root, top, "::after") .. " { " .. tinted(ink, got.shaded, tone) .. "}"
 				rules[#rules + 1] = root .. hero_sel .. "::before { background-image: " .. hero(bot, theme) .. "; }"
 				if got.shaded or tone then
@@ -1174,9 +1198,11 @@ local function show_faces(cx: WindowCx?, full: (boolean | number)?)
 				rules[#rules + 1] = LOOKED .. selector .. "::before { background-image: " .. img .. "; left: 0 !important; filter: var(--omp-look-edge, none) !important; }"
 			else
 				local got = look(bot)
-				rules[#rules + 1] = ":root:not(#bot) " .. selector .. " { --mk-ink: " .. got.ink.light .. "; }"
-				rules[#rules + 1] = ":root[data-theme='dark']:not(#bot) " .. selector .. " { --mk-ink: " .. got.ink.dark .. "; }"
-				rules[#rules + 1] = LOOKED .. selector .. "::before { background-image: url(\"marks/" .. got.shape .. "/rest.svgz\"); left: -1000px !important; filter: drop-shadow(1000px 0 0 var(--mk-ink, transparent)) !important; }"
+				local edge_light = edge_of(got.ink.light, false) or NO_EDGE
+				local edge_dark = edge_of(got.ink.dark, true) or NO_EDGE
+				rules[#rules + 1] = ":root:not(#bot) " .. selector .. " { --mk-ink: " .. got.ink.light .. "; --mk-edge: " .. edge_light .. "; }"
+				rules[#rules + 1] = ":root[data-theme='dark']:not(#bot) " .. selector .. " { --mk-ink: " .. got.ink.dark .. "; --mk-edge: " .. edge_dark .. "; }"
+				rules[#rules + 1] = LOOKED .. selector .. "::before { background-image: url(\"marks/" .. got.shape .. "/rest.svgz\"); left: -1000px !important; filter: drop-shadow(1000px 0 0 var(--mk-ink, transparent)) var(--mk-edge, " .. NO_EDGE .. ") !important; }"
 				local tone = toned(got.shape, got.ink.light)
 				if got.shaded or tone then
 					rules[#rules + 1] = ":root:not(#bot):not(#mk):not(#mk3):not(#mk4) " .. selector .. "::before { left: 0 !important; " .. tinted(got.ink.light, got.shaded, tone) .. "}"

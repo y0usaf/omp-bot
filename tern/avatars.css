@@ -31,7 +31,7 @@
 	border: 0 !important;
 	outline: none !important;
 	box-shadow: none !important;
-	filter: drop-shadow(1000px 0 0 var(--mk-ink, transparent)) !important;
+	filter: drop-shadow(1000px 0 0 var(--mk-ink, transparent)) var(--mk-edge, drop-shadow(0 0 0 transparent)) !important;
 	opacity: 1;
 	pointer-events: none;
 	transform: none !important;
