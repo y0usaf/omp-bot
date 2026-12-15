@@ -154,6 +154,12 @@ class BoardExtensionTests(unittest.TestCase):
         self.assertEqual(self.run_scenario("restored_safeguard"), {"main": 1, "status": None})
         self.assertEqual(self.alerts(), [])
 
+    def test_multiple_self_notes_coalesce_without_absorbing_user_wakes(self):
+        self.assertEqual(
+            self.run_scenario("wakeCoalesce"),
+            {"firstSelf": 1, "firstUser": 0, "firstCount": 3, "hasAll": True, "finalSelf": 1, "finalUser": 1, "userText": "direct user"},
+        )
+
     def test_scheduled_wake_goes_as_user_message(self):
         env = self.h.env()
         env.update(

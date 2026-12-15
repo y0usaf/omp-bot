@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
@@ -6,7 +7,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { jsx, type UiNode } from "@oh-my-pi/pi-tui";
 import { foldBubble } from "./bubble.ts";
-import { BOARD_HALT, ROSTER, STATE } from "./paths";
+import { BOARD_HALT, ROOT, ROSTER, STATE } from "./paths";
 
 const ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const STUB = '<board-mention from="board">';
@@ -474,12 +475,28 @@ function pause(cause: Halt["cause"], seqs = unacked) {
 	retryAt = retryMs = 0;
 	resumeTimer = undefined;
 	persist(halt);
-	if (cause === "overflow" && process.env.OMP_BOT_NAME) {
+	const botName = process.env.OMP_BOT_NAME;
+	if (cause === "overflow" && botName) {
 		try {
-			const marker = join(STATE, "bots", process.env.OMP_BOT_NAME, "restart");
+			const marker = join(STATE, "bots", botName, "restart");
 			mkdirSync(dirname(marker), { recursive: true });
 			writeFileSync(marker, "");
 		} catch {}
+	}
+	if (botName) {
+		const botDir = join(STATE, "bots", botName);
+		const helper = join(ROOT, "bin", "omp-bot-helper");
+		if (existsSync(helper) && (existsSync(join(botDir, "helper-jobs")) || existsSync(join(botDir, "worktrees")))) {
+			try {
+				const env = { ...process.env, OMP_BOT_STATE: STATE };
+				const child = spawn(
+					"sh",
+					["-c", '"$1" "$2" --bot "$3" reap >/dev/null 2>&1; "$1" "$2" --bot "$3" prune >/dev/null 2>&1', "_", process.execPath, helper, botName],
+					{ detached: true, stdio: "ignore", env },
+				);
+				child.unref();
+			} catch {}
+		}
 	}
 	visible(`${describe(halt)} After resolution: /board-resume reviewed`);
 	return report();

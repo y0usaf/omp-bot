@@ -177,6 +177,30 @@ const scenarios = {
 		ctx.timers[1]();
 		return { main: main.sent.length, status: mainCtx.status, notes: note.sent.length, held: existsSync(held) };
 	},
+	async wakeCoalesce() {
+		const { default: wake } = await import(join(ROOT, "omp/wake.ts"));
+		const dir = join(process.env.OMP_BOT_STATE, "bots", process.env.OMP_BOT_NAME, "wake");
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "01-a.json"), JSON.stringify({ id: "a", text: "job one", hop: 1 }));
+		writeFileSync(join(dir, "02-u.json"), JSON.stringify({ id: "u", text: "direct user", hop: 1, user: true }));
+		writeFileSync(join(dir, "03-b.json"), JSON.stringify({ id: "b", text: "job two", hop: 2 }));
+		writeFileSync(join(dir, "04-c.json"), JSON.stringify({ id: "c", text: "job three", hop: 1 }));
+		const note = api();
+		const ctx = context("main");
+		wake(note);
+		await note.handlers.session_start({}, ctx);
+		ctx.timers[0]();
+		ctx.timers[1]();
+		await settle();
+		const firstSelf = note.sent.length;
+		const firstUser = note.user.length;
+		const firstText = String(note.sent[0]?.details?.text ?? "");
+		const firstCount = Number(note.sent[0]?.details?.count ?? 0);
+		await note.handlers.agent_end(ended("stop"), ctx);
+		ctx.timers[1]();
+		await settle();
+		return { firstSelf, firstUser, firstCount, hasAll: firstText.includes("job one") && firstText.includes("job two") && firstText.includes("job three"), finalSelf: note.sent.length, finalUser: note.user.length, userText: note.user[0] ?? "" };
+	},
 	async wakeDelivery() {
 		const { default: wake } = await import(join(ROOT, "omp/wake.ts"));
 		const dir = join(process.env.OMP_BOT_STATE, "bots", process.env.OMP_BOT_NAME, "wake");

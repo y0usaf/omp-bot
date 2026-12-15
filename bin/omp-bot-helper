@@ -31,6 +31,47 @@ type JobState =
 	| "killed"
 	| "lost";
 
+interface UsageSummary {
+	turns: number;
+	input: number;
+	output: number;
+	cache_read: number;
+	cache_write: number;
+	total_tokens: number;
+	cost_usd: number;
+	models: string[];
+}
+
+interface CheckReceipt {
+	cmd: string;
+	exit_code: number;
+	rounds: number;
+	artifact?: string;
+}
+
+interface WorkerReceipt {
+	name: string;
+	swarm?: string;
+	run_id: string;
+	state: JobState;
+	rc: string;
+	started_at: string;
+	finished_at: string;
+	cwd: string;
+	repo?: string;
+	worktree?: string;
+	worktree_cleaned?: boolean;
+	base_sha?: string;
+	head_sha?: string;
+	dirty?: boolean;
+	touched?: string[];
+	diff_stat?: string;
+	check?: CheckReceipt;
+	usage: UsageSummary;
+	out: string;
+	summary?: string;
+}
+
 interface JobSpec {
 	name: string;
 	run_id: string;
@@ -38,6 +79,9 @@ interface JobSpec {
 	cwd: string;
 	worktree: string;
 	repo: string;
+	base_sha?: string;
+	swarm?: string;
+	swarm_size?: number;
 	read_only: boolean;
 	check: string;
 	check_rounds: number;
@@ -55,12 +99,17 @@ interface JobStatus {
 	cwd: string;
 	worktree: string;
 	repo: string;
+	base_sha?: string;
+	swarm?: string;
+	swarm_size?: number;
 	read_only: boolean;
 	check_rounds: number;
 	child_pid: string;
 	rc: string;
 	summary: string;
 	task: string;
+	usage?: UsageSummary;
+	receipt?: string;
 	last_event_at?: string;
 	last_event?: string;
 	legacy?: boolean;
@@ -72,7 +121,7 @@ const fail = (text: string): never => {
 };
 
 const usage =
-	"usage: omp-bot-helper [--bot NAME] start [FLAGS] NAME [TASK] | list [--json] | tail NAME | kill NAME | clean NAME [--force] | prune | reap";
+	"usage: omp-bot-helper [--bot NAME] start [FLAGS] NAME [TASK] | list [--json] | tail NAME | kill NAME | clean (NAME|--swarm ID) [--force] | prune | reap";
 
 const rawArgs = process.argv.slice(2);
 let cliBot = "";
@@ -97,7 +146,53 @@ if (!/^[A-Za-z0-9._-]+$/.test(bot) || bot.startsWith(".")) fail(`bad bot name "$
 const STATE = resolve(RAW_STATE);
 const dir = join(STATE, "bots", bot);
 const home = join(dir, "helper-jobs");
+const swarmsDir = join(dir, "swarms");
+const boardHaltPath = join(dir, "board-halt.json");
 const [cmd, ...cmdArgs] = restArgs;
+
+const emptyUsage = (): UsageSummary => ({
+	turns: 0,
+	input: 0,
+	output: 0,
+	cache_read: 0,
+	cache_write: 0,
+	total_tokens: 0,
+	cost_usd: 0,
+	models: [],
+});
+
+const addAssistantUsage = (acc: UsageSummary, msg: unknown): boolean => {
+	if (!msg || typeof msg !== "object") return false;
+	const m = msg as Record<string, unknown>;
+	if (m.role !== "assistant") return false;
+	const u = m.usage as Record<string, unknown> | undefined;
+	if (!u || typeof u !== "object") return false;
+	const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+	const input = num(u.input);
+	const output = num(u.output);
+	const cacheRead = num(u.cacheRead);
+	const cacheWrite = num(u.cacheWrite);
+	const total = num(u.totalTokens) || input + output + cacheRead + cacheWrite;
+	const costObj = u.cost as Record<string, unknown> | undefined;
+	const cost =
+		costObj && typeof costObj === "object"
+			? num(costObj.total) || num(costObj.input) + num(costObj.output) + num(costObj.cacheRead) + num(costObj.cacheWrite)
+			: 0;
+	acc.turns += 1;
+	acc.input += input;
+	acc.output += output;
+	acc.cache_read += cacheRead;
+	acc.cache_write += cacheWrite;
+	acc.total_tokens += total;
+	acc.cost_usd = Number((acc.cost_usd + cost).toFixed(9));
+	const provider = typeof m.provider === "string" ? m.provider : "";
+	const model = typeof m.model === "string" ? m.model : "";
+	const tag = provider && model ? `${provider}/${model}` : model || provider;
+	if (tag && !acc.models.includes(tag)) acc.models.push(tag);
+	return true;
+};
+
+const formatCost = (usd: number) => `$${usd.toFixed(6).replace(/0+$/, "").replace(/\.$/, "")}`;
 
 const at = (n: string) => {
 	if (!/^[A-Za-z0-9._-]+$/.test(n) || n.startsWith(".")) fail(`bad helper name "${n}"`);
@@ -230,9 +325,153 @@ const stateLabel = (h: string) => {
 
 const tailText = (text: string, max: number) => (text.length > max ? `…${text.slice(-max)}` : text);
 
+const writeReceipt = (h: string, st: JobStatus, checkInfo?: CheckReceipt): WorkerReceipt => {
+	const receiptPath = join(h, "receipt.json");
+	const job = readJson<JobSpec>(join(h, "job.json"));
+	const baseSha = st.base_sha || job?.base_sha || "";
+	let headSha = "";
+	let dirty = false;
+	let touched: string[] = [];
+	let diffStat = "";
+	const gitDir = st.worktree && existsSync(st.worktree) ? st.worktree : st.cwd && existsSync(st.cwd) ? st.cwd : "";
+	if (gitDir && git(gitDir, ["rev-parse", "--git-dir"]).status === 0) {
+		const hr = git(gitDir, ["rev-parse", "HEAD"]);
+		if (hr.status === 0) headSha = (hr.stdout || "").trim();
+		const sr = git(gitDir, ["status", "--porcelain"]);
+		const dirtyFiles: string[] = [];
+		if (sr.status === 0) {
+			for (const line of (sr.stdout || "").split("\n")) {
+				if (!line.trim()) continue;
+				dirty = true;
+				const file = line.slice(3).trim();
+				if (file) dirtyFiles.push(file);
+			}
+		}
+		const files = new Set<string>(dirtyFiles);
+		if (baseSha) {
+			const dr = git(gitDir, ["diff", "--name-only", baseSha]);
+			if (dr.status === 0) {
+				for (const line of (dr.stdout || "").split("\n")) {
+					if (line.trim()) files.add(line.trim());
+				}
+			}
+			const statRes = git(gitDir, ["diff", "--shortstat", baseSha]);
+			if (statRes.status === 0) diffStat = (statRes.stdout || "").trim();
+		}
+		touched = Array.from(files).sort().slice(0, 100);
+	}
+	const receipt: WorkerReceipt = {
+		name: st.name,
+		...(st.swarm ? { swarm: st.swarm } : {}),
+		run_id: st.run_id,
+		state: st.state,
+		rc: st.rc,
+		started_at: st.started_at,
+		finished_at: st.finished_at,
+		cwd: st.cwd,
+		...(st.repo ? { repo: st.repo } : {}),
+		...(st.worktree ? { worktree: st.worktree } : {}),
+		...(baseSha ? { base_sha: baseSha } : {}),
+		...(headSha ? { head_sha: headSha } : {}),
+		...(gitDir ? { dirty } : {}),
+		...(touched.length ? { touched } : {}),
+		...(diffStat ? { diff_stat: diffStat } : {}),
+		...(checkInfo ? { check: checkInfo } : {}),
+		usage: st.usage || emptyUsage(),
+		out: join(h, "out"),
+		...(st.summary ? { summary: st.summary } : {}),
+	};
+	writeAtomic(receiptPath, `${JSON.stringify(receipt, null, 2)}\n`);
+	if (st.receipt !== receiptPath) writeStatus(h, { ...st, receipt: receiptPath });
+	return receipt;
+};
+
+const emitSwarmWake = (swarm: string) => {
+	const members: { name: string; h: string; st: JobStatus }[] = [];
+	for (const n of jobs()) {
+		const h = join(home, n);
+		const st = readStatus(h);
+		if (st?.swarm === swarm) members.push({ name: n, h, st });
+	}
+	if (!members.length) return;
+	const expected = Math.max(0, ...members.map(m => m.st.swarm_size || 0));
+	if (expected > 0 && members.length < expected) return;
+	for (const m of members) {
+		if (!isTerminal(m.st.state)) return;
+	}
+	mkdirSync(swarmsDir, { recursive: true });
+	const wokenPath = join(swarmsDir, `${swarm}.woken`);
+	try {
+		writeFileSync(wokenPath, `${new Date().toISOString()}\n`, { flag: "wx" });
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException)?.code === "EEXIST") return;
+		throw err;
+	}
+	let totalCost = 0;
+	let totalTokens = 0;
+	const counts: Record<string, number> = {};
+	const workers: Record<string, unknown>[] = [];
+	const lines: string[] = [];
+	for (const m of members) {
+		const r = readJson<WorkerReceipt>(join(m.h, "receipt.json")) || writeReceipt(m.h, m.st);
+		counts[r.state] = (counts[r.state] || 0) + 1;
+		totalCost = Number((totalCost + (r.usage?.cost_usd || 0)).toFixed(9));
+		totalTokens += r.usage?.total_tokens || 0;
+		const sha = r.base_sha && r.head_sha ? `${r.base_sha.slice(0, 7)}..${r.head_sha.slice(0, 7)}` : "";
+		const files = r.touched?.length ? `${r.touched.length}f` : "0f";
+		const checkTag = r.check ? ` check=${r.check.exit_code}` : "";
+		const costTag = `${formatCost(r.usage?.cost_usd || 0)} (${r.usage?.total_tokens || 0}tok)`;
+		lines.push(`- ${r.name}: ${r.state}${checkTag} | ${costTag}${sha ? ` | ${sha} ${files}` : ""}${r.dirty ? " dirty" : ""} | ${join(m.h, "receipt.json")}`);
+		workers.push({
+			name: r.name,
+			state: r.state,
+			rc: r.rc,
+			base_sha: r.base_sha || "",
+			head_sha: r.head_sha || "",
+			dirty: Boolean(r.dirty),
+			touched: r.touched || [],
+			usage: r.usage,
+			receipt: join(m.h, "receipt.json"),
+			worktree: r.worktree || "",
+		});
+	}
+	const rollupPath = join(swarmsDir, `${swarm}.json`);
+	writeAtomic(
+		rollupPath,
+		`${JSON.stringify(
+			{
+				swarm,
+				finished_at: new Date().toISOString(),
+				count: members.length,
+				counts,
+				total_tokens: totalTokens,
+				total_cost_usd: totalCost,
+				workers,
+			},
+			null,
+			2,
+		)}\n`,
+	);
+	const summaryCounts = Object.entries(counts)
+		.map(([k, v]) => `${k}=${v}`)
+		.join(" ");
+	const body = [
+		`Swarm ${swarm} finished (${members.length} workers: ${summaryCounts}; ${formatCost(totalCost)}, ${totalTokens} tok).`,
+		`Rollup: ${rollupPath}`,
+		"",
+		...lines,
+	].join("\n");
+	note(dir, body);
+};
+
 function report(h: string) {
 	const n = h.slice(home.length + 1);
 	const st = readStatus(h);
+	const receipt = st ? readJson<WorkerReceipt>(join(h, "receipt.json")) || writeReceipt(h, st) : undefined;
+	if (st?.swarm) {
+		emitSwarmWake(st.swarm);
+		return;
+	}
 	const out = read(join(h, "out"));
 	const log = read(join(h, "log"));
 	const err = read(join(h, "err"));
@@ -240,6 +479,14 @@ function report(h: string) {
 	const tail = out ? tailText(out, 6000) : fallback || "(no output)";
 	const meta: string[] = [];
 	if (st?.worktree) meta.push(`Worktree: ${st.worktree}`);
+	if (receipt) {
+		meta.push(`Receipt: ${join(h, "receipt.json")}`);
+		const u = receipt.usage;
+		meta.push(`Usage: ${formatCost(u.cost_usd)} (${u.total_tokens} tok, ${u.turns} turns${u.models.length ? `, ${u.models.join(",")}` : ""})`);
+		if (receipt.base_sha && receipt.head_sha) {
+			meta.push(`Git: ${receipt.base_sha.slice(0, 7)}..${receipt.head_sha.slice(0, 7)}${receipt.touched?.length ? ` (${receipt.touched.length} files)` : ""}${receipt.dirty ? " [dirty]" : ""}`);
+		}
+	}
 	if (st?.summary) meta.push(`Summary: ${st.summary}`);
 	const header = `Helper ${n} ${stateLabel(h)}. Task: ${read(join(h, "task")).slice(0, 300)}`;
 	const body = meta.length ? `${header}\n${meta.join("\n")}\n\n${tail}\n\nFull output: ${join(h, "out")}` : `${header}\n\n${tail}\n\nFull output: ${join(h, "out")}`;
@@ -278,10 +525,15 @@ const childCleanEnv = (): Record<string, string | undefined> => {
 };
 
 if (cmd === "start") {
+	if (existsSync(boardHaltPath)) {
+		fail("board-halt.json is active; refusing to start new helper (list/tail/kill/clean/prune/reap remain available)");
+	}
 	let name = "";
 	let cwdArg = "";
 	let worktreeRepo = "";
 	let worktreeRef = "";
+	let swarm = "";
+	let swarmSize = 0;
 	let force = false;
 	let readOnly = false;
 	let checkCmd = "";
@@ -296,6 +548,8 @@ if (cmd === "start") {
 		"--cwd",
 		"--worktree",
 		"--ref",
+		"--swarm",
+		"--swarm-size",
 		"--check",
 		"--check-rounds",
 		"--check-timeout",
@@ -328,6 +582,10 @@ if (cmd === "start") {
 				if (flag === "--cwd") cwdArg = val;
 				else if (flag === "--worktree") worktreeRepo = val;
 				else if (flag === "--ref") worktreeRef = val;
+				else if (flag === "--swarm") {
+					if (!/^[A-Za-z0-9._-]+$/.test(val) || val.startsWith(".")) fail(`bad swarm id "${val}"`);
+					swarm = val;
+				} else if (flag === "--swarm-size") swarmSize = parseIntClamped(val, "--swarm-size", 1, 1000);
 				else if (flag === "--check") checkCmd = val;
 				else if (flag === "--check-rounds") checkRoundsExplicit = parseIntClamped(val, "--check-rounds", 0, 5);
 				else if (flag === "--check-timeout") checkTimeout = parseIntClamped(val, "--check-timeout", 10, 3600);
@@ -350,6 +608,7 @@ if (cmd === "start") {
 	if (live(h) || liveChild(h)) fail(`${name} is already running`);
 	if (cwdArg && worktreeRepo) fail("--cwd and --worktree are mutually exclusive");
 	if (worktreeRef && !worktreeRepo) fail("--ref requires --worktree");
+	if (swarmSize > 0 && !swarm) fail("--swarm-size requires --swarm");
 
 	const checkRounds = checkRoundsExplicit !== undefined ? checkRoundsExplicit : 2;
 	if (readOnly && ((checkRoundsExplicit !== undefined && checkRoundsExplicit > 0) || (Boolean(checkCmd) && checkRounds > 0))) {
@@ -413,12 +672,20 @@ if (cmd === "start") {
 		}
 	}
 
+	let baseSha = "";
+	if (existsSync(cwd)) {
+		const br = git(cwd, ["rev-parse", "HEAD"]);
+		if (br.status === 0) baseSha = (br.stdout || "").trim();
+	}
+	if (swarm) rmSync(join(swarmsDir, `${swarm}.woken`), { force: true });
+
 	const runId = randomBytes(8).toString("hex");
 	mkdirSync(h, { recursive: true });
 	writeAtomic(join(h, "pid"), "");
 	for (const f of ["rc", "out", "err", "log"]) writeFileSync(join(h, f), "");
 	rmSync(join(h, "check-last.txt"), { force: true });
 	rmSync(join(h, "check.out"), { force: true });
+	rmSync(join(h, "receipt.json"), { force: true });
 	writeFileSync(join(h, "task"), task);
 	writeFileSync(join(h, "cwd"), cwd);
 
@@ -443,6 +710,9 @@ if (cmd === "start") {
 		cwd,
 		worktree,
 		repo,
+		...(baseSha ? { base_sha: baseSha } : {}),
+		...(swarm ? { swarm } : {}),
+		...(swarmSize > 0 ? { swarm_size: swarmSize } : {}),
 		read_only: readOnly,
 		check: checkCmd.trim(),
 		check_rounds: checkRounds,
@@ -461,6 +731,9 @@ if (cmd === "start") {
 		cwd,
 		worktree,
 		repo,
+		...(baseSha ? { base_sha: baseSha } : {}),
+		...(swarm ? { swarm } : {}),
+		...(swarmSize > 0 ? { swarm_size: swarmSize } : {}),
 		read_only: readOnly,
 		check_rounds: 0,
 		child_pid: "",
@@ -509,6 +782,8 @@ if (cmd === "start") {
 	let activeChildPgid = 0;
 	let signalEscalationTimer: ReturnType<typeof setTimeout> | null = null;
 	let finalized = false;
+	const totalUsage = emptyUsage();
+	let lastCheckReceipt: CheckReceipt | undefined;
 
 	const onStopSignal = () => {
 		if (stopping) return;
@@ -538,9 +813,11 @@ if (cmd === "start") {
 			state: finalState,
 			rc: rcVal,
 			child_pid: "",
+			usage: totalUsage,
 			finished_at: new Date().toISOString(),
 		});
 		writeFileSync(join(h, "rc"), rcVal);
+		writeReceipt(h, st, lastCheckReceipt);
 		report(h);
 	};
 
@@ -728,6 +1005,7 @@ if (cmd === "start") {
 			let lineBytes = 0;
 			let discardingLine = false;
 			let sawJson = false;
+			let passUsageTurns = 0;
 			let lastEvent = "";
 			let lastStatusFlush = 0;
 			let latestAssistantText = "";
@@ -787,6 +1065,7 @@ if (cmd === "start") {
 							} else if (t === "message_end") {
 								const m = obj.message as Record<string, unknown> | undefined;
 								if (m && m.role === "assistant") {
+									if (addAssistantUsage(totalUsage, m)) passUsageTurns += 1;
 									const txt = extractAssistantText(m);
 									if (txt) flushAssistantOut(txt);
 									const sr = typeof m.stopReason === "string" ? m.stopReason : "";
@@ -797,6 +1076,11 @@ if (cmd === "start") {
 								noteEvent("turn end", true, false);
 							} else if (t === "agent_end") {
 								const msgs = Array.isArray(obj.messages) ? obj.messages : [];
+								if (passUsageTurns === 0) {
+									for (const msg of msgs) {
+										if (addAssistantUsage(totalUsage, msg)) passUsageTurns += 1;
+									}
+								}
 								for (let i = msgs.length - 1; i >= 0; i--) {
 									const txt = extractAssistantText(msgs[i]);
 									if (txt) {
@@ -1035,10 +1319,15 @@ if (cmd === "start") {
 					checkFile,
 					`command: ${job.check}\nexit_code: 0\n\n${tailText(checkOutput, 40000)}\n`,
 				);
+				lastCheckReceipt = { cmd: job.check, exit_code: 0, rounds: st.check_rounds, artifact: checkFile };
 				return { status: "passed", checkFile };
 			}
-			if ((res.timedOut && cappedByMaxTime) || remainingMs() <= 0) return { status: "timeout" };
+			if ((res.timedOut && cappedByMaxTime) || remainingMs() <= 0) {
+				lastCheckReceipt = { cmd: job.check, exit_code: 124, rounds: st.check_rounds, artifact: checkOutPath };
+				return { status: "timeout" };
+			}
 			const reason = res.timedOut ? `timed out after ${job.check_timeout}s` : `exit code ${res.code}`;
+			lastCheckReceipt = { cmd: job.check, exit_code: res.timedOut ? 124 : res.code, rounds: st.check_rounds, artifact: checkOutPath };
 			if (st.check_rounds >= job.check_rounds) {
 				const summary = `Check failed (${reason}): ${job.check}`;
 				appendFileSync(join(h, "out"), `\n=== ${summary} ===\n${tailText(checkOutput, 4000) || "(no output)"}\n`);
@@ -1272,36 +1561,68 @@ if (cmd === "start") {
 	console.log(`Stopped ${name}; a note with its partial output follows.`);
 } else if (cmd === "clean") {
 	let name = "";
+	let swarm = "";
 	let force = false;
-	for (const a of cmdArgs) {
+	for (let i = 0; i < cmdArgs.length; i++) {
+		const a = cmdArgs[i];
 		if (a === "--force") force = true;
+		else if (a === "--swarm") {
+			if (i + 1 >= cmdArgs.length) fail("--swarm requires a value");
+			swarm = cmdArgs[++i];
+		} else if (a.startsWith("--swarm=")) swarm = a.slice(8);
 		else if (a.startsWith("-")) fail(`unknown option "${a}"`);
 		else if (!name) name = a;
 		else fail(usage);
 	}
-	if (!name) fail(usage);
-	const h = at(name);
-	if (!existsSync(h)) fail(`${name} does not exist`);
-	if (live(h) || liveChild(h)) fail(`${name} is still running`);
-	const st = readStatus(h);
-	if (!st || !st.worktree) {
-		console.log(`Nothing to clean for ${name} (no worktree recorded).`);
-		process.exit(0);
-	}
-	if (!st.repo || !existsSync(st.repo)) fail(`cannot clean worktree ${st.worktree}: repo "${st.repo}" not found`);
-	if (pathExists(st.worktree)) {
-		const rm = git(st.repo, ["worktree", "remove", ...(force ? ["--force"] : []), "--", st.worktree]);
-		if (rm.status !== 0) {
-			if (force && lstatSync(st.worktree).isSymbolicLink()) {
-				rmSync(st.worktree, { recursive: true, force: true });
-			} else {
-				fail(`git worktree remove failed: ${(rm.stderr || rm.stdout || "").trim()}`);
+	if ((name && swarm) || (!name && !swarm)) fail(usage);
+	const cleanOne = (targetName: string, strict: boolean) => {
+		const h = at(targetName);
+		if (!existsSync(h)) {
+			if (strict) fail(`${targetName} does not exist`);
+			return;
+		}
+		if (live(h) || liveChild(h)) {
+			if (strict) fail(`${targetName} is still running`);
+			console.log(`skip ${targetName}: still running`);
+			return;
+		}
+		const st = readStatus(h);
+		if (!st || !st.worktree) {
+			if (strict) console.log(`Nothing to clean for ${targetName} (no worktree recorded).`);
+			return;
+		}
+		if (!st.repo || !existsSync(st.repo)) {
+			if (strict) fail(`cannot clean worktree ${st.worktree}: repo "${st.repo}" not found`);
+			console.log(`skip ${targetName}: repo "${st.repo}" not found`);
+			return;
+		}
+		if (pathExists(st.worktree)) {
+			const rm = git(st.repo, ["worktree", "remove", ...(force ? ["--force"] : []), "--", st.worktree]);
+			if (rm.status !== 0) {
+				if (force && lstatSync(st.worktree).isSymbolicLink()) {
+					rmSync(st.worktree, { recursive: true, force: true });
+				} else {
+					if (strict) fail(`git worktree remove failed: ${(rm.stderr || rm.stdout || "").trim()}`);
+					console.log(`skip ${targetName}: git worktree remove failed: ${(rm.stderr || rm.stdout || "").trim()}`);
+					return;
+				}
 			}
 		}
+		git(st.repo, ["worktree", "prune"]);
+		writeStatus(h, { ...st, worktree: "" });
+		const receiptPath = join(h, "receipt.json");
+		const prevReceipt = readJson<WorkerReceipt>(receiptPath);
+		if (prevReceipt) writeAtomic(receiptPath, `${JSON.stringify({ ...prevReceipt, worktree: "", worktree_cleaned: true }, null, 2)}\n`);
+		console.log(`Cleaned worktree for ${targetName}.`);
+	};
+	if (swarm) {
+		if (!/^[A-Za-z0-9._-]+$/.test(swarm) || swarm.startsWith(".")) fail(`bad swarm id "${swarm}"`);
+		const targets = jobs().filter(n => readStatus(join(home, n))?.swarm === swarm);
+		if (!targets.length) console.log(`No helpers found for swarm ${swarm}.`);
+		for (const target of targets) cleanOne(target, false);
+	} else {
+		cleanOne(name, true);
 	}
-	git(st.repo, ["worktree", "prune"]);
-	writeStatus(h, { ...st, worktree: "" });
-	console.log(`Cleaned worktree for ${name}.`);
 } else if (cmd === "prune") {
 	if (cmdArgs.length > 0) fail(usage);
 	const safeReal = (p: string) => {
@@ -1443,7 +1764,10 @@ if (cmd === "start") {
 			skipped += 1;
 			continue;
 		}
-		const mergedRes = git(realWt, ["merge-base", "--is-ancestor", "HEAD", baseRef]);
+		const headRes = git(realWt, ["rev-parse", "HEAD"]);
+		const headSha = headRes.status === 0 ? (headRes.stdout || "").trim() : "";
+		const unmodifiedAtBase = Boolean(headSha && tracked.length > 0 && tracked.every(rec => rec.st.base_sha && rec.st.base_sha === headSha));
+		const mergedRes = unmodifiedAtBase ? { status: 0 } : git(realWt, ["merge-base", "--is-ancestor", "HEAD", baseRef]);
 		if (mergedRes.status !== 0) {
 			console.log(`skip ${wt}: HEAD not merged into ${baseRef}`);
 			skipped += 1;
@@ -1460,6 +1784,9 @@ if (cmd === "start") {
 		clearTracked(wt);
 		for (const rec of tracked) {
 			if (rec.st.worktree) writeStatus(rec.h, { ...rec.st, worktree: "" });
+			const rp = join(rec.h, "receipt.json");
+			const pr = readJson<WorkerReceipt>(rp);
+			if (pr) writeAtomic(rp, `${JSON.stringify({ ...pr, worktree: "", worktree_cleaned: true }, null, 2)}\n`);
 		}
 		console.log(`pruned ${wt}`);
 		pruned += 1;

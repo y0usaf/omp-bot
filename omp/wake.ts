@@ -61,6 +61,13 @@ export default function wake(pi) {
 		}) as UiNode;
 	});
 
+	const hold = (entry) => {
+		const tmp = `${held}.${randomBytes(4).toString("hex")}`;
+		writeFileSync(tmp, JSON.stringify(entry));
+		renameSync(tmp, held);
+		return entry;
+	};
+
 	const next = () => {
 		if (existsSync(held)) return readJson(held);
 		const waiting = [];
@@ -68,18 +75,36 @@ export default function wake(pi) {
 			for (const file of readdirSync(queue)) if (file.endsWith(".json")) waiting.push(file);
 		} catch {}
 		waiting.sort();
+		const batch = [];
 		for (const file of waiting) {
 			const path = join(queue, file);
 			const sent = readJson(path);
-			if (sent && typeof sent.text === "string") {
-				const note = { id: sent.id, text: sent.text, hop: Number(sent.hop) || 1, user: sent.user === true };
-				writeFileSync(held, JSON.stringify(note));
+			if (!sent || typeof sent.text !== "string") {
 				rmSync(path, { force: true });
-				return note;
+				continue;
 			}
-			rmSync(path, { force: true });
+			if (sent.user === true) {
+				if (batch.length) continue;
+				const entry = hold({ id: sent.id, text: sent.text, hop: Number(sent.hop) || 1, user: true });
+				rmSync(path, { force: true });
+				return entry;
+			}
+			batch.push({ path, id: sent.id, text: sent.text, hop: Number(sent.hop) || 1 });
 		}
-		return undefined;
+		if (!batch.length) return undefined;
+		const merged = hold(
+			batch.length === 1
+				? { id: batch[0].id, text: batch[0].text, hop: batch[0].hop, user: false }
+				: {
+						id: batch[batch.length - 1].id,
+						text: batch.map(item => item.text).join("\n\n---\n\n"),
+						hop: Math.max(...batch.map(item => item.hop)),
+						user: false,
+						count: batch.length,
+					},
+		);
+		for (const item of batch) rmSync(item.path, { force: true });
+		return merged;
 	};
 
 	const words = entry =>
@@ -128,7 +153,7 @@ export default function wake(pi) {
 			: {
 					systemPrompt: [
 						...event.systemPrompt,
-						`You are the bot ${name}. To ask another bot on the team (${team(name).join(", ") || "nobody else yet"}), use board_post with \`to\` naming them: it wakes them, and their answer arrives as a new turn of yours, so end this one instead of waiting. Use the \`task\` tool for parallel or multi-step delegation (swarms); reserve \`${HELPER} start NAME <task>\` (also \`list\`, \`tail NAME\`, \`kill NAME\`) strictly for long-running background jobs that must survive your own restart (its result arrives as a note to yourself, so end your turn instead of waiting).`,
+						`You are the bot ${name}. To ask another bot on the team (${team(name).join(", ") || "nobody else yet"}), use board_post with \`to\` naming them: it wakes them, and their answer arrives as a new turn of yours, so end this one instead of waiting. Use the \`task\` tool for parallel or multi-step delegation (swarms); reserve \`${HELPER} start [--swarm ID [--swarm-size N]] NAME <task>\` (also \`list\`, \`tail NAME\`, \`kill NAME\`, \`clean NAME|--swarm ID\`, \`prune\`, \`reap\`) strictly for long-running background jobs that must survive your own restart (its result arrives as a note to yourself, so end your turn instead of waiting).`,
 						...ownPrompt(dir),
 					],
 				},
