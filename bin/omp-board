@@ -171,16 +171,8 @@ def cmd_wake_ack(args):
 
 def cmd_wake(args):
     if not args.seq and args.through is None:
-        payload = {"op": "wake", "action": "pull"}
-        if args.limit is not None:
-            payload["limit"] = args.limit
-        return request(payload)
-    payload = {"op": "wake", "action": "ack"}
-    if args.seq:
-        payload["seqs"] = args.seq
-    if args.through is not None:
-        payload["through"] = args.through
-    return request(payload)
+        return cmd_wake_pull(args)
+    return cmd_wake_ack(args)
 
 
 def build_parser():

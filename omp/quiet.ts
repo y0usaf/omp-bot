@@ -16,17 +16,8 @@ export function brief(text) {
 	return `${line.slice(0, ASK - 1).trimEnd()}…`;
 }
 
-function clip(text, width) {
-	if (width <= 1 || text.length <= width) return text;
-	return `${text.slice(0, Math.max(0, width - 1))}${"…"}`;
-}
-
 function headOf(details) {
 	return [{ t: brief(details?.ask) || "helper", s: "muted" }, { t: ` · ${HEAD}`, s: "dim" }];
-}
-
-function headText(details) {
-	return `${brief(details?.ask) || "helper"} · ${HEAD}`;
 }
 
 function renderQuietDone(message, expanded) {

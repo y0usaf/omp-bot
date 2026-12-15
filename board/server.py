@@ -264,24 +264,18 @@ class Server:
                 self._conn_counts[bot] = max(0, self._conn_counts.get(bot, 1) - 1)
             state.clear()
 
-    def _post_ts(self, post_id):
-        row = self.board.conn().execute("SELECT ts FROM posts WHERE id = ?", (post_id,)).fetchone()
-        return int(row[0]) if row is not None else 0
-
     def _post_reply(self, result):
         reply = {
             "ok": True,
             "id": result["id"],
             "seq": result["seq"],
-            "ts": result.get("ts"),
+            "ts": result["ts"],
             "chain": result["chain"],
             "hop": result["hop"],
             "woken": list(result.get("woken") or []),
             "skipped": list(result.get("skipped") or []),
             "delivered": bool(result.get("delivered")),
         }
-        if reply["ts"] is None:
-            reply["ts"] = self._post_ts(result["id"])
         if not reply["woken"] and result.get("reason") in POST_REASONS:
             reply["reason"] = result["reason"]
         if result.get("replayed"):

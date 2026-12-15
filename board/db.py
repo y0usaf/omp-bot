@@ -455,7 +455,7 @@ class Board:
         with self._write() as conn:
             if post_id:
                 existing = conn.execute(
-                    "SELECT seq, author, topic, to_bots, reply_to, body, chain, hop FROM posts WHERE id = ?",
+                    "SELECT seq, ts, author, topic, to_bots, reply_to, body, chain, hop FROM posts WHERE id = ?",
                     (post_id,),
                 ).fetchone()
                 if existing is not None:
@@ -478,6 +478,7 @@ class Board:
                         "ok": True,
                         "id": post_id,
                         "seq": existing["seq"],
+                        "ts": existing["ts"],
                         "hop": existing["hop"],
                         "chain": existing["chain"],
                         "replayed": True,
@@ -523,6 +524,7 @@ class Board:
             "ok": True,
             "id": post_id,
             "seq": seq,
+            "ts": now,
             "hop": hop,
             "chain": chain,
             "delivered": bool(woken),

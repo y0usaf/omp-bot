@@ -9,7 +9,6 @@ import {
 	settle,
 	signal,
 	UiNode,
-	untrack,
 } from "@oh-my-pi/pi-tui";
 import { renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -306,7 +305,6 @@ function stepOf(event: { intent?: unknown; args?: unknown; toolName?: string }, 
 
 class Bot {
 	name: string;
-	look: ReturnType<typeof avatarOf>;
 	tint: string;
 	mood: string;
 	line: string;
@@ -330,8 +328,7 @@ class Bot {
 
 	constructor() {
 		this.name = process.env.OMP_BOT_NAME || "Pip";
-		this.look = avatarOf(this.name, process.env.OMP_BOT_TINT);
-		this.tint = this.look.tint;
+		this.tint = avatarOf(this.name, process.env.OMP_BOT_TINT).tint;
 		this.mood = "idle";
 		this.line = pick(IDLE, Date.now());
 		this.hero = true;
