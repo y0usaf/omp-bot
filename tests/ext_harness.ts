@@ -13,7 +13,7 @@ let now = Date.now();
 Date.now = () => now;
 
 function api() {
-	const out = { sent: [], user: [], handlers: {}, warned: [] };
+	const out = { sent: [], sendOpts: [], user: [], handlers: {}, warned: [] };
 	out.on = (event, handler) => (out.handlers[event] = handler);
 	out.commands = {};
 	out.registerCommand = (name, options) => (out.commands[name] = options);
@@ -23,7 +23,7 @@ function api() {
 	out.registerTool = tool => (out.tools[tool.name] = tool);
 	out.registerMessageRenderer = () => {};
 	out.setLabel = () => {};
-	out.sendMessage = message => out.sent.push(message);
+	out.sendMessage = (message, opts) => { out.sent.push(message); out.sendOpts.push(opts); };
 	out.sendUserMessage = async message => out.user.push(message);
 	out.logger = { warn: (...args) => out.warned.push(args) };
 	return out;
@@ -176,6 +176,51 @@ const scenarios = {
 		ctx.timers[0]();
 		ctx.timers[1]();
 		return { main: main.sent.length, status: mainCtx.status, notes: note.sent.length, held: existsSync(held) };
+	},
+	async superviseRecovery() {
+		const { default: supervise } = await import(join(ROOT, "omp/supervise.ts"));
+		const botDir = join(process.env.OMP_BOT_STATE, "bots", process.env.OMP_BOT_NAME);
+		const helpersDir = join(botDir, "helpers");
+		const sessDir = join(botDir, "sessions");
+		mkdirSync(helpersDir, { recursive: true });
+		mkdirSync(sessDir, { recursive: true });
+		const parent = join(sessDir, "p.jsonl");
+		const staleSub = join(sessDir, "stale.jsonl");
+		const freshSub = join(sessDir, "fresh.jsonl");
+		const t0 = now - 60000;
+		const tAnswered = now - 30000;
+		const tAfter = now - 5000;
+		writeFileSync(parent, `${JSON.stringify({ type: "message", timestamp: new Date(tAnswered).toISOString(), message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "done" }], timestamp: tAnswered } })}\n`);
+		writeFileSync(staleSub, `${JSON.stringify({ type: "message", timestamp: new Date(t0).toISOString(), message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "old output" }], timestamp: t0 } })}\n`);
+		writeFileSync(freshSub, `${JSON.stringify({ type: "message", timestamp: new Date(tAfter).toISOString(), message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "fresh output" }], timestamp: tAfter } })}\n`);
+		const staleMarker = join(helpersDir, "p.Stale.json");
+		const freshMarker = join(helpersDir, "p.Fresh.json");
+		writeFileSync(staleMarker, JSON.stringify({ id: "Stale", agent: "task", transcript: staleSub, parent, since: t0 }));
+		writeFileSync(freshMarker, JSON.stringify({ id: "Fresh", agent: "task", transcript: freshSub, parent, since: tAfter }));
+
+		(globalThis as { ompVerbatimProviders?: Set<string> }).ompVerbatimProviders = new Set(["agy"]);
+		const agyApi = api();
+		const agyCtx = context("main", { model: { provider: "agy", id: "gemini-4-neon" }, sessionManager: { getSessionFile: () => parent } });
+		supervise(agyApi);
+		await agyApi.handlers.session_start({}, agyCtx);
+		agyCtx.timers[0]();
+		const agyCount = agyApi.sent.length;
+		const agyTrigger = agyApi.sendOpts[0]?.triggerTurn;
+		const agyHasStale = String(agyApi.sent[0]?.content ?? "").includes("Stale");
+		const agyHasFresh = String(agyApi.sent[0]?.content ?? "").includes("Fresh");
+		const staleGone = !existsSync(staleMarker);
+		const freshGoneAfterAgy = !existsSync(freshMarker);
+
+		writeFileSync(freshMarker, JSON.stringify({ id: "Fresh", agent: "task", transcript: freshSub, parent, since: tAfter }));
+		const codexApi = api();
+		const codexCtx = context("main", { model: { provider: "openai-codex", id: "gpt-6.2-sol" }, sessionManager: { getSessionFile: () => parent } });
+		supervise(codexApi);
+		await codexApi.handlers.session_start({}, codexCtx);
+		codexCtx.timers[0]();
+		const codexTrigger = codexApi.sendOpts[0]?.triggerTurn;
+		const freshKeptAfterCodex = existsSync(freshMarker);
+
+		return { agyCount, agyTrigger, agyHasStale, agyHasFresh, staleGone, freshGoneAfterAgy, codexTrigger, freshKeptAfterCodex };
 	},
 	async wakeCoalesce() {
 		const { default: wake } = await import(join(ROOT, "omp/wake.ts"));

@@ -29,6 +29,17 @@ function lines(file) {
 	}
 }
 
+function entryTime(entry) {
+	const message = entry?.message;
+	if (typeof message?.completedAt === "number" && Number.isFinite(message.completedAt)) return message.completedAt;
+	if (typeof message?.timestamp === "number" && Number.isFinite(message.timestamp)) return message.timestamp;
+	if (typeof entry?.timestamp === "string") {
+		const parsed = Date.parse(entry.timestamp);
+		if (Number.isFinite(parsed)) return parsed;
+	}
+	return 0;
+}
+
 function lastMessage(file) {
 	for (const line of lines(file).reverse()) {
 		let entry;
@@ -46,9 +57,29 @@ function lastMessage(file) {
 					.join("")
 					.trim()
 			: "";
-		return { role: message?.role, stop: message?.stopReason, text };
+		return { role: message?.role, stop: message?.stopReason, text, at: entryTime(entry) };
 	}
 	return undefined;
+}
+
+function lastAnsweredAt(session) {
+	const rows = session.split("\n");
+	for (let i = rows.length - 1; i >= 0; i--) {
+		const line = rows[i];
+		if (!line) continue;
+		let entry;
+		try {
+			entry = JSON.parse(line);
+		} catch {
+			continue;
+		}
+		if (entry?.type !== "message" || entry.message?.role !== "assistant") continue;
+		const stop = entry.message.stopReason;
+		if (stop === "aborted" || stop === "error") continue;
+		const at = entryTime(entry);
+		if (at > 0) return at;
+	}
+	return 0;
 }
 
 function handled(session, id) {
@@ -105,6 +136,7 @@ export default function supervise(pi) {
 			return;
 		}
 		let transcript = "";
+		let answeredAt = -1;
 		const found = [];
 		for (const name of files) {
 			if (!name.endsWith(".json")) continue;
@@ -134,14 +166,20 @@ export default function supervise(pi) {
 				} catch {
 					return;
 				}
+				answeredAt = lastAnsweredAt(transcript);
 			}
-			if (handled(transcript, entry.id)) {
+			if (handled(transcript, entry.id) || (answeredAt > 0 && words.at > 0 && words.at <= answeredAt)) {
 				rmSync(file, { force: true });
 				continue;
 			}
-			found.push({ ...entry, text: words.text });
+			found.push({ ...entry, file, text: words.text });
 		}
 		if (found.length === 0) return;
+		const provider = c.model?.provider;
+		const verbatim = Boolean(
+			typeof provider === "string" &&
+			(globalThis as { ompVerbatimProviders?: ReadonlySet<string> }).ompVerbatimProviders?.has(provider),
+		);
 		const blocks = found.map(entry => {
 			const text =
 				entry.text.length > OUTPUT ? `${entry.text.slice(0, OUTPUT)}\n…(cut; the rest is in ${entry.transcript})` : entry.text;
@@ -154,8 +192,11 @@ export default function supervise(pi) {
 				display: false,
 				attribution: "agent",
 			},
-			{ deliverAs: "followUp", triggerTurn: true },
+			{ deliverAs: "followUp", triggerTurn: !verbatim },
 		);
+		if (verbatim) {
+			for (const entry of found) rmSync(entry.file, { force: true });
+		}
 	};
 
 	pi.on("session_start", async (_event, c) => {

@@ -154,6 +154,21 @@ class BoardExtensionTests(unittest.TestCase):
         self.assertEqual(self.run_scenario("restored_safeguard"), {"main": 1, "status": None})
         self.assertEqual(self.alerts(), [])
 
+    def test_supervise_drops_stale_helpers_and_never_triggers_verbatim_turn(self):
+        self.assertEqual(
+            self.run_scenario("superviseRecovery"),
+            {
+                "agyCount": 1,
+                "agyTrigger": False,
+                "agyHasStale": False,
+                "agyHasFresh": True,
+                "staleGone": True,
+                "freshGoneAfterAgy": True,
+                "codexTrigger": True,
+                "freshKeptAfterCodex": True,
+            },
+        )
+
     def test_multiple_self_notes_coalesce_without_absorbing_user_wakes(self):
         self.assertEqual(
             self.run_scenario("wakeCoalesce"),
