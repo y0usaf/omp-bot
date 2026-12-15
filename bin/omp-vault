@@ -130,27 +130,27 @@ def open_rw(rw_path):
     return conn
 
 
+def _ro_conn(path, immutable=False):
+    quoted = urllib.parse.quote(path, safe="/")
+    params = "mode=ro&immutable=1" if immutable else "mode=ro"
+    conn = sqlite3.connect(f"file:{quoted}?{params}", uri=True, timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
 def open_ro(rw_path, ro_path, prefer_rw=False):
     if prefer_rw:
         if not os.path.exists(rw_path):
             return None
-        quoted = urllib.parse.quote(rw_path, safe="/")
-        conn = sqlite3.connect(f"file:{quoted}?mode=ro", uri=True, timeout=5.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=5000")
-        return conn
-    if os.path.exists(ro_path):
-        quoted = urllib.parse.quote(ro_path, safe="/")
-        conn = sqlite3.connect(f"file:{quoted}?mode=ro&immutable=1", uri=True)
-        conn.row_factory = sqlite3.Row
-        return conn
-    if os.environ.get("OMP_BOT_BOXED") == "1" and os.path.exists(rw_path):
-        quoted = urllib.parse.quote(rw_path, safe="/")
-        conn = sqlite3.connect(f"file:{quoted}?mode=ro", uri=True, timeout=5.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=5000")
-        return conn
-    return None
+        conn = _ro_conn(rw_path)
+    elif os.path.exists(ro_path):
+        return _ro_conn(ro_path, immutable=True)
+    elif os.environ.get("OMP_BOT_BOXED") == "1" and os.path.exists(rw_path):
+        conn = _ro_conn(rw_path)
+    else:
+        return None
+    conn.execute("PRAGMA busy_timeout=5000")
+    return conn
 
 
 def fsync_path(path, is_dir=False):
@@ -182,6 +182,21 @@ def publish_ro(conn, ro_path):
         except FileNotFoundError:
             pass
         raise
+
+
+def read_vault(args, empty="[]"):
+    _, _, rw_path, ro_path = resolve_paths(args)
+    conn = open_ro(rw_path, ro_path, prefer_rw=args.rw)
+    if conn is None:
+        print(empty)
+    return conn
+
+
+def json_or_text(value):
+    try:
+        return json.loads(value)
+    except Exception:
+        return value
 
 
 def to_json_str(value, default="{}"):
@@ -280,8 +295,7 @@ def cmd_ingest(args):
                         author = str(obj.get("author") or "")
                         title = str(obj.get("title") or "")
                         body = str(obj.get("body") or "")
-                        raw_val = obj["raw_json"] if "raw_json" in obj else obj.get("raw")
-                        raw_json = to_json_str(raw_val, "{}")
+                        raw_json = to_json_str(obj.get("raw_json", obj.get("raw")), "{}")
                         content_hash = obj.get("content_hash")
                         if not isinstance(content_hash, str) or not content_hash:
                             content_hash = compute_content_hash(
@@ -321,8 +335,7 @@ def cmd_ingest(args):
                             items_written += 1
                     elif rec_type == "cursor":
                         source_key = obj["source_key"]
-                        cval = obj["cursor_json"] if "cursor_json" in obj else obj.get("cursor")
-                        cursor_json = to_json_str(cval, "{}")
+                        cursor_json = to_json_str(obj.get("cursor_json", obj.get("cursor")), "{}")
                         conn.execute(
                             """
                             INSERT INTO cursors (source_key, cursor_json, updated_at)
@@ -346,8 +359,7 @@ def cmd_ingest(args):
                                     f"enrichment references unknown item {obj['source']}:{obj['external_id']}"
                                 )
                             item_id = row["id"]
-                        cval = obj["content_json"] if "content_json" in obj else obj.get("content")
-                        content_json = to_json_str(cval, "{}")
+                        content_json = to_json_str(obj.get("content_json", obj.get("content")), "{}")
                         conn.execute(
                             """
                             INSERT INTO enrichments (item_id, kind, model, content_json, created_at)
@@ -395,10 +407,7 @@ def row_to_item(row, include_raw=False):
     if "rank" in row.keys():
         out["rank"] = row["rank"]
     if include_raw:
-        try:
-            out["raw"] = json.loads(row["raw_json"])
-        except Exception:
-            out["raw"] = row["raw_json"]
+        out["raw"] = json_or_text(row["raw_json"])
     return out
 
 
@@ -409,30 +418,23 @@ def safe_fts_query(raw_query):
     return " ".join('"' + t.replace('"', '""') + '"' for t in tokens)
 
 
+def filter_clauses(args, prefix=""):
+    where = []
+    params = []
+    for name, op in (("source", "="), ("kind", "="), ("container", "="), ("since", ">="), ("until", "<=")):
+        value = getattr(args, name)
+        if value:
+            where.append(f"{prefix}{name} {op} ?")
+            params.append(value)
+    return where, params
+
+
 def cmd_search(args):
-    _, _, rw_path, ro_path = resolve_paths(args)
-    conn = open_ro(rw_path, ro_path, prefer_rw=args.rw)
+    conn = read_vault(args)
     if conn is None:
-        print("[]")
         return
     try:
-        where = []
-        params = []
-        if args.source:
-            where.append("i.source = ?")
-            params.append(args.source)
-        if args.kind:
-            where.append("i.kind = ?")
-            params.append(args.kind)
-        if args.container:
-            where.append("i.container = ?")
-            params.append(args.container)
-        if args.since:
-            where.append("i.ts >= ?")
-            params.append(args.since)
-        if args.until:
-            where.append("i.ts <= ?")
-            params.append(args.until)
+        where, params = filter_clauses(args, "i.")
         extra_where = (" AND " + " AND ".join(where)) if where else ""
         sql = f"""
             SELECT i.*, bm25(items_fts) AS rank,
@@ -457,29 +459,11 @@ def cmd_search(args):
 
 
 def cmd_recent(args):
-    _, _, rw_path, ro_path = resolve_paths(args)
-    conn = open_ro(rw_path, ro_path, prefer_rw=args.rw)
+    conn = read_vault(args)
     if conn is None:
-        print("[]")
         return
     try:
-        where = []
-        params = []
-        if args.source:
-            where.append("source = ?")
-            params.append(args.source)
-        if args.kind:
-            where.append("kind = ?")
-            params.append(args.kind)
-        if args.container:
-            where.append("container = ?")
-            params.append(args.container)
-        if args.since:
-            where.append("ts >= ?")
-            params.append(args.since)
-        if args.until:
-            where.append("ts <= ?")
-            params.append(args.until)
+        where, params = filter_clauses(args)
         clause = ("WHERE " + " AND ".join(where)) if where else ""
         rows = conn.execute(
             f"SELECT * FROM items {clause} ORDER BY ts DESC, id DESC LIMIT ?",
@@ -491,10 +475,8 @@ def cmd_recent(args):
 
 
 def cmd_thread(args):
-    _, _, rw_path, ro_path = resolve_paths(args)
-    conn = open_ro(rw_path, ro_path, prefer_rw=args.rw)
+    conn = read_vault(args)
     if conn is None:
-        print("[]")
         return
     try:
         target = args.target
@@ -583,16 +565,12 @@ def cmd_get(args):
         ).fetchall()
         enrichments = []
         for er in enr_rows:
-            try:
-                content = json.loads(er["content_json"])
-            except Exception:
-                content = er["content_json"]
             enrichments.append(
                 {
                     "id": er["id"],
                     "kind": er["kind"],
                     "model": er["model"],
-                    "content": content,
+                    "content": json_or_text(er["content_json"]),
                     "created_at": er["created_at"],
                 }
             )
@@ -603,10 +581,8 @@ def cmd_get(args):
 
 
 def cmd_cursors(args):
-    _, _, rw_path, ro_path = resolve_paths(args)
-    conn = open_ro(rw_path, ro_path, prefer_rw=args.rw)
+    conn = read_vault(args, "null" if args.key else "{}")
     if conn is None:
-        print("null" if args.key else "{}")
         return
     try:
         if args.key:
@@ -617,10 +593,7 @@ def cmd_cursors(args):
             if not row:
                 print("null")
                 return
-            try:
-                parsed = json.loads(row["cursor_json"])
-            except Exception:
-                parsed = row["cursor_json"]
+            parsed = json_or_text(row["cursor_json"])
             if args.raw:
                 print(json.dumps({"source_key": row["source_key"], "cursor": parsed, "updated_at": row["updated_at"]}, indent=2, ensure_ascii=False))
             else:
@@ -637,11 +610,7 @@ def cmd_cursors(args):
             ).fetchall()
         out = {}
         for r in rows:
-            try:
-                parsed = json.loads(r["cursor_json"])
-            except Exception:
-                parsed = r["cursor_json"]
-            out[r["source_key"]] = {"cursor": parsed, "updated_at": r["updated_at"]}
+            out[r["source_key"]] = {"cursor": json_or_text(r["cursor_json"]), "updated_at": r["updated_at"]}
         print(json.dumps(out, indent=2, ensure_ascii=False))
     finally:
         conn.close()

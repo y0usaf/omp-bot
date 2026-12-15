@@ -207,13 +207,6 @@ const pathExists = (path: string) => {
 		return false;
 	}
 };
-const read = (path: string) => {
-	try {
-		return readFileSync(path, "utf8").trim();
-	} catch {
-		return "";
-	}
-};
 const readRaw = (path: string) => {
 	try {
 		return readFileSync(path, "utf8");
@@ -221,9 +214,10 @@ const readRaw = (path: string) => {
 		return "";
 	}
 };
+const read = (path: string) => readRaw(path).trim();
 function readJson<T>(path: string): T | undefined {
 	try {
-		return JSON.parse(readFileSync(path, "utf8")) as T;
+		return JSON.parse(readRaw(path)) as T;
 	} catch {
 		return undefined;
 	}
@@ -266,6 +260,11 @@ const killGroupSafe = (pid: number, sig: NodeJS.Signals) => {
 		killSafe(pid, sig);
 	}
 };
+const sigkill = (pgid: number) => {
+	const timer = setTimeout(() => killSafe(-pgid, "SIGKILL"), 2000);
+	timer.unref();
+	return timer;
+};
 
 const jobs = () =>
 	existsSync(home)
@@ -275,19 +274,20 @@ const jobs = () =>
 				.sort()
 		: [];
 
+const rcState = (rc: string): JobState =>
+	rc === "0" ? "done" : rc === "killed" ? "killed" : rc === "lost" ? "lost" : "failed";
+const rcLabel = (rc: string) =>
+	rc === "0"
+		? "done"
+		: rc === "killed"
+			? "stopped by kill"
+			: rc === "lost"
+				? "lost (killed by a reboot or crash before it finished)"
+				: `failed (exit ${rc})`;
+
 const legacyStatus = (h: string, n: string): JobStatus => {
 	const rc = read(join(h, "rc"));
-	const st: JobState = rc
-		? rc === "0"
-			? "done"
-			: rc === "killed"
-				? "killed"
-				: rc === "lost"
-					? "lost"
-					: "failed"
-		: live(h)
-			? "running"
-			: "lost";
+	const st: JobState = rc ? rcState(rc) : live(h) ? "running" : "lost";
 	return {
 		name: n,
 		state: st,
@@ -319,7 +319,7 @@ const stateLabel = (h: string) => {
 		return `failed (exit ${st.rc || "1"})`;
 	}
 	const rc = read(join(h, "rc"));
-	if (rc) return rc === "0" ? "done" : rc === "killed" ? "stopped by kill" : rc === "lost" ? "lost (killed by a reboot or crash before it finished)" : `failed (exit ${rc})`;
+	if (rc) return rcLabel(rc);
 	return live(h) ? "running" : "lost (no exit recorded; killed by a reboot or crash)";
 };
 
@@ -492,6 +492,27 @@ function report(h: string) {
 	const body = meta.length ? `${header}\n${meta.join("\n")}\n\n${tail}\n\nFull output: ${join(h, "out")}` : `${header}\n\n${tail}\n\nFull output: ${join(h, "out")}`;
 	note(dir, body);
 }
+
+const cleaned = (h: string, st: JobStatus) => {
+	if (st.worktree) writeStatus(h, { ...st, worktree: "" });
+	const rp = join(h, "receipt.json");
+	const pr = readJson<WorkerReceipt>(rp);
+	if (pr) writeAtomic(rp, `${JSON.stringify({ ...pr, worktree: "", worktree_cleaned: true }, null, 2)}\n`);
+};
+
+const killed = (h: string, st: JobStatus) => {
+	if (isTerminal(st.state)) return false;
+	writeStatus(h, {
+		...st,
+		state: "killed",
+		child_pid: "",
+		finished_at: new Date().toISOString(),
+		rc: "killed",
+	});
+	writeFileSync(join(h, "rc"), "killed");
+	report(h);
+	return true;
+};
 
 const parseIntClamped = (raw: string, flag: string, min: number, max: number) => {
 	if (!/^-?\d+$/.test(raw.trim())) fail(`${flag} requires an integer (got "${raw}")`);
@@ -791,10 +812,7 @@ if (cmd === "start") {
 		if (activeChildPgid > 0) {
 			const pgid = activeChildPgid;
 			killSafe(-pgid, "SIGTERM");
-			signalEscalationTimer = setTimeout(() => {
-				killSafe(-pgid, "SIGKILL");
-			}, 2000);
-			signalEscalationTimer.unref();
+			signalEscalationTimer = sigkill(pgid);
 		}
 	};
 	process.on("SIGTERM", onStopSignal);
@@ -828,33 +846,26 @@ if (cmd === "start") {
 			cwd: string;
 			env: Record<string, string | undefined>;
 			timeoutMs: number;
-			stdoutPath: string;
-			stderrPath: string;
-			append?: boolean;
-			immediateKillOnTimeout?: boolean;
+			outPath: string;
 		},
 	): Promise<{ code: number; signal: string | null; timedOut: boolean; error?: string }> => {
 		if (stopping) return Promise.resolve({ code: 143, signal: "SIGTERM", timedOut: false });
 		return new Promise(resolveRun => {
-			const mode = opts.append ? "a" : "w";
-			const outFd = openSync(opts.stdoutPath, mode);
-			const errFd = opts.stderrPath === opts.stdoutPath ? outFd : openSync(opts.stderrPath, mode);
+			const outFd = openSync(opts.outPath, "w");
 			let child: ChildProcess;
 			try {
 				child = spawn(bin, args, {
 					cwd: opts.cwd,
 					env: opts.env,
 					detached: true,
-					stdio: ["ignore", outFd, errFd],
+					stdio: ["ignore", outFd, outFd],
 				});
 			} catch (err) {
 				closeSync(outFd);
-				if (errFd !== outFd) closeSync(errFd);
 				resolveRun({ code: 127, signal: null, timedOut: false, error: String(err) });
 				return;
 			}
 			closeSync(outFd);
-			if (errFd !== outFd) closeSync(errFd);
 
 			const pgid = child.pid ?? 0;
 			activeChildPgid = pgid;
@@ -863,11 +874,9 @@ if (cmd === "start") {
 			let timedOut = false;
 			let settled = false;
 			let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
-			let timeoutEscalation: ReturnType<typeof setTimeout> | null = null;
 
 			const cleanup = () => {
 				if (timeoutTimer) clearTimeout(timeoutTimer);
-				if (timeoutEscalation) clearTimeout(timeoutEscalation);
 				if (signalEscalationTimer) {
 					clearTimeout(signalEscalationTimer);
 					signalEscalationTimer = null;
@@ -879,26 +888,13 @@ if (cmd === "start") {
 
 			if (stopping && pgid > 0) {
 				killSafe(-pgid, "SIGTERM");
-				signalEscalationTimer = setTimeout(() => {
-					killSafe(-pgid, "SIGKILL");
-				}, 2000);
-				signalEscalationTimer.unref();
+				signalEscalationTimer = sigkill(pgid);
 			}
 
 			const effectiveTimeout = Math.max(1, opts.timeoutMs);
 			timeoutTimer = setTimeout(() => {
 				timedOut = true;
-				if (pgid > 0) {
-					if (opts.immediateKillOnTimeout) {
-						killSafe(-pgid, "SIGKILL");
-					} else {
-						killSafe(-pgid, "SIGTERM");
-						timeoutEscalation = setTimeout(() => {
-							killSafe(-pgid, "SIGKILL");
-						}, 2000);
-						timeoutEscalation.unref();
-					}
-				}
+				if (pgid > 0) killSafe(-pgid, "SIGKILL");
 			}, effectiveTimeout);
 			timeoutTimer.unref();
 
@@ -1122,10 +1118,7 @@ if (cmd === "start") {
 					logLine(stallReason);
 					if (pgid > 0) {
 						killSafe(-pgid, "SIGTERM");
-						stallEscalation = setTimeout(() => {
-							killSafe(-pgid, "SIGKILL");
-						}, 2000);
-						stallEscalation.unref();
+						stallEscalation = sigkill(pgid);
 					}
 				}, opts.stallTimeoutMs);
 				stallTimer.unref();
@@ -1214,10 +1207,7 @@ if (cmd === "start") {
 
 			if (stopping && pgid > 0) {
 				killSafe(-pgid, "SIGTERM");
-				signalEscalationTimer = setTimeout(() => {
-					killSafe(-pgid, "SIGKILL");
-				}, 2000);
-				signalEscalationTimer.unref();
+				signalEscalationTimer = sigkill(pgid);
 			}
 
 			const effectiveTimeout = Math.max(1, opts.timeoutMs);
@@ -1227,10 +1217,7 @@ if (cmd === "start") {
 				logLine("overall max-time deadline reached");
 				if (pgid > 0) {
 					killSafe(-pgid, "SIGTERM");
-					timeoutEscalation = setTimeout(() => {
-						killSafe(-pgid, "SIGKILL");
-					}, 2000);
-					timeoutEscalation.unref();
+					timeoutEscalation = sigkill(pgid);
 				}
 			}, effectiveTimeout);
 			timeoutTimer.unref();
@@ -1306,10 +1293,7 @@ if (cmd === "start") {
 				cwd: job.cwd,
 				env: childCleanEnv(),
 				timeoutMs: checkTimeoutMs,
-				stdoutPath: checkOutPath,
-				stderrPath: checkOutPath,
-				append: false,
-				immediateKillOnTimeout: true,
+				outPath: checkOutPath,
 			});
 			const checkOutput = readRaw(checkOutPath).trim();
 			if (stopping) return { status: "killed" };
@@ -1513,15 +1497,7 @@ if (cmd === "start") {
 				killGroupSafe(cpid, "SIGKILL");
 				for (let i = 0; i < 20 && liveId(after.child_pid || ""); i++) await Bun.sleep(50);
 			}
-			writeStatus(h, {
-				...after,
-				state: "killed",
-				child_pid: "",
-				finished_at: new Date().toISOString(),
-				rc: "killed",
-			});
-			writeFileSync(join(h, "rc"), "killed");
-			report(h);
+			killed(h, after);
 		}
 	} else if (orphanChildPid > 0 && st) {
 		killGroupSafe(orphanChildPid, "SIGTERM");
@@ -1532,19 +1508,7 @@ if (cmd === "start") {
 		}
 		const after = readStatus(h);
 		if (after && after.run_id === st.run_id) {
-			if (!isTerminal(after.state)) {
-				writeStatus(h, {
-					...after,
-					state: "killed",
-					child_pid: "",
-					finished_at: new Date().toISOString(),
-					rc: "killed",
-				});
-				writeFileSync(join(h, "rc"), "killed");
-				report(h);
-			} else if (after.child_pid) {
-				writeStatus(h, { ...after, child_pid: "" });
-			}
+			if (!killed(h, after) && after.child_pid) writeStatus(h, { ...after, child_pid: "" });
 		}
 	} else {
 		killSafe(-pid, "SIGTERM");
@@ -1609,10 +1573,7 @@ if (cmd === "start") {
 			}
 		}
 		git(st.repo, ["worktree", "prune"]);
-		writeStatus(h, { ...st, worktree: "" });
-		const receiptPath = join(h, "receipt.json");
-		const prevReceipt = readJson<WorkerReceipt>(receiptPath);
-		if (prevReceipt) writeAtomic(receiptPath, `${JSON.stringify({ ...prevReceipt, worktree: "", worktree_cleaned: true }, null, 2)}\n`);
+		cleaned(h, st);
 		console.log(`Cleaned worktree for ${targetName}.`);
 	};
 	if (swarm) {
@@ -1782,12 +1743,7 @@ if (cmd === "start") {
 		git(parentRepo, ["worktree", "prune"]);
 		clearTracked(realWt);
 		clearTracked(wt);
-		for (const rec of tracked) {
-			if (rec.st.worktree) writeStatus(rec.h, { ...rec.st, worktree: "" });
-			const rp = join(rec.h, "receipt.json");
-			const pr = readJson<WorkerReceipt>(rp);
-			if (pr) writeAtomic(rp, `${JSON.stringify({ ...pr, worktree: "", worktree_cleaned: true }, null, 2)}\n`);
-		}
+		for (const rec of tracked) cleaned(rec.h, rec.st);
 		console.log(`pruned ${wt}`);
 		pruned += 1;
 	}

@@ -136,6 +136,8 @@ interface SessionManagerLike {
 	getEntries?: () => SessionEntryLike[];
 }
 
+const isSub = (ctx: unknown) => (ctx as { agent?: { kind?: string } } | undefined)?.agent?.kind === "sub";
+
 function registry(): NativeSurfaceHookRegistry {
 	const g = globalThis as Record<symbol, NativeSurfaceHookRegistry | undefined>;
 	return (g[HOOKS] ??= {
@@ -304,47 +306,27 @@ function stepOf(event: { intent?: unknown; args?: unknown; toolName?: string }, 
 }
 
 class Bot {
-	name: string;
-	tint: string;
-	mood: string;
-	line: string;
-	hero: boolean;
-	turnStart: number;
-	submitted: number;
-	active: boolean;
-	running: Map<string, { mood: string; label: string }>;
-	intents: Map<string, string>;
+	name = process.env.OMP_BOT_NAME || "Pip";
+	tint = avatarOf(this.name, process.env.OMP_BOT_TINT).tint;
+	mood = "idle";
+	line = pick(IDLE, Date.now());
+	hero = true;
+	turnStart = 0;
+	submitted = 0;
+	active = false;
+	running = new Map<string, { mood: string; label: string }>();
+	intents = new Map<string, string>();
 	tui: { requestRender?: () => void } | undefined;
 	clock: { setTimeout: (fn: () => void, ms: number) => unknown; clearTimer: (timer: unknown) => void } | undefined;
 	pokeState: string | undefined;
 	cheer: string | undefined;
-	pokes: number;
-	moodAt: number;
-	awake: [string, string, number?];
-	timers: Record<string, unknown>;
+	pokes = 0;
+	moodAt = 0;
+	awake: [string, string, number?] = ["idle", this.line];
+	timers: Record<string, unknown> = {};
 	published = "";
 	shown = { state: "", layer: "a", prev: "", phone: "c", phonePrev: "", at: 0 };
 	tick = signal(0);
-
-	constructor() {
-		this.name = process.env.OMP_BOT_NAME || "Pip";
-		this.tint = avatarOf(this.name, process.env.OMP_BOT_TINT).tint;
-		this.mood = "idle";
-		this.line = pick(IDLE, Date.now());
-		this.hero = true;
-		this.turnStart = 0;
-		this.submitted = 0;
-		this.active = false;
-		this.running = new Map();
-		this.intents = new Map();
-		this.tui = undefined;
-		this.clock = undefined;
-		this.pokeState = undefined;
-		this.pokes = 0;
-		this.moodAt = 0;
-		this.awake = ["idle", this.line];
-		this.timers = {};
-	}
 
 	rename(name: string) {
 		this.name = name;
@@ -550,20 +532,29 @@ function eventInfo(block: UiNode): EventInfo | undefined {
 	return undefined;
 }
 
+const expanded = (node: UiNode) =>
+	derivedNode(node, p => ({ ...p, collapsible: false, collapsed: false, preview: undefined }));
+
 function expandDetailNode(block: UiNode): UiNode {
-	if (block.kind === "card") {
-		return derivedNode(block, p => ({ ...p, collapsible: false, collapsed: false, preview: undefined }));
-	}
+	if (block.kind === "card") return expanded(block);
 	const children = block.children();
-	if (children.length === 1 && children[0]!.kind === "card") {
-		return derivedNode(children[0]!, p => ({ ...p, collapsible: false, collapsed: false, preview: undefined }));
-	}
-	return block;
+	return children.length === 1 && children[0]!.kind === "card" ? expanded(children[0]!) : block;
+}
+
+function rooted(block: UiNode, build: (dispose: () => void) => UiNode): UiNode {
+	return createRoot(dispose => {
+		const node = build(dispose);
+		effect(() => {
+			if (isSettled(block)) settle(node);
+		});
+		block.onDispose(dispose);
+		return node;
+	});
 }
 
 function createBotEvent(block: UiNode, info: EventInfo): UiNode {
 	const look = avatarOf(info.name);
-	return createRoot(dispose => {
+	return rooted(block, dispose => {
 		const open = signal(false);
 		const detail = computed(() => {
 			if (!open()) return undefined;
@@ -572,7 +563,7 @@ function createBotEvent(block: UiNode, info: EventInfo): UiNode {
 				children: [expandDetailNode(block)],
 			}) as UiNode;
 		});
-		const node = jsx("col", {
+		return jsx("col", {
 			role: `omp.bot.eventbox.${look.tint}`,
 			align: "center",
 			gap: "xs",
@@ -601,11 +592,6 @@ function createBotEvent(block: UiNode, info: EventInfo): UiNode {
 				return body ? [header, body] : [header];
 			},
 		}) as UiNode;
-		effect(() => {
-			if (isSettled(block)) settle(node);
-		});
-		block.onDispose(dispose);
-		return node;
 	});
 }
 
@@ -647,14 +633,7 @@ function buildAnsweredNode(questions: readonly AskedQuestion[], tint: string): U
 }
 
 function createBotAnswer(block: UiNode, questions: readonly AskedQuestion[], tint: string): UiNode {
-	return createRoot(dispose => {
-		const node = buildAnsweredNode(questions, tint);
-		effect(() => {
-			if (isSettled(block)) settle(node);
-		});
-		block.onDispose(dispose);
-		return node;
-	});
+	return rooted(block, () => buildAnsweredNode(questions, tint));
 }
 
 interface ReplyEntry {
@@ -694,14 +673,7 @@ function createBotReply(block: UiNode): ReplyEntry {
 }
 
 function createMarked(block: UiNode, role: string): UiNode {
-	return createRoot(dispose => {
-		const node = jsx("col", { role, children: [block] }) as UiNode;
-		effect(() => {
-			if (isSettled(block)) settle(node);
-		});
-		block.onDispose(dispose);
-		return node;
-	});
+	return rooted(block, () => jsx("col", { role, children: [block] }) as UiNode);
 }
 
 function hasWorkingChild(node: UiNode): boolean {
@@ -1020,7 +992,7 @@ export default function ompBot(pi: ExtensionAPI) {
 
 	function begin(_event: unknown, ctx: Parameters<Parameters<ExtensionAPI["on"]>[1]>[1]) {
 		const c = ctx as unknown as { agent?: { kind?: string }; mode?: string; sessionManager?: SessionManagerLike };
-		if (c.agent?.kind === "sub" || c.mode !== "tui") return;
+		if (isSub(c) || c.mode !== "tui") return;
 		attach(ctx);
 		resetPaging();
 		bot.hero = !c.sessionManager?.getEntries?.().some(entry => entry.type === "message");
@@ -1062,11 +1034,11 @@ export default function ompBot(pi: ExtensionAPI) {
 	});
 
 	pi.on("before_agent_start", async (_event, ctx) => {
-		if ((ctx as unknown as { agent?: { kind?: string } }).agent?.kind !== "sub") bot.submitted = Date.now();
+		if (!isSub(ctx)) bot.submitted = Date.now();
 	});
 
 	pi.on("agent_start", async (_event, ctx) => {
-		if ((ctx as unknown as { agent?: { kind?: string } }).agent?.kind === "sub") return;
+		if (isSub(ctx)) return;
 		bot.cancel("settle");
 		bot.cancel("nap");
 		bot.cancel("poke");
@@ -1085,7 +1057,7 @@ export default function ompBot(pi: ExtensionAPI) {
 	});
 
 	pi.on("message_update", async (event, ctx) => {
-		if ((ctx as unknown as { agent?: { kind?: string } }).agent?.kind === "sub") return;
+		if (isSub(ctx)) return;
 		const ae = (event as { assistantMessageEvent?: { type?: string; toolCall?: { id?: string; arguments?: Record<string, unknown> } } }).assistantMessageEvent;
 		if (ae?.type === "toolcall_end" && ae.toolCall?.id) {
 			const args = ae.toolCall.arguments;
@@ -1099,7 +1071,7 @@ export default function ompBot(pi: ExtensionAPI) {
 	});
 
 	pi.on("tool_execution_start", async (event, ctx) => {
-		if ((ctx as unknown as { agent?: { kind?: string } }).agent?.kind === "sub") return;
+		if (isSub(ctx)) return;
 		const ev = event as { toolCallId: string; toolName: string; intent?: unknown; args?: unknown };
 		const captured = bot.intents.get(ev.toolCallId);
 		bot.intents.delete(ev.toolCallId);
@@ -1110,7 +1082,7 @@ export default function ompBot(pi: ExtensionAPI) {
 	});
 
 	pi.on("tool_execution_end", async (event, ctx) => {
-		if ((ctx as unknown as { agent?: { kind?: string } }).agent?.kind === "sub") return;
+		if (isSub(ctx)) return;
 		const ev = event as { toolCallId: string; isError?: boolean; result?: { details?: unknown; isError?: boolean } };
 		bot.running.delete(ev.toolCallId);
 		bot.intents.delete(ev.toolCallId);
@@ -1130,7 +1102,7 @@ export default function ompBot(pi: ExtensionAPI) {
 	});
 
 	pi.on("agent_end", async (event, ctx) => {
-		if ((ctx as unknown as { agent?: { kind?: string } }).agent?.kind === "sub") return;
+		if (isSub(ctx)) return;
 		const ev = event as { willContinue?: boolean; messages?: { role?: string; stopReason?: string; errorMessage?: string }[] };
 		if (ev.willContinue) {
 			bot.set("thinking", pick(THINKING, Date.now()));

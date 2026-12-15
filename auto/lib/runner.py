@@ -7,8 +7,9 @@ import threading
 import time
 
 try:
-    from . import store, wake
+    from . import schedule, store, wake
 except ImportError:
+    import schedule
     import store
     import wake
 
@@ -38,14 +39,6 @@ TRANSIENT_MARKERS = (
     "box is down",
     "guest agent is not running",
 )
-
-
-def _utc_now():
-    return datetime.datetime.now(datetime.timezone.utc)
-
-
-def _iso(dt):
-    return dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 def _expand(path):
@@ -311,7 +304,7 @@ def _render_ctx(job, result, output_tail, state, trigger):
     }
 
 
-def _deliver(root, state, target, text, ok_label, fail_label):
+def _deliver(state, target, text, ok_label, fail_label):
     target = target or ""
     if not target:
         return f"{fail_label}: no target"
@@ -324,8 +317,8 @@ def _deliver(root, state, target, text, ok_label, fail_label):
 def execute_job(conn, state, root, job, trigger, slot_key="", registry=None, stop_event=None, allow_wake=True):
     registry = registry or ProcessRegistry()
     stop_event = stop_event or threading.Event()
-    started_dt = _utc_now()
-    started_iso = _iso(started_dt)
+    started_dt = schedule.utc_now()
+    started_iso = schedule.iso_utc(started_dt)
     with DB_LOCK:
         run_id, log_path = store.insert_run(conn, state, job, trigger, started_dt, slot_key)
     log_dir = os.path.dirname(log_path)
@@ -415,7 +408,7 @@ def execute_job(conn, state, root, job, trigger, slot_key="", registry=None, sto
             break
 
     duration_ms = int((time.monotonic() - t0) * 1000)
-    finished_iso = _iso(_utc_now())
+    finished_iso = schedule.iso_utc(schedule.utc_now())
     output_hash, output_tail = hash_file_output(log_path)
 
     with DB_LOCK:
@@ -462,7 +455,7 @@ def execute_job(conn, state, root, job, trigger, slot_key="", registry=None, sto
                 str(wake_cfg.get("message") or ""),
                 _render_ctx(job, result, output_tail, state, trigger),
             )
-            outcome = _deliver(root, state, wake_cfg.get("target") or job.get("bot"), message, "sent", "failed")
+            outcome = _deliver(state, wake_cfg.get("target") or job.get("bot"), message, "sent", "failed")
             wake_status.append(outcome)
         elif wake_cfg:
             wake_status.append("skipped")
@@ -478,7 +471,7 @@ def execute_job(conn, state, root, job, trigger, slot_key="", registry=None, sto
             and not alerted_at
         ):
             text = wake.format_failure_alert(job, dict(result, output_tail=output_tail), failures)
-            outcome = _deliver(root, state, job.get("alert_target") or job.get("bot"), text, "alert:sent", "alert:failed")
+            outcome = _deliver(state, job.get("alert_target") or job.get("bot"), text, "alert:sent", "alert:failed")
             wake_status.append(outcome)
             if outcome == "alert:sent":
                 new_alerted = finished_iso

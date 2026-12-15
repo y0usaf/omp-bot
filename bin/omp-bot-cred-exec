@@ -58,34 +58,30 @@ def find_secret(secrets_dir, bot, name):
         expires = meta.get("expires")
         if expires is not None and isinstance(expires, (int, float)) and expires <= now_ms():
             raise ValueError(f"secret {name} expired")
-        return scope, age_path, meta_path, meta
+        return scope, age_path, meta
     return None
 
 
-def age_decrypt(key_file, age_path):
+def age_run(args, label, input_bytes=None):
     proc = subprocess.run(
-        ["age", "-d", "-i", key_file, age_path],
-        stdin=subprocess.DEVNULL,
+        ["age", *args],
+        input=input_bytes,
+        stdin=None if input_bytes is not None else subprocess.DEVNULL,
         capture_output=True,
         check=False,
     )
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"age decrypt failed for {os.path.basename(age_path)}: {err}")
+        raise RuntimeError(f"{label}: {err}")
     return proc.stdout
+
+
+def age_decrypt(key_file, age_path):
+    return age_run(["-d", "-i", key_file, age_path], f"age decrypt failed for {os.path.basename(age_path)}")
 
 
 def age_encrypt(key_file, plaintext_bytes):
-    proc = subprocess.run(
-        ["age", "-e", "-a", "-i", key_file],
-        input=plaintext_bytes,
-        capture_output=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        err = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"age encrypt failed: {err}")
-    return proc.stdout
+    return age_run(["-e", "-a", "-i", key_file], "age encrypt failed", plaintext_bytes)
 
 
 def atomic_write_bytes(path, data, mode=0o640):
@@ -99,6 +95,11 @@ def atomic_write_bytes(path, data, mode=0o640):
         os.close(fd)
     os.chmod(tmp, mode)
     os.replace(tmp, path)
+
+
+def private_dir(path):
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    os.chmod(path, 0o700)
 
 
 def safe_extract_tar(raw_bytes, dest_dir):
@@ -138,9 +139,7 @@ def should_skip_gws_rel(rel_parts):
     return False
 
 
-def digest_dir(root_dir):
-    h = hashlib.sha256()
-    count = 0
+def gws_files(root_dir):
     for dirpath, dirnames, filenames in os.walk(root_dir):
         rel_dir = os.path.relpath(dirpath, root_dir)
         parts = [] if rel_dir == "." else rel_dir.split(os.sep)
@@ -152,39 +151,35 @@ def digest_dir(root_dir):
             full = os.path.join(dirpath, fn)
             if not os.path.isfile(full) or os.path.islink(full):
                 continue
-            rel = "/".join(rel_parts)
-            h.update(rel.encode("utf-8"))
-            h.update(b"\x00")
-            with open(full, "rb") as fh:
-                h.update(fh.read())
-            h.update(b"\x00")
-            count += 1
+            yield "/".join(rel_parts), full
+
+
+def digest_dir(root_dir):
+    h = hashlib.sha256()
+    count = 0
+    for rel, full in gws_files(root_dir):
+        h.update(rel.encode("utf-8"))
+        h.update(b"\x00")
+        with open(full, "rb") as fh:
+            h.update(fh.read())
+        h.update(b"\x00")
+        count += 1
     return count, h.hexdigest()
 
 
 def pack_dir_tar_gz_b64(root_dir):
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-        for dirpath, dirnames, filenames in os.walk(root_dir):
-            rel_dir = os.path.relpath(dirpath, root_dir)
-            parts = [] if rel_dir == "." else rel_dir.split(os.sep)
-            dirnames[:] = sorted(d for d in dirnames if not should_skip_gws_rel(parts + [d]))
-            for fn in sorted(filenames):
-                rel_parts = parts + [fn]
-                if should_skip_gws_rel(rel_parts):
-                    continue
-                full = os.path.join(dirpath, fn)
-                if not os.path.isfile(full) or os.path.islink(full):
-                    continue
-                with open(full, "rb") as fh:
-                    data = fh.read()
-                ti = tarfile.TarInfo(name="/".join(rel_parts))
-                ti.size = len(data)
-                ti.mode = 0o600
-                ti.mtime = 0
-                ti.uid = 0
-                ti.gid = 0
-                tf.addfile(ti, io.BytesIO(data))
+        for rel, full in gws_files(root_dir):
+            with open(full, "rb") as fh:
+                data = fh.read()
+            ti = tarfile.TarInfo(name=rel)
+            ti.size = len(data)
+            ti.mode = 0o600
+            ti.mtime = 0
+            ti.uid = 0
+            ti.gid = 0
+            tf.addfile(ti, io.BytesIO(data))
     return base64.b64encode(buf.getvalue()) + b"\n"
 
 
@@ -257,8 +252,7 @@ def main():
     tmp_root = tempfile.mkdtemp(prefix="omp-cred-", dir=tmp_base)
     os.chmod(tmp_root, 0o700)
     xdg_config = os.path.join(tmp_root, ".config")
-    os.makedirs(xdg_config, mode=0o700, exist_ok=True)
-    os.chmod(xdg_config, 0o700)
+    private_dir(xdg_config)
 
     gws_dir = os.path.join(xdg_config, "gws")
     slack_dir = os.path.join(xdg_config, "agent-slack")
@@ -287,19 +281,17 @@ def main():
                     f"(seed with: secret AGENT_SLACK_CREDENTIALS --bot {bot or '<BOT>'} --ttl never < ~/.config/agent-slack/credentials.json)\n"
                 )
                 sys.exit(1)
-            _, age_path, _, _ = found
+            _, age_path, _ = found
             raw = age_decrypt(key_file, age_path)
             creds_bytes = decode_slack_credentials(raw)
-            os.makedirs(slack_dir, mode=0o700, exist_ok=True)
-            os.chmod(slack_dir, 0o700)
+            private_dir(slack_dir)
             atomic_write_bytes(os.path.join(slack_dir, "credentials.json"), creds_bytes, mode=0o600)
 
         if "gws" in needs:
-            os.makedirs(gws_dir, mode=0o700, exist_ok=True)
-            os.chmod(gws_dir, 0o700)
+            private_dir(gws_dir)
             found_tar = find_secret(secrets_dir, bot, "GWS_CONFIG_TAR_B64")
             if found_tar is not None:
-                _, age_path, _, gws_orig_meta = found_tar
+                _, age_path, gws_orig_meta = found_tar
                 raw = age_decrypt(key_file, age_path)
                 tar_bytes = base64.b64decode(raw.strip())
                 safe_extract_tar(tar_bytes, gws_dir)
@@ -311,7 +303,7 @@ def main():
                         f"omp-bot-cred-exec: GWS_CONFIG_TAR_B64 (or GWS_CREDENTIALS_JSON) not found in {secrets_dir}\n"
                     )
                     sys.exit(1)
-                _, age_path, _, gws_orig_meta = found_json
+                _, age_path, gws_orig_meta = found_json
                 raw = age_decrypt(key_file, age_path)
                 gws_creds_file = os.path.join(gws_dir, "credentials.json")
                 atomic_write_bytes(gws_creds_file, raw, mode=0o600)
@@ -343,10 +335,7 @@ def main():
                     reseal_secret(secrets_dir, key_file, bot, "GWS_CREDENTIALS_JSON", new_payload, gws_orig_meta)
 
         sys.exit(rc)
-    except ValueError as exc:
-        sys.stderr.write(f"omp-bot-cred-exec: {exc}\n")
-        sys.exit(1)
-    except RuntimeError as exc:
+    except (ValueError, RuntimeError) as exc:
         sys.stderr.write(f"omp-bot-cred-exec: {exc}\n")
         sys.exit(1)
     finally:

@@ -210,6 +210,11 @@ const clock = stamp => {
 };
 
 const hint = answer => (Array.isArray(answer?.pending) && answer.pending.length ? `${answer.pending.length} unacked mention(s) for you; they arrive on your next turn` : "");
+const withHint = (lines: string[], answer) => {
+	const note = hint(answer);
+	if (note) lines.push(note);
+	return lines;
+};
 
 function failure(answer) {
 	const reason = value(answer?.error) || "refused";
@@ -286,9 +291,7 @@ function posted(answer) {
 		else if (answer.reason === "chain_cycle") lines.push("nobody was woken: this reply repeats a wake cycle. The post is stored; don't retry the same cycle.");
 		else lines.push("nobody woken (silent post)");
 	}
-	const note = hint(answer);
-	if (note) lines.push(note);
-	return lines.join("\n");
+	return withHint(lines, answer).join("\n");
 }
 
 function digest(answer, options = {}) {
@@ -321,9 +324,7 @@ function digest(answer, options = {}) {
 	}
 	const rest = posts.length - shown;
 	if (rest > 0) lines.push(searching ? `[+${rest} more matches; narrow the search or ask for a lower limit]` : `[+${rest} more; board_read after_seq=${lastSeq}]`);
-	const note = hint(answer);
-	if (note) lines.push(note);
-	return lines.join("\n");
+	return withHint(lines, answer).join("\n");
 }
 
 function claims(answer) {
@@ -335,9 +336,7 @@ function claims(answer) {
 		const lease = row.done ? "" : ` epoch ${Number(row.epoch) || 1} lease ${clock(row.lease_until)}`;
 		lines.push(`${value(row.unit)} ${state}${lease}${row.mine ? " (yours)" : ""}`);
 	}
-	const note = hint(answer);
-	if (note) lines.push(note);
-	return lines.join("\n");
+	return withHint(lines, answer).join("\n");
 }
 
 function topicOf(unit) {
@@ -660,6 +659,14 @@ const RELEASE_SCHEMA = {
 };
 
 function register(pi) {
+	const badRequest = (text: string) => ({
+		content: [{ type: "text", text }],
+		details: { ok: false, error: "bad_request" },
+	});
+	const toolError = (message: string, suffix = "") => ({
+		content: [{ type: "text", text: `board: ${message}${suffix}` }],
+		details: { ok: false, error: message },
+	});
 	pi.registerTool({
 		name: "board_post",
 		label: "Board post",
@@ -675,10 +682,10 @@ function register(pi) {
 				const topic = value(params?.topic).trim();
 				const body = value(params?.body);
 				const to = (Array.isArray(params?.to) ? params.to : params?.to === undefined ? [] : [params.to]).map(name => value(name).trim()).filter(Boolean);
-				if (!topic) return { content: [{ type: "text", text: "board_post needs a topic" }], details: { ok: false, error: "bad_request" } };
-				if (Buffer.byteLength(topic) > 256) return { content: [{ type: "text", text: "topic is longer than 256 bytes" }], details: { ok: false, error: "bad_request" } };
-				if (!body.trim()) return { content: [{ type: "text", text: "board_post needs a body" }], details: { ok: false, error: "bad_request" } };
-				if (Buffer.byteLength(body) > BODY_MAX) return { content: [{ type: "text", text: `body is ${Buffer.byteLength(body)} bytes; the board caps a post at ${BODY_MAX}` }], details: { ok: false, error: "bad_request" } };
+				if (!topic) return badRequest("board_post needs a topic");
+				if (Buffer.byteLength(topic) > 256) return badRequest("topic is longer than 256 bytes");
+				if (!body.trim()) return badRequest("board_post needs a body");
+				if (Buffer.byteLength(body) > BODY_MAX) return badRequest(`body is ${Buffer.byteLength(body)} bytes; the board caps a post at ${BODY_MAX}`);
 				const routed = route(to);
 				const request: Record<string, unknown> = { op: "post", id, topic, to: routed.to, body };
 				const reply = value(params?.reply_to).trim() || (isSub ? "" : answering);
@@ -698,9 +705,8 @@ function register(pi) {
 				const text = [posted(answer), ...(unrooted ? ["this token may not mint a chain, so the post joined the chain it was already in"] : []), ...routed.notes].join("\n");
 				return { content: [{ type: "text", text }], details: answer };
 			} catch (error) {
-				const message = reason(error);
 				const landed = unsure(error) ? (rooted ? "; it may already be stored as its own chain, so read the board before posting it again" : `; it may already be stored, so board_read id=${id} before retrying`) : "";
-				return { content: [{ type: "text", text: `board: ${message}${landed}` }], details: { ok: false, error: message } };
+				return toolError(reason(error), landed);
 			}
 		},
 	});
@@ -725,8 +731,7 @@ function register(pi) {
 				if (!answer.ok) return { content: [{ type: "text", text: `board: ${failure(answer)}` }], details: answer };
 				return { content: [{ type: "text", text: request.claims ? claims(answer) : digest(answer, { search: request.q !== undefined }) }], details: answer };
 			} catch (error) {
-				const message = reason(error);
-				return { content: [{ type: "text", text: `board: ${message}` }], details: { ok: false, error: message } };
+				return toolError(reason(error));
 			}
 		},
 	});
@@ -741,8 +746,8 @@ function register(pi) {
 		async execute(_callId, params, signal, _onUpdate, ctx) {
 			try {
 				const unit = value(params?.unit).trim();
-				if (!unit) return { content: [{ type: "text", text: "board_claim needs a unit" }], details: { ok: false, error: "bad_request" } };
-				if (Buffer.byteLength(unit) > 256) return { content: [{ type: "text", text: "unit is longer than 256 bytes" }], details: { ok: false, error: "bad_request" } };
+				if (!unit) return badRequest("board_claim needs a unit");
+				if (Buffer.byteLength(unit) > 256) return badRequest("unit is longer than 256 bytes");
 				const topic = topicOf(unit);
 				const state = agent(ctx);
 				const held = state.leases.get(unit);
@@ -760,12 +765,9 @@ function register(pi) {
 				const until = Number(answer.lease_until) || Number(held?.until) || 0;
 				if (epoch) state.leases.set(unit, { epoch, until });
 				const lines = [`holding ${unit} (${topic}) epoch ${epoch}, lease until ${clock(until)}`, "Renew with board_claim before the lease runs out; board_release with done:true when the work is finished."];
-				const note = hint(answer);
-				if (note) lines.push(note);
-				return { content: [{ type: "text", text: lines.join("\n") }], details: answer };
+				return { content: [{ type: "text", text: withHint(lines, answer).join("\n") }], details: answer };
 			} catch (error) {
-				const message = reason(error);
-				return { content: [{ type: "text", text: `board: ${message}` }], details: { ok: false, error: message } };
+				return toolError(reason(error));
 			}
 		},
 	});
@@ -780,7 +782,7 @@ function register(pi) {
 		async execute(_callId, params, signal, _onUpdate, ctx) {
 			try {
 				const unit = value(params?.unit).trim();
-				if (!unit) return { content: [{ type: "text", text: "board_release needs a unit" }], details: { ok: false, error: "bad_request" } };
+				if (!unit) return badRequest("board_release needs a unit");
 				const topic = topicOf(unit);
 				const state = agent(ctx);
 				const held = state.leases.get(unit) ?? (await discover(topic, unit, signal));
@@ -794,12 +796,9 @@ function register(pi) {
 					return { content: [{ type: "text", text: `not released: your lease is stale; ${where}` }], details: answer };
 				}
 				const lines = [`released ${unit}${params?.done === true ? " as done" : ""} (epoch ${Number(answer.epoch) || held.epoch})`];
-				const note = hint(answer);
-				if (note) lines.push(note);
-				return { content: [{ type: "text", text: lines.join("\n") }], details: answer };
+				return { content: [{ type: "text", text: withHint(lines, answer).join("\n") }], details: answer };
 			} catch (error) {
-				const message = reason(error);
-				return { content: [{ type: "text", text: `board: ${message}` }], details: { ok: false, error: message } };
+				return toolError(reason(error));
 			}
 		},
 	});

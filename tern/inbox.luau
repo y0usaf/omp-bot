@@ -775,4 +775,5 @@ end
 
 return {
 	init = init,
+	local_sets = local_sets,
 }

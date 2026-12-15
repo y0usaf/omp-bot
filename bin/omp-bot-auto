@@ -53,19 +53,42 @@ def job_mode(entry):
     return f"box:{guest}" if guest else "box"
 
 
-def load_jobs(args):
-    state = manifest.resolve_state(args.state)
+def load_manifest(state, explicit=None, include_bots=True):
     roster = manifest.load_roster(ROOT, state)
     box_users = manifest.load_box_users()
-    jobs, errors = manifest.load_all_manifests(
+    return manifest.load_all_manifests(
         ROOT,
         state,
         roster,
         box_users,
-        explicit_manifest=args.manifest,
-        include_bot_manifests=not args.no_bot_manifests,
+        explicit_manifest=explicit,
+        include_bot_manifests=include_bots,
     )
+
+
+def load_jobs(args):
+    state = manifest.resolve_state(args.state)
+    jobs, errors = load_manifest(state, args.manifest, not args.no_bot_manifests)
     return state, jobs, errors
+
+
+def report_errors(errors, out=sys.stderr, prefix="manifest error"):
+    for err in errors:
+        out.write(f"{prefix} [{err.get('source')}] {err.get('path')}: {err.get('error')}\n")
+
+
+def log_result(name, future):
+    if future.cancelled():
+        log(f"{name}: canceled")
+        return
+    try:
+        result = future.result()
+        log(
+            f"{name}: {result.get('status')} exit={result.get('exit_code')} "
+            f"{result.get('duration_ms')}ms"
+        )
+    except Exception as exc:
+        log(f"{name}: crashed: {exc}")
 
 
 def render_status(entries):
@@ -137,10 +160,7 @@ def cmd_status(args):
         )
         return 0
     render_status(entries)
-    for err in errors:
-        sys.stderr.write(
-            f"manifest error [{err.get('source')}] {err.get('path')}: {err.get('error')}\n"
-        )
+    report_errors(errors)
     return 0
 
 
@@ -148,10 +168,7 @@ def cmd_run(args):
     state, jobs, errors = load_jobs(args)
     target = next((job for job in jobs if job.get("name") == args.job), None)
     if target is None:
-        for err in errors:
-            sys.stderr.write(
-                f"manifest error [{err.get('source')}] {err.get('path')}: {err.get('error')}\n"
-            )
+        report_errors(errors)
         sys.stderr.write(f"omp-bot-auto: unknown job '{args.job}'\n")
         return 2
     stop_event = threading.Event()
@@ -251,21 +268,10 @@ def cmd_logs(args):
 
 def cmd_validate(args):
     state = manifest.resolve_state(args.state)
-    jobs = []
-    errors = []
     try:
-        roster = manifest.load_roster(ROOT, state)
-        box_users = manifest.load_box_users()
-        jobs, errors = manifest.load_all_manifests(
-            ROOT,
-            state,
-            roster,
-            box_users,
-            explicit_manifest=args.manifest,
-            include_bot_manifests=not args.no_bot_manifests,
-        )
+        jobs, errors = load_manifest(state, args.manifest, not args.no_bot_manifests)
     except Exception as exc:
-        errors = [{"source": "roster", "path": state, "error": str(exc)}]
+        jobs, errors = [], [{"source": "roster", "path": state, "error": str(exc)}]
     warnings = []
     global_path = manifest.resolve_global_manifest_path(ROOT, state, args.manifest)
     if not global_path:
@@ -284,27 +290,13 @@ def cmd_validate(args):
             }
         )
     else:
-        for err in errors:
-            print(f"error [{err.get('source')}] {err.get('path')}: {err.get('error')}")
+        report_errors(errors, sys.stdout, "error")
         for warn in warnings:
             print(f"warning [{warn.get('source')}] {warn.get('warning')}")
         print(
             f"{len(jobs)} job(s) valid, {len(errors)} error(s), {len(warnings)} warning(s)"
         )
     return 0 if not errors else 2
-
-
-def reload_jobs(state, explicit, include_bots):
-    roster = manifest.load_roster(ROOT, state)
-    box_users = manifest.load_box_users()
-    return manifest.load_all_manifests(
-        ROOT,
-        state,
-        roster,
-        box_users,
-        explicit_manifest=explicit,
-        include_bot_manifests=include_bots,
-    )
 
 
 def cmd_daemon(args):
@@ -350,7 +342,7 @@ def cmd_daemon(args):
             jobs = []
             errors = []
             try:
-                jobs, errors = reload_jobs(state, args.manifest, include_bots)
+                jobs, errors = load_manifest(state, args.manifest, include_bots)
             except Exception as exc:
                 log(f"manifest reload failed: {exc}")
             current_errors = set()
@@ -365,17 +357,9 @@ def cmd_daemon(args):
                     log(f"manifest error [{key[0]}] {key[1]}: {key[2]}")
             seen_errors = current_errors
             for name, future in list(active.items()):
-                if not future.done():
-                    continue
-                del active[name]
-                try:
-                    result = future.result()
-                    log(
-                        f"{name}: {result.get('status')} exit={result.get('exit_code')} "
-                        f"{result.get('duration_ms')}ms"
-                    )
-                except Exception as exc:
-                    log(f"{name}: crashed: {exc}")
+                if future.done():
+                    del active[name]
+                    log_result(name, future)
             now = schedule.utc_now()
             for job in jobs:
                 name = job.get("name")
@@ -425,19 +409,8 @@ def cmd_daemon(args):
         except Exception as exc:
             log(f"executor shutdown failed: {exc}")
         for name, future in active.items():
-            if not future.done():
-                continue
-            if future.cancelled():
-                log(f"{name}: canceled")
-                continue
-            try:
-                result = future.result()
-                log(
-                    f"{name}: {result.get('status')} exit={result.get('exit_code')} "
-                    f"{result.get('duration_ms')}ms"
-                )
-            except Exception as exc:
-                log(f"{name}: crashed: {exc}")
+            if future.done():
+                log_result(name, future)
         for db_handle, label in ((conn, "database"), (read_conn, "read database")):
             try:
                 db_handle.close()

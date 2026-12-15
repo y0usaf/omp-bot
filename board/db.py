@@ -232,6 +232,16 @@ def _cap(rows, limit, max_bytes, newest):
     return kept, truncated
 
 
+def _select_posts(conn, sql, params, topic, order, limit):
+    params = list(params)
+    if topic:
+        sql += " AND p.topic = ?"
+        params.append(topic)
+    sql += f" ORDER BY p.seq {order} LIMIT ?"
+    params.append(limit + 1)
+    return conn.execute(sql, params).fetchall()
+
+
 class Board:
     def __init__(
         self,
@@ -354,6 +364,31 @@ class Board:
         if acls is None:
             return True
         return acl_allows(acls, topic)
+
+    def _reply(self, conn, bot, **fields):
+        return {"ok": True, **fields, "pending": self._pending(conn, bot)}
+
+    def _target(self, ident, req):
+        bot = ident["bot"]
+        hid = req.get("holder_id")
+        if not isinstance(hid, str) or not ulid.is_valid_ulid(hid):
+            raise BoardError("bad_request", "holder_id must be a ULID")
+        unit = _unit(req.get("unit"))
+        topic = _topic(derive_topic(unit))
+        given = req.get("topic")
+        if given and given != topic:
+            raise BoardError("bad_request", "topic does not match unit")
+        if not acl_allows(ident["write"], topic):
+            raise BoardError("forbidden", "no write access to topic")
+        return bot, hid, unit, topic
+
+    def _read_topic(self, ident, value):
+        if value is None or value == "":
+            return ""
+        topic = _topic(value)
+        if not acl_allows(ident["read"], topic):
+            raise BoardError("forbidden", "no read access to topic")
+        return topic
 
     def _recipients(self, value, bot, topic):
         if value is None:
@@ -555,26 +590,18 @@ class Board:
         }
 
     def _stream(self, conn, acl_sql, acl_params, topic, after, limit, max_bytes):
-        sql = "SELECT p.* FROM posts p WHERE p.seq > ? AND " + acl_sql
-        params = [after] + acl_params
-        if topic:
-            sql += " AND p.topic = ?"
-            params.append(topic)
-        sql += " ORDER BY p.seq LIMIT ?"
-        params.append(limit + 1)
-        rows = conn.execute(sql, params).fetchall()
+        rows = _select_posts(
+            conn, "SELECT p.* FROM posts p WHERE p.seq > ? AND " + acl_sql,
+            [after] + acl_params, topic, "ASC", limit,
+        )
         kept, truncated = _cap(rows, limit, max_bytes, False)
         return kept, truncated, (kept[-1]["seq"] if kept else after)
 
     def _recent(self, conn, acl_sql, acl_params, topic, limit, max_bytes):
-        sql = "SELECT p.* FROM posts p WHERE " + acl_sql
-        params = list(acl_params)
-        if topic:
-            sql += " AND p.topic = ?"
-            params.append(topic)
-        sql += " ORDER BY p.seq DESC LIMIT ?"
-        params.append(limit + 1)
-        rows = conn.execute(sql, params).fetchall()
+        rows = _select_posts(
+            conn, "SELECT p.* FROM posts p WHERE " + acl_sql,
+            acl_params, topic, "DESC", limit,
+        )
         kept, truncated = _cap(rows, limit, max_bytes, True)
         return kept, truncated, (kept[-1]["seq"] if kept else 0)
 
@@ -586,17 +613,11 @@ class Board:
         if not query.strip():
             return [], False, 0
         match = '"' + query.replace('"', '""') + '"'
-        sql = (
-            "SELECT p.* FROM posts_fts JOIN posts p ON p.seq = posts_fts.rowid "
-            "WHERE posts_fts MATCH ? AND " + acl_sql
+        rows = _select_posts(
+            conn,
+            "SELECT p.* FROM posts_fts JOIN posts p ON p.seq = posts_fts.rowid WHERE posts_fts MATCH ? AND " + acl_sql,
+            [match] + acl_params, topic, "DESC", limit,
         )
-        params = [match] + acl_params
-        if topic:
-            sql += " AND p.topic = ?"
-            params.append(topic)
-        sql += " ORDER BY p.seq DESC LIMIT ?"
-        params.append(limit + 1)
-        rows = conn.execute(sql, params).fetchall()
         kept, truncated = _cap(rows, limit, max_bytes, True)
         return kept, truncated, (kept[-1]["seq"] if kept else 0)
 
@@ -609,13 +630,7 @@ class Board:
         limit = _clamp(req.get("limit"), 1, READ_LIMIT_MAX, READ_LIMIT_DEFAULT)
         max_bytes = _clamp_bytes(req.get("max_bytes"))
         acl_sql, acl_params = _acl_sql(ident["read"], "p")
-        topic = req.get("topic")
-        if topic is not None and topic != "":
-            topic = _topic(topic)
-            if not acl_allows(ident["read"], topic):
-                raise BoardError("forbidden", "no read access to topic")
-        else:
-            topic = ""
+        topic = self._read_topic(ident, req.get("topic"))
         if req.get("q") is not None:
             rows, truncated, after = self._search(
                 conn, acl_sql, acl_params, req["q"], topic, limit, max_bytes
@@ -653,11 +668,8 @@ class Board:
             "FROM claims c WHERE " + acl_sql
         )
         params = list(acl_params)
-        topic = req.get("topic")
-        if topic is not None and topic != "":
-            topic = _topic(topic)
-            if not acl_allows(ident["read"], topic):
-                raise BoardError("forbidden", "no read access to topic")
+        topic = self._read_topic(ident, req.get("topic"))
+        if topic:
             sql += " AND c.topic = ?"
             params.append(topic)
         sql += " ORDER BY c.topic, c.unit LIMIT ?"
@@ -689,54 +701,26 @@ class Board:
             "SELECT holder, holder_id, epoch, lease_until, done FROM claims WHERE topic = ? AND unit = ?",
             (topic, unit),
         ).fetchone()
-        pending = self._pending(conn, bot)
         if row is None:
-            return {
-                "ok": True,
-                "acquired": False,
-                "reason": "missing",
-                "holder": "",
-                "epoch": 0,
-                "lease_until": 0,
-                "done": 0,
-                "mine": False,
-                "pending": pending,
-            }
+            return self._reply(
+                conn, bot, acquired=False, reason="missing", holder="",
+                epoch=0, lease_until=0, done=0, mine=False,
+            )
         mine = row["holder"] == bot and row["holder_id"] == hid
         if retry and row["done"] == 0 and mine:
-            return {
-                "ok": True,
-                "acquired": True,
-                "holder": row["holder"],
-                "epoch": row["epoch"],
-                "lease_until": row["lease_until"],
-                "mine": True,
-                "pending": pending,
-            }
-        return {
-            "ok": True,
-            "acquired": False,
-            "reason": "done" if row["done"] else ("stale" if mine else "held"),
-            "holder": row["holder"],
-            "epoch": row["epoch"],
-            "lease_until": row["lease_until"],
-            "done": row["done"],
-            "mine": mine,
-            "pending": pending,
-        }
+            return self._reply(
+                conn, bot, acquired=True, holder=row["holder"], epoch=row["epoch"],
+                lease_until=row["lease_until"], mine=True,
+            )
+        return self._reply(
+            conn, bot, acquired=False,
+            reason="done" if row["done"] else ("stale" if mine else "held"),
+            holder=row["holder"], epoch=row["epoch"], lease_until=row["lease_until"],
+            done=row["done"], mine=mine,
+        )
 
     def claim(self, ident, req):
-        bot = ident["bot"]
-        hid = req.get("holder_id")
-        if not isinstance(hid, str) or not ulid.is_valid_ulid(hid):
-            raise BoardError("bad_request", "holder_id must be a ULID")
-        unit = _unit(req.get("unit"))
-        topic = _topic(derive_topic(unit))
-        given = req.get("topic")
-        if given and given != topic:
-            raise BoardError("bad_request", "topic does not match unit")
-        if not acl_allows(ident["write"], topic):
-            raise BoardError("forbidden", "no write access to topic")
+        bot, hid, unit, topic = self._target(ident, req)
         epoch = _epoch(req.get("epoch"), 0, 0)
         reopen = _flag(req.get("reopen"), "reopen")
         ttl = _clamp(req.get("ttl_ms"), TTL_MIN, TTL_MAX, TTL_DEFAULT)
@@ -752,16 +736,10 @@ class Board:
                 if row is None:
                     return self._claim_state(conn, topic, unit, bot, hid, False)
                 self._audit(conn, bot, topic, f"claim reopen {unit} epoch={row['epoch']}", now)
-                return {
-                    "ok": True,
-                    "acquired": True,
-                    "reopened": True,
-                    "holder": bot,
-                    "epoch": row["epoch"],
-                    "lease_until": lease,
-                    "mine": True,
-                    "pending": self._pending(conn, bot),
-                }
+                return self._reply(
+                    conn, bot, acquired=True, reopened=True, holder=bot,
+                    epoch=row["epoch"], lease_until=lease, mine=True,
+                )
             if epoch <= 0:
                 row = conn.execute(
                     "INSERT INTO claims (topic, unit, holder, holder_id, epoch, lease_until, done) "
@@ -775,15 +753,10 @@ class Board:
                 ).fetchone()
                 if row is None:
                     return self._claim_state(conn, topic, unit, bot, hid, True)
-                return {
-                    "ok": True,
-                    "acquired": True,
-                    "holder": bot,
-                    "epoch": row["epoch"],
-                    "lease_until": row["lease_until"],
-                    "mine": True,
-                    "pending": self._pending(conn, bot),
-                }
+                return self._reply(
+                    conn, bot, acquired=True, holder=bot,
+                    epoch=row["epoch"], lease_until=row["lease_until"], mine=True,
+                )
             row = conn.execute(
                 "UPDATE claims SET lease_until = ? WHERE topic = ? AND unit = ? AND holder = ? "
                 "AND holder_id = ? AND holder_id != '' AND epoch = ? AND done = 0 "
@@ -792,29 +765,13 @@ class Board:
             ).fetchone()
             if row is None:
                 return self._claim_state(conn, topic, unit, bot, hid, False)
-            return {
-                "ok": True,
-                "acquired": True,
-                "renewed": True,
-                "holder": bot,
-                "epoch": row["epoch"],
-                "lease_until": row["lease_until"],
-                "mine": True,
-                "pending": self._pending(conn, bot),
-            }
+            return self._reply(
+                conn, bot, acquired=True, renewed=True, holder=bot,
+                epoch=row["epoch"], lease_until=row["lease_until"], mine=True,
+            )
 
     def release(self, ident, req):
-        bot = ident["bot"]
-        hid = req.get("holder_id")
-        if not isinstance(hid, str) or not ulid.is_valid_ulid(hid):
-            raise BoardError("bad_request", "holder_id must be a ULID")
-        unit = _unit(req.get("unit"))
-        topic = _topic(derive_topic(unit))
-        given = req.get("topic")
-        if given and given != topic:
-            raise BoardError("bad_request", "topic does not match unit")
-        if not acl_allows(ident["write"], topic):
-            raise BoardError("forbidden", "no write access to topic")
+        bot, hid, unit, topic = self._target(ident, req)
         epoch = _epoch(req.get("epoch"), 0, 0)
         done = 1 if _flag(req.get("done"), "done") else 0
         with self._write() as conn:
@@ -827,35 +784,19 @@ class Board:
                 (done, done, done, topic, unit, bot, hid, epoch),
             ).fetchone()
             if row is not None:
-                return {
-                    "ok": True,
-                    "released": True,
-                    "epoch": row["epoch"],
-                    "pending": self._pending(conn, bot),
-                }
+                return self._reply(conn, bot, released=True, epoch=row["epoch"])
             current = conn.execute(
                 "SELECT holder, epoch, done FROM claims WHERE topic = ? AND unit = ?",
                 (topic, unit),
             ).fetchone()
             if current is None:
-                return {
-                    "ok": True,
-                    "released": False,
-                    "reason": "missing",
-                    "holder": "",
-                    "epoch": 0,
-                    "done": 0,
-                    "pending": self._pending(conn, bot),
-                }
-            return {
-                "ok": True,
-                "released": False,
-                "reason": "stale",
-                "holder": current["holder"],
-                "epoch": current["epoch"],
-                "done": current["done"],
-                "pending": self._pending(conn, bot),
-            }
+                return self._reply(
+                    conn, bot, released=False, reason="missing", holder="", epoch=0, done=0,
+                )
+            return self._reply(
+                conn, bot, released=False, reason="stale", holder=current["holder"],
+                epoch=current["epoch"], done=current["done"],
+            )
 
     def wake(self, ident, req):
         action = req.get("action") or "pull"

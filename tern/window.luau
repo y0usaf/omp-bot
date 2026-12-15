@@ -1063,35 +1063,7 @@ local function show_remote(bots: { Bot })
 	show_remote_marks(bots)
 end
 
-local function local_sets(cx: WindowCx): ({ [number]: boolean }?, { [number]: boolean }?)
-	if not cx.hosts then
-		return nil, nil
-	end
-	local ok, list = pcall(function()
-		return cx.hosts:list()
-	end)
-	if not ok or type(list) ~= "table" then
-		return nil, nil
-	end
-	local sessions: { [number]: boolean } = {}
-	local panes: { [number]: boolean } = {}
-	local found = false
-	for _, host in ipairs(list) do
-		if host.kind == "local" then
-			found = true
-			for _, id in ipairs(host.sessions or {}) do
-				sessions[id] = true
-			end
-			for _, id in ipairs(host.panes or {}) do
-				panes[id] = true
-			end
-		end
-	end
-	if not found then
-		return nil, nil
-	end
-	return sessions, panes
-end
+local local_sets = inbox.local_sets
 
 local function is_local_tab(tab: any, sessions: { [number]: boolean }?, panes: { [number]: boolean }?): boolean
 	if sessions and tab.session ~= nil then
@@ -1489,6 +1461,15 @@ local function stage(cx: WindowCx)
 	end
 end
 
+local function state_env(): { [string]: string }
+	local env = {}
+	local state = tern.getenv("OMP_BOT_STATE")
+	if state then
+		env.OMP_BOT_STATE = state
+	end
+	return env
+end
+
 local function create(cx: WindowCx, bots: { Bot })
 	cx:prompt({ placeholder = "Name your bot", icon = "sparkle", action = "create" }):next(function(name, _, cx2)
 		name = name and name:match("^%s*(.-)%s*$")
@@ -1535,12 +1516,7 @@ local function create(cx: WindowCx, bots: { Bot })
 					if pane then
 						cx3.layout:close(pane)
 					end
-					local env = {}
-					local state = tern.getenv("OMP_BOT_STATE")
-					if state then
-						env.OMP_BOT_STATE = state
-					end
-					tern.process.run({ ROOT .. "/bin/omp-bot-remove", name }, { env = env, timeout_ms = 30000 }, function(result, cx4)
+					tern.process.run({ ROOT .. "/bin/omp-bot-remove", name }, { env = state_env(), timeout_ms = 30000 }, function(result, cx4)
 						if not cx4 then
 							return
 						end
@@ -1633,12 +1609,7 @@ local function remove_bot(cx: WindowCx)
 			if pane then
 				cx3.layout:close(pane)
 			end
-			local env = {}
-			local state = tern.getenv("OMP_BOT_STATE")
-			if state then
-				env.OMP_BOT_STATE = state
-			end
-			tern.process.run({ ROOT .. "/bin/omp-bot-remove", name }, { env = env, timeout_ms = 30000 }, function(result, cx4)
+			tern.process.run({ ROOT .. "/bin/omp-bot-remove", name }, { env = state_env(), timeout_ms = 30000 }, function(result, cx4)
 				if result.status == 0 then
 					show(roster())
 					if cx4 then
@@ -1652,14 +1623,6 @@ local function remove_bot(cx: WindowCx)
 	end)
 end
 
-local function state_env(): { [string]: string }
-	local env = {}
-	local state = tern.getenv("OMP_BOT_STATE")
-	if state then
-		env.OMP_BOT_STATE = state
-	end
-	return env
-end
 local function pick_faces(cx: WindowCx, opts: any, faces: { Bot }): any
 	local n = #faces
 	local rules = {}

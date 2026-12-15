@@ -334,11 +334,8 @@ class Server:
                 return {"ok": False, "error": "busy"}, False
             log(f"sqlite error: {exc!r}")
             return {"ok": False, "error": "internal"}, False
-        except sqlite3.Error as exc:
-            log(f"sqlite error: {exc!r}")
-            return {"ok": False, "error": "internal"}, False
-        except OSError as exc:
-            log(f"socket error: {exc!r}")
+        except (sqlite3.Error, OSError) as exc:
+            log(f"{'sqlite' if isinstance(exc, sqlite3.Error) else 'socket'} error: {exc!r}")
             return {"ok": False, "error": "internal"}, False
         except Exception as exc:
             log(f"internal error: {exc!r}")
