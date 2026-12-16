@@ -1,8 +1,24 @@
---!strict
-
 local SETTLE_MS = 8000
-local ACTIVE: { [string]: boolean } = { thinking = true, streaming = true, working = true, searching = true, writing = true, sending = true, pending = true, stumbled = true, blocked = true }
-local KNOWN: { [string]: boolean } = { finished = true, failed = true, idle = true, sleepy = true, ["poke-spin"] = true, ["poke-bounce"] = true, ["poke-nod"] = true }
+local ACTIVE: { [string]: boolean } = {
+	thinking = true,
+	streaming = true,
+	working = true,
+	searching = true,
+	writing = true,
+	sending = true,
+	pending = true,
+	stumbled = true,
+	blocked = true,
+}
+local KNOWN: { [string]: boolean } = {
+	finished = true,
+	failed = true,
+	idle = true,
+	sleepy = true,
+	["poke-spin"] = true,
+	["poke-bounce"] = true,
+	["poke-nod"] = true,
+}
 for mood in ACTIVE do
 	KNOWN[mood] = true
 end
@@ -24,7 +40,17 @@ local QUIET = ":not([data-st='working']):not([data-st='waiting']):not([data-st='
 local CALM_ENV = tern.getenv("OMP_BOT_STILL")
 local STILL_ON = CALM_ENV ~= nil and CALM_ENV ~= "" and CALM_ENV ~= "0"
 
-type Mind = { base: string, since: number, anim_since: number, ends: number?, shot: string?, shot_at: number, shot_ends: number, bridged: boolean, shape: string }
+type Mind = {
+	base: string,
+	since: number,
+	anim_since: number,
+	ends: number?,
+	shot: string?,
+	shot_at: number,
+	shot_ends: number,
+	bridged: boolean,
+	shape: string,
+}
 type Phase = { mood: string, at: number }
 type Deps = { hash: (string) -> number, manifest: (string) -> any, epoch: number }
 
@@ -77,9 +103,24 @@ local function whole(raw: string): string
 	if rows == 0 then
 		return raw
 	end
-	return (raw:gsub('url%("([^"]-)%.(%d+)%.svgz"%);background%-size:([%d.]+)em %d+em;background%-position:(%-?[%d.]+)em (%-?[%d.]+)em', function(file, k, cols, x, y)
-		return 'url("' .. file .. '.svgz");background-size:' .. cols .. "em " .. rows .. "em;background-position:" .. x .. "em " .. num((tonumber(y) :: number) - (tonumber(k) :: number) * ROWS) .. "em"
-	end))
+	return (
+		raw:gsub(
+			'url%("([^"]-)%.(%d+)%.svgz"%);background%-size:([%d.]+)em %d+em;background%-position:(%-?[%d.]+)em (%-?[%d.]+)em',
+			function(file, k, cols, x, y)
+				return 'url("'
+					.. file
+					.. '.svgz");background-size:'
+					.. cols
+					.. "em "
+					.. rows
+					.. "em;background-position:"
+					.. x
+					.. "em "
+					.. num((tonumber(y) :: number) - (tonumber(k) :: number) * ROWS)
+					.. "em"
+			end
+		)
+	)
 end
 
 local dirty: { [string]: boolean } = {}
@@ -134,7 +175,17 @@ end
 local function mind(name: string, now: number, shape: string): Mind
 	local m = minds[name]
 	if not m then
-		m = { base = "idle", since = now, anim_since = now, ends = nil, shot = nil, shot_at = 0, shot_ends = 0, bridged = false, shape = shape }
+		m = {
+			base = "idle",
+			since = now,
+			anim_since = now,
+			ends = nil,
+			shot = nil,
+			shot_at = 0,
+			shot_ends = 0,
+			bridged = false,
+			shape = shape,
+		}
 		minds[name] = m
 	end
 	m.shape = shape
@@ -201,7 +252,14 @@ local function finish(name: string, result: string, shape: string, now: number):
 	end
 	local manifest = deps.manifest(shape)
 	local prog = manifest.programs[mood]
-	return set(name, mood, shape, now, false, now + math.max(SETTLE_MS, (prog and seconds(manifest, prog.intro) or 0) * 1000))
+	return set(
+		name,
+		mood,
+		shape,
+		now,
+		false,
+		now + math.max(SETTLE_MS, (prog and seconds(manifest, prog.intro) or 0) * 1000)
+	)
 end
 
 local function greet(name: string, shape: string, now: number): boolean
@@ -295,10 +353,17 @@ local function fidget_loop(shape: string, clip: string, period: number, flip: bo
 	if #stops == 0 then
 		return nil
 	end
-	local rest = "{background-image:url(\"marks/" .. shape .. "/rest.svgz\");background-size:1em 1em;background-position:0em 0em;animation-timing-function:step-end}"
+	local rest = '{background-image:url("marks/'
+		.. shape
+		.. '/rest.svgz");background-size:1em 1em;background-position:0em 0em;animation-timing-function:step-end}'
 	stops[#stops + 1] = num(100 * d / period) .. "%" .. rest
 	stops[#stops + 1] = "100%" .. rest
-	return keyframes(shape, "omp-bot-fidget-" .. shape .. "-" .. clip .. "-" .. tostring(period), "{" .. table.concat(stops) .. "}", flip)
+	return keyframes(
+		shape,
+		"omp-bot-fidget-" .. shape .. "-" .. clip .. "-" .. tostring(period),
+		"{" .. table.concat(stops) .. "}",
+		flip
+	)
 end
 
 local function breath(shape: string, flip: boolean): string?
@@ -309,8 +374,17 @@ local function breath(shape: string, flip: boolean): string?
 	if not image then
 		return nil
 	end
-	local frame = "background-image:url(\"" .. image .. "\");animation-timing-function:ease-in-out;"
-	return keyframes(shape, "omp-bot-breathe-" .. shape, "{0%,100%{" .. frame .. "background-size:1em 1em;background-position:0em 0em}50%{" .. frame .. "background-size:1.05em 0.93em;background-position:-0.025em 0.07em}}", flip)
+	local frame = 'background-image:url("' .. image .. '");animation-timing-function:ease-in-out;'
+	return keyframes(
+		shape,
+		"omp-bot-breathe-" .. shape,
+		"{0%,100%{"
+			.. frame
+			.. "background-size:1em 1em;background-position:0em 0em}50%{"
+			.. frame
+			.. "background-size:1.05em 0.93em;background-position:-0.025em 0.07em}}",
+		flip
+	)
 end
 
 local function program(manifest: any, mood: string, name: string): ({ string }?, { string }?)
@@ -327,7 +401,15 @@ local function program(manifest: any, mood: string, name: string): ({ string }?,
 	return prog.intro, prog.loop
 end
 
-local function phase_anims(shape: string, name: string, mood: string, start: number, last: boolean, now: number, flip: boolean): { string }
+local function phase_anims(
+	shape: string,
+	name: string,
+	mood: string,
+	start: number,
+	last: boolean,
+	now: number,
+	flip: boolean
+): { string }
 	local manifest = deps.manifest(shape)
 	local out = {}
 	if mood == "idle" then
@@ -372,7 +454,12 @@ local function phase_anims(shape: string, name: string, mood: string, start: num
 	elseif last then
 		for _, key in ipairs(loop :: { string }) do
 			local seg = manifest.segments[key]
-			out[#out + 1] = twin(shape, seg.name, flip) .. " " .. num(seg.frames / manifest.fps) .. "s linear " .. num(at) .. "s infinite forwards"
+			out[#out + 1] = twin(shape, seg.name, flip)
+				.. " "
+				.. num(seg.frames / manifest.fps)
+				.. "s linear "
+				.. num(at)
+				.. "s infinite forwards"
 		end
 	end
 	return out
@@ -402,7 +489,15 @@ local function frame(shape: string, key: string, at: number): string?
 		end
 		row %= ROWS
 	end
-	return "background-image: url(\"" .. image .. "\"); background-size: " .. size .. "; background-position: " .. num(-(k % cols)) .. "em " .. num(-row) .. "em;"
+	return 'background-image: url("'
+		.. image
+		.. '"); background-size: '
+		.. size
+		.. "; background-position: "
+		.. num(-(k % cols))
+		.. "em "
+		.. num(-row)
+		.. "em;"
 end
 
 local function pose(shape: string, mood: string, name: string): string
@@ -419,7 +514,12 @@ local function pose(shape: string, mood: string, name: string): string
 			got = frame(shape, intro[#intro], 0.5)
 		end
 	end
-	return got or ("background-image: url(\"marks/" .. shape .. "/rest.svgz\"); background-size: 1em 1em; background-position: 0 0;")
+	return got
+		or (
+			'background-image: url("marks/'
+			.. shape
+			.. '/rest.svgz"); background-size: 1em 1em; background-position: 0 0;'
+		)
 end
 
 local function build(name: string, shape: string, card: string, list: { Phase }, now: number, flip: boolean): { string }
@@ -438,7 +538,11 @@ local function build(name: string, shape: string, card: string, list: { Phase },
 	local marks = MARKS .. card .. (gated and QUIET or "") .. "::before"
 	local fixed = "animation: none; " .. pose(shape, list[#list].mood, name)
 	return {
-		ROOT .. marks .. " { " .. (STILL_ON and fixed or ("animation: " .. table.concat(anims, ", ") .. "; animation-play-state: running;")) .. " }",
+		ROOT
+			.. marks
+			.. " { "
+			.. (STILL_ON and fixed or ("animation: " .. table.concat(anims, ", ") .. "; animation-play-state: running;"))
+			.. " }",
 		STILL .. marks .. " { " .. fixed .. " }",
 		"@media (prefers-reduced-motion: reduce) { " .. CALM .. marks .. " { " .. fixed .. " } }",
 	}
@@ -452,13 +556,26 @@ local function fallback(shape: string, card: string, flip: boolean, now: number)
 		local period = seg.frames / manifest.fps
 		local sel = MARKS .. card .. "[data-st='waiting']::before"
 		local fixed = "animation: none; " .. pose(shape, "blocked", "")
-		local moving = "animation: " .. twin(shape, seg.name, flip) .. " " .. num(period) .. "s linear " .. num(-(((now - deps.epoch) / 1000) % period)) .. "s infinite; animation-play-state: running;"
+		local moving = "animation: "
+			.. twin(shape, seg.name, flip)
+			.. " "
+			.. num(period)
+			.. "s linear "
+			.. num(-(((now - deps.epoch) / 1000) % period))
+			.. "s infinite; animation-play-state: running;"
 		rules[#rules + 1] = FALLBACK .. sel .. " { " .. (STILL_ON and fixed or moving) .. " }"
 		rules[#rules + 1] = FALLBACK_STILL .. sel .. " { " .. fixed .. " }"
 		rules[#rules + 1] = "@media (prefers-reduced-motion: reduce) { " .. FALLBACK .. sel .. " { " .. fixed .. " } }"
 	end
 	for _, at in ipairs({ { "failed", "failed" }, { "done", "finished" } }) do
-		rules[#rules + 1] = FALLBACK .. MARKS .. card .. "[data-st='" .. at[1] .. "']::before { animation: none; " .. pose(shape, at[2], "") .. " }"
+		rules[#rules + 1] = FALLBACK
+			.. MARKS
+			.. card
+			.. "[data-st='"
+			.. at[1]
+			.. "']::before { animation: none; "
+			.. pose(shape, at[2], "")
+			.. " }"
 	end
 	return rules
 end
@@ -514,7 +631,15 @@ local function snapshot(now: number): { [string]: any }
 	for name, m in minds do
 		local mood, since = effective(name, now)
 		local clip, period, offset = fidget(name)
-		out[name] = { mood = mood, at = since, since = m.since, base = base_of(m, now), bridged = m.bridged, fidget = { clip = clip, period = period, offset = offset }, working = variant(name, deps.manifest(m.shape)) }
+		out[name] = {
+			mood = mood,
+			at = since,
+			since = m.since,
+			base = base_of(m, now),
+			bridged = m.bridged,
+			fidget = { clip = clip, period = period, offset = offset },
+			working = variant(name, deps.manifest(m.shape)),
+		}
 	end
 	return out
 end

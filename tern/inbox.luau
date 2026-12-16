@@ -1,5 +1,3 @@
---!strict
-
 local ui = tern.ui
 
 local TITLE = "Ask Inbox"
@@ -417,7 +415,13 @@ local function init(deps: Deps)
 					local cached = file_cache[path]
 
 					if cached and complete == cached.len and head == cached.head and tail == cached.tail then
-					elseif cached and complete > cached.len and cached.len > 0 and raw:sub(1, math.min(256, cached.len)) == cached.head and raw:sub(math.max(1, cached.len - 255), cached.len) == cached.tail then
+					elseif
+						cached
+						and complete > cached.len
+						and cached.len > 0
+						and raw:sub(1, math.min(256, cached.len)) == cached.head
+						and raw:sub(math.max(1, cached.len - 255), cached.len) == cached.tail
+					then
 						parse_lines(raw:sub(cached.len + 1, complete), cached.by_id)
 						cached.len = complete
 						cached.head = head
@@ -440,7 +444,13 @@ local function init(deps: Deps)
 					local map = overlay or source
 
 					for _, rec in map do
-						if type(rec) == "table" and rec.kind == "question" and rec.status == "pending" and type(rec.question) == "string" and rec.question ~= "" then
+						if
+							type(rec) == "table"
+							and rec.kind == "question"
+							and rec.status == "pending"
+							and type(rec.question) == "string"
+							and rec.question ~= ""
+						then
 							local opts: { InboxOption } = {}
 							if type(rec.options) == "table" then
 								for _, o in ipairs(rec.options) do
@@ -453,7 +463,11 @@ local function init(deps: Deps)
 								end
 							end
 							local advice: InboxAdvice? = nil
-							if type(rec.advice) == "table" and type(rec.advice.reason) == "string" and rec.advice.reason ~= "" then
+							if
+								type(rec.advice) == "table"
+								and type(rec.advice.reason) == "string"
+								and rec.advice.reason ~= ""
+							then
 								advice = {
 									by = type(rec.advice.by) == "string" and rec.advice.by or nil,
 									choice = type(rec.advice.choice) == "number" and rec.advice.choice or nil,
@@ -506,21 +520,36 @@ local function init(deps: Deps)
 
 	local function build_view(items: { InboxItem }, states: { [string]: "open" | "closed" | "unknown" }): Node
 		local total = #items
-		local count_label = total == 0 and "All clear" or (total == 1 and "1 pending" or (tostring(total) .. " pending"))
-		local head = with(ui.row({
-			with(ui.row({
-				with(ui.text({ ui.span(TITLE, "strong") }), { role = "omp.inbox.title" }),
-				ui.badge(count_label, total > 0 and "accent" or "muted"),
-			}), { role = "omp.inbox.head.left" }),
-			ui.button("Refresh", { icon = "fetch", variant = "quiet", actions = { click = "refresh" } }),
-		}), { role = "omp.inbox.head" })
+		local count_label = total == 0 and "All clear"
+			or (total == 1 and "1 pending" or (tostring(total) .. " pending"))
+		local head = with(
+			ui.row({
+				with(
+					ui.row({
+						with(ui.text({ ui.span(TITLE, "strong") }), { role = "omp.inbox.title" }),
+						ui.badge(count_label, total > 0 and "accent" or "muted"),
+					}),
+					{ role = "omp.inbox.head.left" }
+				),
+				ui.button("Refresh", { icon = "fetch", variant = "quiet", actions = { click = "refresh" } }),
+			}),
+			{ role = "omp.inbox.head" }
+		)
 
 		local body_nodes: { Node } = {}
 		if total == 0 then
-			body_nodes[#body_nodes + 1] = with(ui.col({
-				with(ui.text({ ui.span("No pending questions", "strong") }), { role = "omp.inbox.empty.title" }),
-				with(ui.text({ ui.span("Pending questions from bots/*/inbox.jsonl appear here newest-first.", "muted") }), { role = "omp.inbox.empty.sub" }),
-			}), { role = "omp.inbox.empty" })
+			body_nodes[#body_nodes + 1] = with(
+				ui.col({
+					with(ui.text({ ui.span("No pending questions", "strong") }), { role = "omp.inbox.empty.title" }),
+					with(
+						ui.text({
+							ui.span("Pending questions from bots/*/inbox.jsonl appear here newest-first.", "muted"),
+						}),
+						{ role = "omp.inbox.empty.sub" }
+					),
+				}),
+				{ role = "omp.inbox.empty" }
+			)
 		else
 			local limit = math.min(total, MAX_ITEMS)
 			for i = 1, limit do
@@ -543,7 +572,8 @@ local function init(deps: Deps)
 				end
 				local ts_str = format_ts(item.ts ~= "" and item.ts or item.created)
 				if ts_str ~= "" then
-					meta_children[#meta_children + 1] = with(ui.text({ ui.span(ts_str, "dim mono") }), { role = "omp.inbox.ts" })
+					meta_children[#meta_children + 1] =
+						with(ui.text({ ui.span(ts_str, "dim mono") }), { role = "omp.inbox.ts" })
 				end
 
 				local card_children: { Node } = {
@@ -552,18 +582,22 @@ local function init(deps: Deps)
 				}
 
 				if item.context and item.context ~= "" and norm_ws(item.context) ~= HARNESS_HINT then
-					card_children[#card_children + 1] = with(
-						ui.text({ ui.span(clip(item.context, 180), "muted") }),
-						{ role = "omp.inbox.context" }
-					)
+					card_children[#card_children + 1] =
+						with(ui.text({ ui.span(clip(item.context, 180), "muted") }), { role = "omp.inbox.context" })
 				end
 
 				if item.advice and item.advice.reason then
 					local adv_prefix = item.advice.label and (item.advice.label .. " — ") or ""
-					card_children[#card_children + 1] = with(ui.row({
-						ui.badge("Goldfish", "muted"),
-						with(ui.text({ ui.span(clip(adv_prefix .. item.advice.reason, 180), "muted") }), { role = "omp.inbox.advice.text" }),
-					}), { role = "omp.inbox.advice" })
+					card_children[#card_children + 1] = with(
+						ui.row({
+							ui.badge("Goldfish", "muted"),
+							with(
+								ui.text({ ui.span(clip(adv_prefix .. item.advice.reason, 180), "muted") }),
+								{ role = "omp.inbox.advice.text" }
+							),
+						}),
+						{ role = "omp.inbox.advice" }
+					)
 				end
 
 				if #item.options > 0 then
@@ -582,17 +616,21 @@ local function init(deps: Deps)
 						end
 					end
 					if #item.options > opt_limit then
-						opt_spans[#opt_spans + 1] = ui.span("  +" .. tostring(#item.options - opt_limit) .. " more", "dim")
+						opt_spans[#opt_spans + 1] =
+							ui.span("  +" .. tostring(#item.options - opt_limit) .. " more", "dim")
 					end
 					card_children[#card_children + 1] = with(ui.text(opt_spans), { role = "omp.inbox.options" })
 				end
 
-				card_children[#card_children + 1] = with(ui.row({
-					ui.button("Open chat", {
-						variant = live == "open" and "primary" or "default",
-						actions = { click = "open_bot=" .. item.bot },
+				card_children[#card_children + 1] = with(
+					ui.row({
+						ui.button("Open chat", {
+							variant = live == "open" and "primary" or "default",
+							actions = { click = "open_bot=" .. item.bot },
+						}),
 					}),
-				}), { role = "omp.inbox.actions" })
+					{ role = "omp.inbox.actions" }
+				)
 
 				body_nodes[#body_nodes + 1] = with(ui.col(card_children), {
 					role = "omp.inbox.card",
@@ -601,16 +639,21 @@ local function init(deps: Deps)
 
 			if total > MAX_ITEMS then
 				body_nodes[#body_nodes + 1] = with(
-					ui.text({ ui.span("… " .. tostring(total - MAX_ITEMS) .. " older pending questions omitted", "muted") }),
+					ui.text({
+						ui.span("… " .. tostring(total - MAX_ITEMS) .. " older pending questions omitted", "muted"),
+					}),
 					{ role = "omp.inbox.more" }
 				)
 			end
 		end
 
-		return with(ui.col({
-			head,
-			with(ui.col(body_nodes), { role = "omp.inbox.body" }),
-		}), { role = "omp.inbox.root" })
+		return with(
+			ui.col({
+				head,
+				with(ui.col(body_nodes), { role = "omp.inbox.body" }),
+			}),
+			{ role = "omp.inbox.root" }
+		)
 	end
 
 	local function collect(cx: WindowCx): ({ InboxItem }, { [string]: "open" | "closed" | "unknown" }, string)
@@ -740,7 +783,9 @@ local function init(deps: Deps)
 		if pane ~= nil and ev.pane ~= pane then
 			return nil
 		end
-		local bot_target = if ev.act == "open_bot" and type(ev.value) == "string" and ev.value ~= ""
+		local bot_target = if ev.act == "open_bot"
+				and type(ev.value) == "string"
+				and ev.value ~= ""
 			then ev.value
 			else (type(ev.act) == "string" and ev.act:match("^open_bot=(.+)$") or nil)
 		if bot_target and bot_target ~= "" then
@@ -753,7 +798,15 @@ local function init(deps: Deps)
 		return nil
 	end)
 
-	for _, event in ipairs({ "focus", "tab_created", "tab_closed", "pane_created", "pane_closed", "agent_state", "agent_finished" }) do
+	for _, event in ipairs({
+		"focus",
+		"tab_created",
+		"tab_closed",
+		"pane_created",
+		"pane_closed",
+		"agent_state",
+		"agent_finished",
+	}) do
 		tern.on(event, function(ev, cx: WindowCx)
 			if event == "pane_closed" and type(ev) == "table" and ev.pane == inbox_pane then
 				inbox_pane = nil

@@ -1,46 +1,7 @@
-:root:not(#bot):not(#mk) .sf-col[data-role^='omp.bot.mark.'] {
-	position: relative;
-	display: block !important;
-	flex: none;
-	padding: 0;
-	overflow: visible;
-	cursor: pointer;
-	background-color: transparent;
-	border: 0;
-	border-radius: 0;
-	box-shadow: none;
-}
+:root:not(#bot):not(#mk) .sf-col[data-role^='omp.bot.mark.'] { position: relative; display: block !important; flex: none; padding: 0; overflow: visible; cursor: pointer; background-color: transparent; border: 0; border-radius: 0; box-shadow: none; }
 :root:not(#bot):not(#mk) .sf-dock .sf-col[data-role^='omp.bot.mark.live/']::before,
-:root:not(#bot):not(#mk) .sf-dock .sf-col[data-role^='omp.bot.mark.live/']::after {
-	content: '' !important;
-	display: block;
-	position: absolute !important;
-	left: -1000px !important;
-	top: 0 !important;
-	right: auto !important;
-	bottom: auto !important;
-	width: 1em !important;
-	height: 1em !important;
-	margin: 0 !important;
-	font-size: 56px;
-	border-radius: 0 !important;
-	background-color: transparent !important;
-	background-repeat: no-repeat;
-	background-size: 1em 1em;
-	background-position: 0 0;
-	border: 0 !important;
-	outline: none !important;
-	box-shadow: none !important;
-	filter: drop-shadow(1000px 0 0 var(--mk-ink, transparent)) var(--mk-edge, drop-shadow(0 0 0 transparent)) !important;
-	opacity: 1;
-	pointer-events: none;
-	transform: none !important;
-	scale: none !important;
-	z-index: auto !important;
-}
-:root:not(#bot):not(#mk) .sf-dock .sf-col[data-role^='omp.bot.mark.live/']::after {
-	opacity: 0;
-}
+:root:not(#bot):not(#mk) .sf-dock .sf-col[data-role^='omp.bot.mark.live/']::after { content: '' !important; display: block; position: absolute !important; left: -1000px !important; top: 0 !important; right: auto !important; bottom: auto !important; width: 1em !important; height: 1em !important; margin: 0 !important; font-size: 56px; border-radius: 0 !important; background-color: transparent !important; background-repeat: no-repeat; background-size: 1em 1em; background-position: 0 0; border: 0 !important; outline: none !important; box-shadow: none !important; filter: drop-shadow(1000px 0 0 var(--mk-ink, transparent)) var(--mk-edge, drop-shadow(0 0 0 transparent)) !important; opacity: 1; pointer-events: none; transform: none !important; scale: none !important; z-index: auto !important; }
+:root:not(#bot):not(#mk) .sf-dock .sf-col[data-role^='omp.bot.mark.live/']::after { opacity: 0; }
 @keyframes omp-bot-in {
 	from { opacity: 0; }
 	to { opacity: 1; }
@@ -51,84 +12,20 @@
 }
 :root:not(#bot):not(#mk):not(#mk2) .sf-dock .sf-col[data-role^='omp.bot.mark.live/']::before,
 :root:not(#bot):not(#mk):not(#mk2) .sf-dock .sf-col[data-role^='omp.bot.mark.live/'][data-role*='/b/']::after,
-:root:not(#bot):not(#mk):not(#mk2) .sf-dock .sf-col[data-role^='omp.bot.mark.live/'][data-role*='/b.']::after {
-	animation: var(--mk-now, none);
-	opacity: 1;
-}
+:root:not(#bot):not(#mk):not(#mk2) .sf-dock .sf-col[data-role^='omp.bot.mark.live/'][data-role*='/b.']::after { animation: var(--mk-now, none); opacity: 1; }
 :root:not(#bot):not(#mk):not(#mk2) .sf-dock .sf-col[data-role^='omp.bot.mark.live/'][data-role*='/a.']::before,
-:root:not(#bot):not(#mk):not(#mk2) .sf-dock .sf-col[data-role^='omp.bot.mark.live/'][data-role*='/b.']::after {
-	animation: var(--mk-now, none), omp-bot-in 0.2s ease-in-out both;
-}
+:root:not(#bot):not(#mk):not(#mk2) .sf-dock .sf-col[data-role^='omp.bot.mark.live/'][data-role*='/b.']::after { animation: var(--mk-now, none), omp-bot-in 0.2s ease-in-out both; }
 :root:not(#bot):not(#mk):not(#mk2) .sf-dock .sf-col[data-role^='omp.bot.mark.live/'][data-role*='/b.']::before,
-:root:not(#bot):not(#mk):not(#mk2) .sf-dock .sf-col[data-role^='omp.bot.mark.live/'][data-role*='/a.']::after {
-	animation: var(--mk-was, none), omp-bot-out 0.2s ease-in-out both;
-	opacity: 0;
-}
-:root:not(#bot):not(#mk):not(#mk2) .sf-dock .sf-col[data-role^='omp.bot.mark.live/'][data-role*='/b/']::before {
-	animation: none;
-	opacity: 0;
-}
+:root:not(#bot):not(#mk):not(#mk2) .sf-dock .sf-col[data-role^='omp.bot.mark.live/'][data-role*='/a.']::after { animation: var(--mk-was, none), omp-bot-out 0.2s ease-in-out both; opacity: 0; }
+:root:not(#bot):not(#mk):not(#mk2) .sf-dock .sf-col[data-role^='omp.bot.mark.live/'][data-role*='/b/']::before { animation: none; opacity: 0; }
 :root.sf-still:not(#bot):not(#mk) .sf-dock .sf-col[data-role^='omp.bot.mark.live/']::after,
-:root:not(#bot):not(#mk) .sf-still .sf-dock .sf-col[data-role^='omp.bot.mark.live/']::after {
-	display: none !important;
-}
+:root:not(#bot):not(#mk) .sf-still .sf-dock .sf-col[data-role^='omp.bot.mark.live/']::after { display: none !important; }
 @media (prefers-reduced-motion: reduce) {
-	:root:not(#bot):not(#mk) .sf-dock .sf-col[data-role^='omp.bot.mark.live/']::after {
-		display: none !important;
-	}
+	:root:not(#bot):not(#mk) .sf-dock .sf-col[data-role^='omp.bot.mark.live/']::after { display: none !important; }
 }
-:root:not(#bot):not(#mk) .sf-col[data-role^='omp.bot.mark.hero/']::before {
-	content: '';
-	display: block;
-	position: absolute;
-	left: -20px;
-	top: -20px;
-	width: 112px;
-	height: 112px;
-	background-repeat: no-repeat;
-	background-size: auto;
-	background-position: 0 0;
-	pointer-events: none;
-}
-:root:not(#bot):not(#mk) .sf-dock .sf-col[data-role^='omp.bot.mark.live/'] {
-	width: 56px;
-	height: 56px;
-	min-width: 56px;
-	min-height: 56px;
-	margin: -14px;
-	overflow: hidden;
-}
-:root:not(#bot):not(#mk) .sf-col[data-role^='omp.bot.mark.hero/'] {
-	width: 72px;
-	height: 72px;
-	min-width: 72px;
-	min-height: 72px;
-	cursor: default;
-}
-:root:not(#bot):not(#mk) .sf-col[data-role^='omp.bot.mark.still/'] {
-	width: 24px;
-	height: 24px;
-	min-width: 24px;
-	min-height: 24px;
-	background-repeat: no-repeat;
-	background-size: 24px 24px;
-	background-position: 0 0;
-	cursor: default;
-}
-:root:not(#bot):not(#mk) .sf-col[data-role='omp.bot.event.avatar'] {
-	display: flex !important;
-	flex: none;
-	align-items: center;
-	justify-content: center;
-	padding: 0;
-}
-:root:not(#bot):not(#mk) .sf-col[data-role^='omp.bot.mark.event/'] {
-	width: 16px;
-	height: 16px;
-	min-width: 16px;
-	min-height: 16px;
-	background-repeat: no-repeat;
-	background-size: contain;
-	background-position: center;
-	cursor: default;
-}
+:root:not(#bot):not(#mk) .sf-col[data-role^='omp.bot.mark.hero/']::before { content: ''; display: block; position: absolute; left: -20px; top: -20px; width: 112px; height: 112px; background-repeat: no-repeat; background-size: auto; background-position: 0 0; pointer-events: none; }
+:root:not(#bot):not(#mk) .sf-dock .sf-col[data-role^='omp.bot.mark.live/'] { width: 56px; height: 56px; min-width: 56px; min-height: 56px; margin: -14px; overflow: hidden; }
+:root:not(#bot):not(#mk) .sf-col[data-role^='omp.bot.mark.hero/'] { width: 72px; height: 72px; min-width: 72px; min-height: 72px; cursor: default; }
+:root:not(#bot):not(#mk) .sf-col[data-role^='omp.bot.mark.still/'] { width: 24px; height: 24px; min-width: 24px; min-height: 24px; background-repeat: no-repeat; background-size: 24px 24px; background-position: 0 0; cursor: default; }
+:root:not(#bot):not(#mk) .sf-col[data-role='omp.bot.event.avatar'] { display: flex !important; flex: none; align-items: center; justify-content: center; padding: 0; }
+:root:not(#bot):not(#mk) .sf-col[data-role^='omp.bot.mark.event/'] { width: 16px; height: 16px; min-width: 16px; min-height: 16px; background-repeat: no-repeat; background-size: contain; background-position: center; cursor: default; }

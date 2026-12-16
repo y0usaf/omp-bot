@@ -250,7 +250,6 @@ class ViewerRedrawTest(unittest.TestCase):
                 serve.ctl("ready")
                 serve.ctl("run", f'"OMP_BIN=/bin/false {viewer} {BOT}"')
                 time.sleep(25)
-                # Connect near the end of the first window, then immediately lose the service.
                 first = start("first-attach", "0.2")
                 self.assertEqual(first.wait(timeout=5), 0, "the first master did not serve an actual viewer")
                 time.sleep(8)
