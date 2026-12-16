@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { dlopen, FFIType } from "bun:ffi";
 import {
 	appendFileSync,
 	closeSync,
@@ -192,6 +193,9 @@ const at = (n: string) => {
 	if (!/^[A-Za-z0-9._-]+$/.test(n) || n.startsWith(".")) fail(`bad helper name "${n}"`);
 	return join(home, n);
 };
+
+const libc = dlopen("libc.so.6", { flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 } });
+const lockFile = (fd: number) => (libc.symbols.flock(fd, 2 | 4) as number) === 0;
 
 const pathExists = (path: string) => {
 	try {
@@ -621,6 +625,9 @@ if (cmd === "start") {
 	if (!name) fail(usage);
 	const h = at(name);
 	if (live(h) || liveChild(h)) fail(`${name} is already running`);
+	mkdirSync(home, { recursive: true });
+	const lockFd = openSync(join(home, `.${name}.lock`), "a");
+	if (!lockFile(lockFd)) fail(`${name} is already running`);
 	if (cwdArg && worktreeRepo) fail("--cwd and --worktree are mutually exclusive");
 	if (worktreeRef && !worktreeRepo) fail("--ref requires --worktree");
 	if (swarmSize > 0 && !swarm) fail("--swarm-size requires --swarm");
@@ -757,7 +764,7 @@ if (cmd === "start") {
 		cwd,
 		env: { ...process.env, OMP_BOT_STATE: STATE },
 		detached: true,
-		stdio: ["ignore", logFd, logFd],
+		stdio: ["ignore", logFd, logFd, lockFd],
 	});
 	closeSync(logFd);
 	writeAtomic(join(h, "pid"), child.pid ? identity(child.pid) : "");

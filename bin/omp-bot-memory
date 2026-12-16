@@ -16,12 +16,24 @@ config=${XDG_CONFIG_HOME:-$HOME/.config}/omp-bot/env
 [ ! -r "$config" ] || . "$config"
 [ -n "${OMP_BOT_OPTCHAT:-}" ] || { echo "omp-bot-memory: OMP_BOT_OPTCHAT, OptChat's directory, is unset" >&2; exit 1; }
 state=${OMP_BOT_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/omp-bot}
-dir=$state/bots/$name/optchat
+state=$(realpath -m "$state")
+[ ! -L "$state/bots" ] || { echo "omp-bot-memory: $state/bots is a symlink" >&2; exit 1; }
+[ ! -L "$state/bots/$name" ] || { echo "omp-bot-memory: $name's state dir is a symlink" >&2; exit 1; }
+mkdir -p "$state/bots/$name"
+bot=$(realpath "$state/bots/$name")
+case "$bot" in "$state"/bots/*) ;; *) echo "omp-bot-memory: $name's state dir escapes $state" >&2; exit 1 ;; esac
+dir=$bot/optchat
+[ ! -L "$dir" ] || { echo "omp-bot-memory: $dir is a symlink" >&2; exit 1; }
+case "$(realpath -m "$dir")" in "$bot"|"$bot"/*) ;; *) echo "omp-bot-memory: $dir escapes $bot" >&2; exit 1 ;; esac
 mkdir -p "$dir"
+dir=$(realpath "$dir")
+case "$dir" in "$bot"|"$bot"/*) ;; *) echo "omp-bot-memory: $dir escapes $bot" >&2; exit 1 ;; esac
 cd "$dir"
 export OPTCHAT_DIR="$dir" OPTCHAT_BOT="$name"
+[ ! -L "$dir/optchatd.lock" ] || { echo "omp-bot-memory: $dir/optchatd.lock is a symlink" >&2; exit 1; }
 exec 9>"$dir/optchatd.lock"
 flock -n 9 || { echo "omp-bot-memory: $name's memory is already running ($dir/optchatd.lock is held)" >&2; exit 1; }
+[ ! -L "$dir/optchatd.ctl" ] || { echo "omp-bot-memory: $dir/optchatd.ctl is a symlink" >&2; exit 1; }
 # The bot in the box writes through this, as its own Unix user, so the group that shares it may write it too.
 [ -p "$dir/optchatd.ctl" ] || mkfifo -m 0660 "$dir/optchatd.ctl"
 

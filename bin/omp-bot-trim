@@ -13,9 +13,18 @@
 # `ls -t`) changes.
 set -eu
 [ $# -eq 1 ] || { echo "usage: omp-bot-trim SESSIONS_DIR" >&2; exit 2; }
-dir=$1
+raw=$1
 keep=${OMP_BOT_TRIM_BYTES:-8000000}
 case $keep in '' | *[!0-9]*) echo "omp-bot-trim: OMP_BOT_TRIM_BYTES is not a byte count" >&2; exit 2 ;; esac
+[ ! -L "$raw" ] || { echo "omp-bot-trim: $raw is a symlink" >&2; exit 1; }
+[ ! -d "$raw" ] || [ ! -L "$(dirname "$raw")" ] || { echo "omp-bot-trim: $(dirname "$raw") is a symlink" >&2; exit 1; }
+[ -d "$raw" ] || exit 0
+dir=$(realpath "$raw")
+for candidate in "$dir"/*.jsonl; do
+	[ -e "$candidate" ] || [ -L "$candidate" ] || continue
+	[ ! -L "$candidate" ] || { echo "omp-bot-trim: $candidate is a symlink" >&2; exit 1; }
+	case "$(realpath "$candidate")" in "$dir"/*) ;; *) echo "omp-bot-trim: $candidate escapes $dir" >&2; exit 1 ;; esac
+done
 file=$(ls -t "$dir"/*.jsonl 2>/dev/null | head -n 1) || exit 0
 [ -n "$file" ] && [ -f "$file" ] || exit 0
 size=$(wc -c < "$file")
@@ -76,9 +85,12 @@ jq -c --slurpfile live "$work/live" 'select(.id and $live[0][.id])' "$work/tail"
 
 [ "$(grep -c '' "$work/new")" -gt 2 ] || exit 0
 jq -e -c . "$work/new" > /dev/null || exit 0
-mkdir -p "$dir/archive"
-archive=$dir/archive/$base
-[ ! -e "$archive" ] || archive=$dir/archive/"${base%.jsonl}.$(date +%s).jsonl"
+archive_dir=$dir/archive
+[ ! -L "$archive_dir" ] || { echo "omp-bot-trim: $archive_dir is a symlink" >&2; exit 1; }
+case "$(realpath -m "$archive_dir")" in "$dir"/archive) ;; *) echo "omp-bot-trim: $archive_dir escapes $dir" >&2; exit 1 ;; esac
+mkdir -p "$archive_dir"
+archive=$archive_dir/$base
+[ ! -e "$archive" ] && [ ! -L "$archive" ] || archive=$archive_dir/"${base%.jsonl}.$(date +%s).jsonl"
 ln "$file" "$archive"
 touch -r "$file" "$work/new"
 mv -f "$work/new" "$file"

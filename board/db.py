@@ -253,11 +253,17 @@ class Board:
         max_body_bytes=MAX_BODY_BYTES,
         post_rate=None,
         bot_read=None,
+        via=None,
+        roster=None,
+        running=None,
     ):
         self.path = path
         self.host = host
         self.bots = set(bots)
         self.bot_read = dict(bot_read or {})
+        self.via = {str(name): str(hop) for name, hop in (via or {}).items() if name and hop}
+        self.roster = set(roster) if roster else set()
+        self.running = running
         self.hops = int(hops)
         self.hop_window_ms = int(hop_window_ms)
         self.max_body_bytes = int(max_body_bytes)
@@ -390,6 +396,18 @@ class Board:
             raise BoardError("forbidden", "no read access to topic")
         return topic
 
+    def _route(self, name, bot):
+        hop = self.via.get(name)
+        if not hop or hop == name or hop == bot:
+            return name
+        if self.roster and bot not in self.roster:
+            return name
+        if self.bots and hop not in self.bots:
+            return name
+        if self.running is not None and not self.running(hop):
+            return name
+        return hop
+
     def _recipients(self, value, bot, topic):
         if value is None:
             return []
@@ -401,11 +419,12 @@ class Board:
                 raise BoardError("bad_request", "recipient must be a name")
             if name == bot:
                 raise BoardError("bad_request", "self mention is not allowed")
-            if self.bots and name not in self.bots:
-                raise BoardError("bad_request", f"unknown recipient {name}")
-            if not self._recipient_ok(name, topic):
-                raise BoardError("bad_request", f"recipient {name} cannot read topic")
-            names.add(name)
+            target = self._route(name, bot)
+            if self.bots and target not in self.bots:
+                raise BoardError("bad_request", f"unknown recipient {target}")
+            if not self._recipient_ok(target, topic):
+                raise BoardError("bad_request", f"recipient {target} cannot read topic")
+            names.add(target)
         if len(names) > MAX_RECIPIENTS:
             raise BoardError("bad_request", "too many recipients")
         return sorted(names)

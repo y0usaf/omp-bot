@@ -67,11 +67,14 @@ class PhonePackagesReloadTest(unittest.TestCase):
         plugins = os.path.join(self.base, "cfg/plugins")
         for entry in os.listdir(plugins):
             if entry.startswith("omp-bot-remote") and entry.endswith(".path"):
-                with open(os.path.join(plugins, entry), encoding="utf-8") as fh:
-                    path = fh.read().strip()
-                css = "remote.css" if entry == "omp-bot-remote.path" else "marks.css"
-                with open(os.path.join(path, css), encoding="utf-8") as fh:
-                    found[entry[:-5]] = (fh.read(), os.stat(os.path.join(path, css)).st_mtime)
+                try:
+                    with open(os.path.join(plugins, entry), encoding="utf-8") as fh:
+                        path = fh.read().strip()
+                    css = "remote.css" if entry == "omp-bot-remote.path" else "marks.css"
+                    with open(os.path.join(path, css), encoding="utf-8") as fh:
+                        found[entry[:-5]] = (fh.read(), os.stat(os.path.join(path, css)).st_mtime)
+                except OSError:
+                    continue
         return found
 
     def reloads(self):

@@ -75,7 +75,15 @@ export default function wake(pi) {
 	};
 
 	const next = () => {
-		if (existsSync(held)) return readJson(held);
+		if (existsSync(held)) {
+			const entry = readJson(held);
+			if (entry && typeof entry.text === "string") return entry;
+			try {
+				renameSync(held, `${held}.corrupt`);
+			} catch {
+				rmSync(held, { force: true });
+			}
+		}
 		const waiting = [];
 		try {
 			for (const file of readdirSync(queue)) if (file.endsWith(".json")) waiting.push(file);

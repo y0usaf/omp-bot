@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import fcntl
 import json
 import os
 import socket
@@ -45,15 +46,41 @@ def load_config(path, directory=""):
     # Never fall back to {} for a missing file: SIGHUP reload must keep the
     # last-known-good identities instead of wiping every token and ACL.
     config = server.load_config(path) if path else {}
-    bots_path = os.path.join(directory, "bots.json") if directory else ""
-    if bots_path and os.path.isfile(bots_path):
+    known = list(config.get("bots") or [])
+    paths = [os.path.join(os.environ.get("OMP_BOT_STATE") or os.path.join(state_dir(), "omp-bot"), "bots.json")]
+    if directory:
+        paths.append(os.path.join(directory, "bots.json"))
+    seen = set()
+    for bots_path in paths:
+        if bots_path in seen or not os.path.isfile(bots_path):
+            continue
+        seen.add(bots_path)
         data = load_json(bots_path)
         bots = data.get("bots") if isinstance(data, dict) else data
         if isinstance(bots, list):
-            known = list(config.get("bots") or [])
             known.extend(bots)
-            config["bots"] = known
+    if known:
+        config["bots"] = known
     return config
+
+
+def bot_running(root, name):
+    lock = os.path.join(root, "bots", name, "lock")
+    if not os.path.isfile(lock):
+        return False
+    try:
+        fd = os.open(lock, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
 
 
 def main(argv=None):
@@ -102,6 +129,7 @@ def main(argv=None):
     if not tcp and args.port is not None:
         tcp = "127.0.0.1:%d" % args.port
     host = args.host or config.get("host") or socket.gethostname()
+    bot_state = os.environ.get("OMP_BOT_STATE") or os.path.join(state_dir(), "omp-bot")
     board = db.Board(
         path,
         host,
@@ -111,6 +139,9 @@ def main(argv=None):
         max_body_bytes=int(config.get("max_body_bytes") or db.MAX_BODY_BYTES),
         post_rate=config.get("post_rate"),
         bot_read=server.bot_read_acls(identities),
+        via=server.bot_via(config),
+        roster=server.roster_names(config),
+        running=lambda name: bot_running(bot_state, name),
     )
     service = server.Server(
         board,

@@ -19,29 +19,41 @@ function readJson(path) {
 	}
 }
 
+function cleanId(id) {
+	return String(id ?? "")
+		.trim()
+		.replace(/[^A-Za-z0-9._-]+/g, "_")
+		.replace(/^\.+/, "")
+		.slice(0, 80);
+}
+
 export default function (pi) {
 	const name = process.env.OMP_BOT_NAME;
 	if (!name) return;
 	pi.setLabel("Bot done-checks");
 	installQuietDone(pi);
-	let mine;
+	const specs = new Map();
 	const watched = new Map();
 	let timer;
 	let where;
 
 	const take = id => {
-		const file = join(DIR, `${id}.json`);
+		const key = cleanId(id);
+		if (!key) return undefined;
+		const file = join(DIR, `${key}.json`);
 		const spec = readJson(file);
 		if (spec) rmSync(file, { force: true });
 		return spec;
 	};
 
 	const lastWords = id => {
+		const key = cleanId(id);
+		if (!key) return "";
 		try {
 			const file = where?.sessionManager?.getSessionFile?.();
 			if (!file) return "";
 			let text = "";
-			for (const line of readFileSync(file.replace(/\.jsonl$/, `/${id}.jsonl`), "utf8").split("\n")) {
+			for (const line of readFileSync(file.replace(/\.jsonl$/, `/${key}.jsonl`), "utf8").split("\n")) {
 				if (!line.includes('"assistant"')) continue;
 				const message = JSON.parse(line)?.message;
 				if (message?.role !== "assistant") continue;
@@ -59,9 +71,12 @@ export default function (pi) {
 	};
 
 	const forget = id => {
-		watched.delete(id);
-		rmSync(join(DIR, `${id}.json`), { force: true });
-		rmSync(join(DIR, `${id}.status`), { force: true });
+		const key = cleanId(id);
+		if (!key) return;
+		watched.delete(key);
+		specs.delete(key);
+		rmSync(join(DIR, `${key}.json`), { force: true });
+		rmSync(join(DIR, `${key}.status`), { force: true });
 	};
 
 	const fail = (id, text) => {
@@ -99,7 +114,10 @@ export default function (pi) {
 				);
 				continue;
 			}
-			if (Date.now() - entry.since > EXPIRES) watched.delete(id);
+			if (Date.now() - entry.since > EXPIRES) {
+				watched.delete(id);
+				specs.delete(id);
+			}
 		}
 		if (watched.size === 0 && timer !== undefined) {
 			where?.clearTimer?.(timer);
@@ -119,11 +137,16 @@ export default function (pi) {
 
 	pi.on("agent_end", async (event, ctx) => {
 		if (ctx.agent?.kind !== "sub" || event.willContinue || ctx.hasPendingMessages() || existsSync(BOARD_HALT)) return;
-		if (!mine) mine = take(ctx.agent.id);
+		const id = cleanId(ctx.agent.id);
+		if (!id) return;
+		let mine = specs.get(id);
+		if (!mine) {
+			mine = take(id);
+			if (mine) specs.set(id, mine);
+		}
 		if (!mine?.command) return;
 		const reason = event.messages?.findLast(message => message.role === "assistant")?.stopReason;
 		if (reason === "aborted" || reason === "error" || reason === "length") return;
-		const id = ctx.agent.id;
 		const file = join(DIR, `${id}.status`);
 		const before = readJson(file) ?? { rounds: 0 };
 		if (before.state === "passed" || before.state === "failed") return;
@@ -158,7 +181,11 @@ export default function (pi) {
 
 	pi.on("session_start", async (_event, ctx) => {
 		if (ctx.agent?.kind === "sub") {
-			mine = take(ctx.agent.id);
+			const id = cleanId(ctx.agent.id);
+			if (id) {
+				const spec = take(id);
+				if (spec) specs.set(id, spec);
+			}
 			return;
 		}
 		let native;
@@ -186,11 +213,12 @@ export default function (pi) {
 					const { check: rawCommand, ...rest } = task ?? {};
 					const command = typeof rawCommand === "string" && rawCommand.trim().length > 0 ? rawCommand.trim() : "";
 					if (!command) return rest;
-					const id = String(rest.name ?? "").trim() || `Checked${randomBytes(4).toString("hex")}${index}`;
+					const id = cleanId(rest.name) || `Checked${randomBytes(4).toString("hex")}${index}`;
 					const ask = typeof rest.task === "string" && rest.task.trim() ? rest.task.trim() : id;
 					checks[index] = { id, command, ask };
 					mkdirSync(DIR, { recursive: true });
 					writeFileSync(
+						join(DIR, `${id}.json`),
 						JSON.stringify({ command, ask, cwd: ctx.cwd, rounds: ROUNDS }),
 					);
 					return { ...rest, name: id };
@@ -201,10 +229,11 @@ export default function (pi) {
 					const want = checks[spawn?.index];
 					if (!want) continue;
 					const kept = join(DIR, `${want.id}.json`);
-					if (spawn.id && spawn.id !== want.id && existsSync(kept)) {
-						writeFileSync(join(DIR, `${spawn.id}.json`), JSON.stringify(readJson(kept)));
+					const spawnId = cleanId(spawn.id);
+					if (spawnId && spawnId !== want.id && existsSync(kept)) {
+						writeFileSync(join(DIR, `${spawnId}.json`), JSON.stringify(readJson(kept)));
 						rmSync(kept, { force: true });
-						want.id = spawn.id;
+						want.id = spawnId;
 					}
 					watch(ctx, want.id, want.command, want.ask);
 				}

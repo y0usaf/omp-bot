@@ -107,6 +107,31 @@ def bot_names(config, identities):
     return sorted(names)
 
 
+def bot_via(config):
+    via = {}
+    raw_bots = config.get("bots")
+    if isinstance(raw_bots, list):
+        for entry in raw_bots:
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get("name")
+            hop = entry.get("via")
+            if isinstance(name, str) and name and isinstance(hop, str) and hop and hop != name:
+                via[name] = hop
+    return via
+
+
+def roster_names(config):
+    raw_bots = config.get("bots")
+    if not isinstance(raw_bots, list):
+        return []
+    names = set()
+    for entry in raw_bots:
+        if isinstance(entry, dict) and isinstance(entry.get("name"), str) and entry["name"]:
+            names.add(entry["name"])
+    return sorted(names)
+
+
 def _reject_constant(text):
     raise ValueError(f"invalid constant {text}")
 
@@ -486,6 +511,8 @@ class Server:
             return
         self.board.bot_read = bot_read
         self.board.bots = bots
+        self.board.via = bot_via(config)
+        self.board.roster = set(roster_names(config))
         self._identities = identities
         log(f"reloaded {len(identities)} token(s)")
 
