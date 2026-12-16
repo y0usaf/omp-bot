@@ -141,6 +141,19 @@ printf '%s\n' '{"type":"agent_end","messages":[]}'
         self.assertEqual(r2["touched"], ["dirty.txt"])
         self.assertEqual(r3["head_sha"], base_sha)
         self.assertFalse(r3["dirty"])
+        self.assertTrue(r1["promotable"])
+        self.assertEqual(r1["block_reasons"], [])
+        self.assertFalse(r2["promotable"])
+        self.assertIn("dirty", r2["block_reasons"])
+        self.assertFalse(r3["promotable"])
+        self.assertIn("head==base", r3["block_reasons"])
+        self.assertIn("w2: done BLOCKED (", wake_note["text"])
+        self.assertIn("w3: done BLOCKED (", wake_note["text"])
+        self.assertNotIn("w1: done BLOCKED", wake_note["text"])
+        by_name = {w["name"]: w for w in rollup["workers"]}
+        self.assertTrue(by_name["w1"]["promotable"])
+        self.assertFalse(by_name["w2"]["promotable"])
+        self.assertFalse(by_name["w3"]["promotable"])
 
         with open(os.path.join(bot_dir, "board-halt.json"), "w", encoding="utf-8") as fh:
             json.dump({"id": "01M9X600000000000000000000", "cause": "errors", "seqs": [], "reported": True}, fh)
@@ -169,6 +182,175 @@ printf '%s\n' '{"type":"agent_end","messages":[]}'
         with open(os.path.join(bot_dir, "helper-jobs", "w1", "receipt.json"), encoding="utf-8") as fh:
             r1_after = json.load(fh)
         self.assertTrue(r1_after["worktree_cleaned"])
+
+    def _git_repo(self, root):
+        repo = os.path.join(root, "repo")
+        os.makedirs(repo)
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": os.path.join(root, "home"),
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+        }
+        os.makedirs(os.path.join(root, "home"), exist_ok=True)
+        subprocess.run(["git", "-C", repo, "init", "-b", "main"], env=env, check=True, capture_output=True)
+        with open(os.path.join(repo, "a.txt"), "w", encoding="utf-8") as fh:
+            fh.write("base\n")
+        subprocess.run(["git", "-C", repo, "add", "a.txt"], env=env, check=True, capture_output=True)
+        subprocess.run(["git", "-C", repo, "commit", "-m", "init"], env=env, check=True, capture_output=True)
+        return repo, env
+
+    def _wait_rollup(self, path):
+        deadline = time.time() + 30
+        while not os.path.exists(path):
+            self.assertLess(time.time(), deadline, "rollup never written")
+            time.sleep(0.1)
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def test_swarm_blocks_timed_out_dirty_worker(self):
+        root = tempfile.mkdtemp(prefix="omp-helper-timeout-")
+        self.addCleanup(shutil.rmtree, root, True)
+        os.makedirs(os.path.join(root, "state"))
+        os.makedirs(os.path.join(root, "bin"))
+        repo, git_env = self._git_repo(root)
+        fake = """#!/bin/sh
+case "$*" in
+  *hang*) echo scratch > dirty.txt; sleep 30 ;;
+esac
+printf '%s\n' '{"type":"agent_end","messages":[]}'
+"""
+        omp = os.path.join(root, "bin", "omp")
+        with open(omp, "w", encoding="utf-8") as fh:
+            fh.write(fake)
+        os.chmod(omp, 0o755)
+        env = {**git_env, "OMP_BOT_STATE": os.path.join(root, "state"), "XDG_RUNTIME_DIR": os.path.join(root, "home"), "OMP_HELPER_BIN": omp}
+        subprocess.run(
+            [BUN, HELPER, "--bot", "Test", "start", "--worktree", repo, "--swarm", "slow", "--swarm-size", "1", "--timeout", "1", "w", "hang"],
+            env=env, cwd=repo, check=True, capture_output=True, timeout=60,
+        )
+        bot_dir = os.path.join(root, "state", "bots", "Test")
+        rollup = self._wait_rollup(os.path.join(bot_dir, "swarms", "slow.json"))
+        self.assertFalse(rollup["workers"][0]["promotable"])
+        with open(os.path.join(bot_dir, "helper-jobs", "w", "receipt.json"), encoding="utf-8") as fh:
+            receipt = json.load(fh)
+        self.assertEqual(receipt["state"], "timeout")
+        self.assertTrue(receipt["dirty"])
+        self.assertFalse(receipt["promotable"])
+        self.assertIn("state=timeout", receipt["block_reasons"])
+        self.assertIn("rc=124", receipt["block_reasons"])
+        self.assertIn("dirty", receipt["block_reasons"])
+        wake_dir = os.path.join(bot_dir, "wake")
+        wake_files = sorted(f for f in os.listdir(wake_dir) if f.endswith(".json"))
+        with open(os.path.join(wake_dir, wake_files[-1]), encoding="utf-8") as fh:
+            text = json.load(fh)["text"]
+        self.assertIn("BLOCKED (state=timeout", text)
+        self.assertIn("dirty", text)
+
+    def test_timeout_classes_set_deadlines_and_reject_invalid_flags(self):
+        root = tempfile.mkdtemp(prefix="omp-helper-classes-")
+        self.addCleanup(shutil.rmtree, root, True)
+        for sub in ("state", "home", "work", "bin"):
+            os.makedirs(os.path.join(root, sub))
+        omp = os.path.join(root, "bin", "omp")
+        with open(omp, "w", encoding="utf-8") as fh:
+            fh.write(FAKE_OMP)
+        os.chmod(omp, 0o755)
+        env = {"PATH": os.environ.get("PATH", ""), "HOME": os.path.join(root, "home"), "OMP_BOT_STATE": os.path.join(root, "state"),
+               "XDG_RUNTIME_DIR": os.path.join(root, "home"), "OMP_HELPER_BIN": omp, "FAKE_OMP_OUT": os.path.join(root, "seen")}
+        work = os.path.join(root, "work")
+        jobs_dir = os.path.join(root, "state", "bots", "Test", "helper-jobs")
+        for name, flag, want in (("mech", "--class mechanical", 300), ("deep", "--class deep", 1500), ("explicit", "--class deep --timeout 45", 45)):
+            subprocess.run(
+                [BUN, HELPER, "--bot", "Test", "start", "--read-only", "--cwd", work] + flag.split() + [name, "say hi"],
+                env=env, cwd=work, check=True, capture_output=True, timeout=60,
+            )
+            with open(os.path.join(jobs_dir, name, "job.json"), encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh)["max_time"], want)
+        bad_class = subprocess.run(
+            [BUN, HELPER, "--bot", "Test", "start", "--class", "bogus", "--read-only", "--cwd", work, "bad", "say hi"],
+            env=env, cwd=work, capture_output=True, text=True, timeout=30,
+        )
+        self.assertNotEqual(bad_class.returncode, 0)
+        self.assertIn("--class", bad_class.stderr)
+        bad_timeout = subprocess.run(
+            [BUN, HELPER, "--bot", "Test", "start", "--timeout", "nope", "--read-only", "--cwd", work, "bad2", "say hi"],
+            env=env, cwd=work, capture_output=True, text=True, timeout=30,
+        )
+        self.assertNotEqual(bad_timeout.returncode, 0)
+        self.assertIn("--timeout", bad_timeout.stderr)
+        bad_flag = subprocess.run(
+            [BUN, HELPER, "--bot", "Test", "start", "--frobnicate", "--read-only", "--cwd", work, "bad3", "say hi"],
+            env=env, cwd=work, capture_output=True, text=True, timeout=30,
+        )
+        self.assertNotEqual(bad_flag.returncode, 0)
+        self.assertIn("--frobnicate", bad_flag.stderr)
+
+    def test_duplicate_active_name_rejected_without_clobbering(self):
+        root = tempfile.mkdtemp(prefix="omp-helper-dup-")
+        self.addCleanup(shutil.rmtree, root, True)
+        for sub in ("state", "home", "work", "bin"):
+            os.makedirs(os.path.join(root, sub))
+        omp = os.path.join(root, "bin", "omp")
+        with open(omp, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nsleep 3\nprintf '%s\\n' '{\"type\":\"agent_end\",\"messages\":[]}'\n")
+        os.chmod(omp, 0o755)
+        env = {"PATH": os.environ.get("PATH", ""), "HOME": os.path.join(root, "home"), "OMP_BOT_STATE": os.path.join(root, "state"),
+               "XDG_RUNTIME_DIR": os.path.join(root, "home"), "OMP_HELPER_BIN": omp}
+        work = os.path.join(root, "work")
+        job_dir = os.path.join(root, "state", "bots", "Test", "helper-jobs", "dup")
+        subprocess.run(
+            [BUN, HELPER, "--bot", "Test", "start", "--read-only", "--cwd", work, "dup", "original task"],
+            env=env, cwd=work, check=True, capture_output=True, timeout=60,
+        )
+        with open(os.path.join(job_dir, "status.json"), encoding="utf-8") as fh:
+            before = json.load(fh)
+        dup = subprocess.run(
+            [BUN, HELPER, "--bot", "Test", "start", "--read-only", "--cwd", work, "dup", "intruder"],
+            env=env, cwd=work, capture_output=True, text=True, timeout=30,
+        )
+        self.assertNotEqual(dup.returncode, 0)
+        self.assertIn("already active or locked", dup.stderr)
+        with open(os.path.join(job_dir, "task"), encoding="utf-8") as fh:
+            self.assertEqual(fh.read().strip(), "original task")
+        with open(os.path.join(job_dir, "status.json"), encoding="utf-8") as fh:
+            after = json.load(fh)
+        self.assertEqual(after["run_id"], before["run_id"])
+        self.assertEqual(after["task"], "original task")
+        subprocess.run([BUN, HELPER, "--bot", "Test", "kill", "dup"], env=env, cwd=work, check=True, capture_output=True, timeout=30)
+
+    def test_helper_completion_note_flags_blocked_worktree(self):
+        root = tempfile.mkdtemp(prefix="omp-helper-note-")
+        self.addCleanup(shutil.rmtree, root, True)
+        os.makedirs(os.path.join(root, "state"))
+        os.makedirs(os.path.join(root, "bin"))
+        repo, git_env = self._git_repo(root)
+        omp = os.path.join(root, "bin", "omp")
+        with open(omp, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\necho scratch > dirty.txt\nprintf '%s\\n' '{\"type\":\"agent_end\",\"messages\":[]}'\n")
+        os.chmod(omp, 0o755)
+        env = {**git_env, "OMP_BOT_STATE": os.path.join(root, "state"), "XDG_RUNTIME_DIR": os.path.join(root, "home"), "OMP_HELPER_BIN": omp}
+        subprocess.run(
+            [BUN, HELPER, "--bot", "Test", "start", "--worktree", repo, "w1", "dirty-now"],
+            env=env, cwd=repo, check=True, capture_output=True, timeout=60,
+        )
+        bot_dir = os.path.join(root, "state", "bots", "Test")
+        wake_dir = os.path.join(bot_dir, "wake")
+        deadline = time.time() + 30
+        while True:
+            files = sorted(f for f in os.listdir(wake_dir) if f.endswith(".json")) if os.path.isdir(wake_dir) else []
+            if files:
+                break
+            self.assertLess(time.time(), deadline, "completion note never written")
+            time.sleep(0.1)
+        with open(os.path.join(wake_dir, files[-1]), encoding="utf-8") as fh:
+            text = json.load(fh)["text"]
+        self.assertIn("BLOCKED (", text)
+        self.assertIn("dirty", text)
 
 
 if __name__ == "__main__":

@@ -65,6 +65,8 @@ interface WorkerReceipt {
 	base_sha?: string;
 	head_sha?: string;
 	dirty?: boolean;
+	promotable: boolean;
+	block_reasons: string[];
 	touched?: string[];
 	diff_stat?: string;
 	check?: CheckReceipt;
@@ -358,6 +360,11 @@ const writeReceipt = (h: string, st: JobStatus, checkInfo?: CheckReceipt): Worke
 		}
 		touched = Array.from(files).sort().slice(0, 100);
 	}
+	const blockReasons: string[] = [];
+	if (st.state !== "done") blockReasons.push(`state=${st.state}`);
+	if (String(st.rc) !== "0") blockReasons.push(`rc=${st.rc}`);
+	if (dirty) blockReasons.push("dirty");
+	if (st.worktree && baseSha && headSha && headSha === baseSha) blockReasons.push("head==base");
 	const receipt: WorkerReceipt = {
 		name: st.name,
 		...(st.swarm ? { swarm: st.swarm } : {}),
@@ -372,6 +379,8 @@ const writeReceipt = (h: string, st: JobStatus, checkInfo?: CheckReceipt): Worke
 		...(baseSha ? { base_sha: baseSha } : {}),
 		...(headSha ? { head_sha: headSha } : {}),
 		...(gitDir ? { dirty } : {}),
+		promotable: blockReasons.length === 0,
+		block_reasons: blockReasons,
 		...(touched.length ? { touched } : {}),
 		...(diffStat ? { diff_stat: diffStat } : {}),
 		...(checkInfo ? { check: checkInfo } : {}),
@@ -412,6 +421,7 @@ const emitSwarmWake = (swarm: string) => {
 	const lines: string[] = [];
 	for (const m of members) {
 		const r = readJson<WorkerReceipt>(join(m.h, "receipt.json")) || writeReceipt(m.h, m.st);
+		const reasons = r.promotable === true ? [] : r.block_reasons?.length ? r.block_reasons : ["unverified"];
 		counts[r.state] = (counts[r.state] || 0) + 1;
 		totalCost = Number((totalCost + (r.usage?.cost_usd || 0)).toFixed(9));
 		totalTokens += r.usage?.total_tokens || 0;
@@ -419,11 +429,14 @@ const emitSwarmWake = (swarm: string) => {
 		const files = r.touched?.length ? `${r.touched.length}f` : "0f";
 		const checkTag = r.check ? ` check=${r.check.exit_code}` : "";
 		const costTag = `${formatCost(r.usage?.cost_usd || 0)} (${r.usage?.total_tokens || 0}tok)`;
-		lines.push(`- ${r.name}: ${r.state}${checkTag} | ${costTag}${sha ? ` | ${sha} ${files}` : ""}${r.dirty ? " dirty" : ""} | ${join(m.h, "receipt.json")}`);
+		const blockedTag = reasons.length ? ` BLOCKED (${reasons.join(", ")})` : "";
+		lines.push(`- ${r.name}: ${r.state}${blockedTag}${checkTag} | ${costTag}${sha ? ` | ${sha} ${files}` : ""}${r.dirty ? " dirty" : ""} | ${join(m.h, "receipt.json")}`);
 		workers.push({
 			name: r.name,
 			state: r.state,
 			rc: r.rc,
+			promotable: reasons.length === 0,
+			block_reasons: reasons,
 			base_sha: r.base_sha || "",
 			head_sha: r.head_sha || "",
 			dirty: Boolean(r.dirty),
@@ -479,6 +492,8 @@ function report(h: string) {
 	if (st?.worktree) meta.push(`Worktree: ${st.worktree}`);
 	if (receipt) {
 		meta.push(`Receipt: ${join(h, "receipt.json")}`);
+		const reasons = receipt.promotable === true ? [] : receipt.block_reasons?.length ? receipt.block_reasons : ["unverified"];
+		if (reasons.length) meta.push(`BLOCKED (${reasons.join(", ")})`);
 		const u = receipt.usage;
 		meta.push(`Usage: ${formatCost(u.cost_usd)} (${u.total_tokens} tok, ${u.turns} turns${u.models.length ? `, ${u.models.join(",")}` : ""})`);
 		if (receipt.base_sha && receipt.head_sha) {
@@ -560,6 +575,8 @@ if (cmd === "start") {
 	let checkTimeout = 300;
 	let maxTime = 3600;
 	let stallTimeout = 600;
+	let timeoutClass = "";
+	let timeoutExplicit: number | undefined;
 	const taskWords: string[] = [];
 	let endOfFlags = false;
 
@@ -574,6 +591,8 @@ if (cmd === "start") {
 		"--check-timeout",
 		"--max-time",
 		"--stall-timeout",
+		"--class",
+		"--timeout",
 	]);
 	const boolFlags = new Set(["--force", "--read-only"]);
 
@@ -610,6 +629,13 @@ if (cmd === "start") {
 				else if (flag === "--check-timeout") checkTimeout = parseIntClamped(val, "--check-timeout", 10, 3600);
 				else if (flag === "--max-time") maxTime = parseIntClamped(val, "--max-time", 30, 28800);
 				else if (flag === "--stall-timeout") stallTimeout = parseIntClamped(val, "--stall-timeout", 0, 28800);
+				else if (flag === "--class") {
+					if (val !== "mechanical" && val !== "deep") fail(`--class must be mechanical or deep (got "${val}")`);
+					timeoutClass = val;
+				} else if (flag === "--timeout") {
+					if (!/^\d+$/.test(val.trim()) || Number(val) <= 0) fail(`--timeout requires a positive integer (got "${val}")`);
+					timeoutExplicit = parseIntClamped(val, "--timeout", 1, 28800);
+				}
 				continue;
 			}
 			if (a.startsWith("-") && a !== "-") fail(`unknown option "${a}"`);
@@ -623,11 +649,14 @@ if (cmd === "start") {
 	}
 
 	if (!name) fail(usage);
+	if (timeoutExplicit !== undefined) maxTime = timeoutExplicit;
+	else if (timeoutClass === "mechanical") maxTime = 300;
+	else if (timeoutClass === "deep") maxTime = 1500;
 	const h = at(name);
-	if (live(h) || liveChild(h)) fail(`${name} is already running`);
+	if (live(h) || liveChild(h)) fail(`${name} is already active or locked; refusing to start a duplicate`);
 	mkdirSync(home, { recursive: true });
 	const lockFd = openSync(join(home, `.${name}.lock`), "a");
-	if (!lockFile(lockFd)) fail(`${name} is already running`);
+	if (!lockFile(lockFd)) fail(`${name} is already active or locked; refusing to start a duplicate`);
 	if (cwdArg && worktreeRepo) fail("--cwd and --worktree are mutually exclusive");
 	if (worktreeRef && !worktreeRepo) fail("--ref requires --worktree");
 	if (swarmSize > 0 && !swarm) fail("--swarm-size requires --swarm");

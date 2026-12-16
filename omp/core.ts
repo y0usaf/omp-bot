@@ -1,10 +1,33 @@
-import { closeSync, existsSync, openSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { BOARD_HALT, STATE } from "./paths";
+import { BOARD_HALT, ROOT, STATE } from "./paths";
 
 const LOOP_ABORTS = 6;
 const LOOP_TAIL = 32768;
 const VIEWER_SURFACE = '\x1b_tsp;o;{"id":"omp-bot-viewer","mode":"flow","listen":false,"closable":true}\x1b\\';
+
+export function genFingerprint(name = process.env.OMP_BOT_NAME ?? "") {
+	const raw = process.env.OMP_BOT_GEN_PATHS;
+	const paths =
+		raw !== undefined
+			? raw.split(":").filter(Boolean)
+			: [
+					"/run/luin/booted",
+					join(ROOT, "bin", "omp-bot"),
+					"/etc/luinos/omp-bot/bot-no-advisor.yml",
+					join(STATE, "bots", name, "config.yml"),
+				];
+	return paths
+		.map(path => {
+			try {
+				const real = realpathSync(path);
+				return `${path}\t${real}\t${statSync(real, { bigint: true }).mtimeNs}`;
+			} catch {
+				return `${path}\tmissing`;
+			}
+		})
+		.join("\n");
+}
 
 export function abortedRun(file: string): number {
 	let text: string;
@@ -61,16 +84,26 @@ export default function core(pi) {
 			if (process.env.OMP_BOT_RELAUNCH) writeFileSync(process.env.OMP_BOT_RELAUNCH, "");
 			c.shutdown();
 		};
+		const genAtStart = genFingerprint(name);
+		let genRestarting = false;
 		c.setInterval(() => {
 			const file = (c as any).sessionManager?.getSessionFile?.();
 			if (file && !existsSync(BOARD_HALT) && abortedRun(file) >= LOOP_ABORTS) {
 				relaunch(`omp-bot: ${LOOP_ABORTS} aborted turns in a row, restarting`);
 				return;
 			}
-			if (!existsSync(restart) || !c.isIdle() || c.hasPendingMessages?.()) return;
-			if ((c.getAsyncJobSnapshot?.()?.running.length ?? 0) > 0) return;
-			rmSync(restart, { force: true });
-			relaunch();
+			if (existsSync(restart)) {
+				if (!c.isIdle() || c.hasPendingMessages?.()) return;
+				if ((c.getAsyncJobSnapshot?.()?.running.length ?? 0) > 0) return;
+				rmSync(restart, { force: true });
+				relaunch();
+				return;
+			}
+			if (genRestarting || existsSync(BOARD_HALT)) return;
+			if (!c.isIdle() || c.hasPendingMessages?.()) return;
+			if (genFingerprint(name) === genAtStart) return;
+			genRestarting = true;
+			relaunch("omp-bot: runtime generation changed, restarting");
 		}, 1000);
 		if (process.env.OMP_BOT_SERVED) {
 			c.setTimeout(() => {

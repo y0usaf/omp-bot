@@ -1,5 +1,5 @@
 import { plugin } from "bun";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 plugin({
@@ -429,6 +429,32 @@ const scenarios = {
 		now += 60000;
 		await tick();
 		return { haltedBefore, main: main.sent.length, reviewed: main.entries.length, status: mainCtx.status ?? null };
+	},
+	async coreGen() {
+		const { default: core } = await import(join(ROOT, "omp/core.ts"));
+		const dir = join(process.env.OMP_BOT_STATE, "bots", process.env.OMP_BOT_NAME);
+		mkdirSync(dir, { recursive: true });
+		const gen = process.env.OMP_BOT_GEN_PATHS;
+		const mode = process.env.OMP_GEN_CASE;
+		const relaunch = join(dir, "relaunch");
+		process.env.OMP_BOT_RELAUNCH = relaunch;
+		let shutdowns = 0;
+		let idle = true;
+		let pending = false;
+		const pi = api();
+		core(pi);
+		const ctx = context("main", { isIdle: () => idle, hasPendingMessages: () => pending, shutdown: () => shutdowns++ });
+		writeFileSync(gen, "gen1\n");
+		await pi.handlers.session_start({}, ctx);
+		if (mode !== "unchanged") {
+			writeFileSync(gen, "gen2\n");
+			utimesSync(gen, new Date(1900000000000), new Date(1900000000000));
+		}
+		if (mode === "midturn") idle = false;
+		if (mode === "pending") pending = true;
+		if (mode === "halted") writeFileSync(join(dir, "board-halt.json"), "{}");
+		ctx.timers[0]();
+		return { shutdowns, relaunched: existsSync(relaunch), idle, pending };
 	},
 	async restored_safeguard() {
 		const safeguardEntry = {
