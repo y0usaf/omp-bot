@@ -119,6 +119,7 @@ printf '%s\n' '{"type":"agent_end","messages":[]}'
             wake_note = json.load(fh)
         self.assertIn("Swarm wave1 finished (3 workers: done=3", wake_note["text"])
         self.assertIn("$0.0009", wake_note["text"])
+        self.assertTrue(wake_note.get("user"))
 
         with open(rollup_path, encoding="utf-8") as fh:
             rollup = json.load(fh)

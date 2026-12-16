@@ -5,6 +5,9 @@ import { jsx, type UiNode } from "@oh-my-pi/pi-tui";
 import { BOARD_HALT, ROOT, ROSTER, STATE } from "./paths";
 
 const HOPS = 16;
+const TRIES = 3;
+const RETRY_MIN_MS = 30000;
+const RETRY_MAX_MS = 30 * 60000;
 
 export const HELPER = join(ROOT, "bin", "omp-bot-helper");
 
@@ -33,11 +36,12 @@ function ownPrompt(dir: string) {
 	}
 }
 
-export function note(dir: string, text: string, hop = 1) {
+export function note(dir: string, text: string, hop = 1, user = false) {
 	const id = `${String(Date.now()).padStart(13, "0")}-${randomBytes(4).toString("hex")}`;
 	const queue = join(dir, "wake");
 	mkdirSync(queue, { recursive: true });
-	writeFileSync(join(queue, `.${id}`), JSON.stringify({ id, text, hop }));
+	const payload = user ? { id, text, hop, user: true } : { id, text, hop };
+	writeFileSync(join(queue, `.${id}`), JSON.stringify(payload));
 	renameSync(join(queue, `.${id}`), join(queue, `${id}.json`));
 }
 
@@ -50,6 +54,8 @@ export default function wake(pi) {
 	const held = join(dir, "wake.json");
 	let current;
 	let ended = false;
+	let fails = 0;
+	let retryAt = 0;
 
 	pi.registerMessageRenderer("self-note", message => {
 		const text = String(message?.details?.text ?? "");
@@ -125,8 +131,12 @@ export default function wake(pi) {
 			if (current) {
 				if (!ended) return;
 				current = undefined;
+				ended = false;
+				fails = 0;
+				retryAt = 0;
 				rmSync(held, { force: true });
 			}
+			if (fails >= TRIES || Date.now() < retryAt) return;
 			const entry = next();
 			if (!entry) return;
 			current = entry;
@@ -159,9 +169,28 @@ export default function wake(pi) {
 				},
 	);
 
-	pi.on("agent_end", async (_event, ctx) => {
+	pi.on("agent_end", async (event, ctx) => {
 		if (ctx.agent?.kind === "sub") return;
 		if (!current) return;
-		ended = true;
+		const final = Array.isArray(event?.messages)
+			? event.messages.findLast(message => message?.role === "assistant")
+			: undefined;
+		const stop = final?.stopReason;
+		const failed = stop === "error" || stop === "aborted" || stop === "length";
+		if (failed && !event?.willContinue) {
+			current = undefined;
+			ended = false;
+			fails++;
+			retryAt = Date.now() + Math.min(RETRY_MAX_MS, RETRY_MIN_MS * 2 ** (fails - 1));
+			if (fails >= TRIES) {
+				ctx.ui?.notify?.("omp-bot: wake delivery failed 3 times; keeping wake.json held.", "warning");
+			}
+			return;
+		}
+		if (!failed) {
+			ended = true;
+			fails = 0;
+			retryAt = 0;
+		}
 	});
 }

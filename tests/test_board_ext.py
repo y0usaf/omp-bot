@@ -175,6 +175,13 @@ class BoardExtensionTests(unittest.TestCase):
             {"firstSelf": 1, "firstUser": 0, "firstCount": 3, "hasAll": True, "finalSelf": 1, "finalUser": 1, "userText": "direct user"},
         )
 
+    def test_wake_preserves_held_note_on_agent_end_error(self):
+        out = self.run_scenario("wakeErrorPreserved")
+        self.assertTrue(out["heldAfterErr"])
+        self.assertEqual(out["sentBeforeBackoff"], 1)
+        self.assertEqual(out["sentAfterBackoff"], 2)
+        self.assertFalse(out["heldAfterOk"])
+
     def test_scheduled_wake_goes_as_user_message(self):
         env = self.h.env()
         env.update(

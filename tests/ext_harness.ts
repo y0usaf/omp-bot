@@ -246,6 +246,34 @@ const scenarios = {
 		await settle();
 		return { firstSelf, firstUser, firstCount, hasAll: firstText.includes("job one") && firstText.includes("job two") && firstText.includes("job three"), finalSelf: note.sent.length, finalUser: note.user.length, userText: note.user[0] ?? "" };
 	},
+	async wakeErrorPreserved() {
+		const { default: wake } = await import(join(ROOT, "omp/wake.ts"));
+		const botDir = join(process.env.OMP_BOT_STATE, "bots", process.env.OMP_BOT_NAME);
+		const dir = join(botDir, "wake");
+		const held = join(botDir, "wake.json");
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "01-err.json"), JSON.stringify({ id: "e1", text: "swarm done", hop: 1, user: true }));
+		const note = api();
+		const ctx = context("main");
+		wake(note);
+		await note.handlers.session_start({}, ctx);
+		ctx.timers[0]();
+		ctx.timers[1]();
+		await settle();
+		await note.handlers.agent_end(ended("error"), ctx);
+		ctx.timers[1]();
+		await settle();
+		const heldAfterErr = existsSync(held);
+		const sentBeforeBackoff = note.user.length;
+		now += 31000;
+		ctx.timers[1]();
+		await settle();
+		const sentAfterBackoff = note.user.length;
+		await note.handlers.agent_end(ended("stop"), ctx);
+		ctx.timers[1]();
+		await settle();
+		return { heldAfterErr, sentBeforeBackoff, sentAfterBackoff, heldAfterOk: existsSync(held) };
+	},
 	async wakeDelivery() {
 		const { default: wake } = await import(join(ROOT, "omp/wake.ts"));
 		const dir = join(process.env.OMP_BOT_STATE, "bots", process.env.OMP_BOT_NAME, "wake");

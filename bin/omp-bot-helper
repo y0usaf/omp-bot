@@ -461,7 +461,7 @@ const emitSwarmWake = (swarm: string) => {
 		"",
 		...lines,
 	].join("\n");
-	note(dir, body);
+	note(dir, body, 1, true);
 };
 
 function report(h: string) {
@@ -490,7 +490,7 @@ function report(h: string) {
 	if (st?.summary) meta.push(`Summary: ${st.summary}`);
 	const header = `Helper ${n} ${stateLabel(h)}. Task: ${read(join(h, "task")).slice(0, 300)}`;
 	const body = meta.length ? `${header}\n${meta.join("\n")}\n\n${tail}\n\nFull output: ${join(h, "out")}` : `${header}\n\n${tail}\n\nFull output: ${join(h, "out")}`;
-	note(dir, body);
+	note(dir, body, 1, true);
 }
 
 const cleaned = (h: string, st: JobStatus) => {
