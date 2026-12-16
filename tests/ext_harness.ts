@@ -1,5 +1,5 @@
 import { plugin } from "bun";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 plugin({
@@ -400,6 +400,35 @@ const scenarios = {
 		await main.handlers.agent_end(ended("stop"), mainCtx);
 		await settle();
 		return { aborted: abortedAfterHandoff, status: statusAfterHandoff, main: main.sent.length };
+	},
+	async safeguard_zero_error_id() {
+		const sgZero = {
+			role: "assistant",
+			stopReason: "error",
+			errorId: 0,
+			errorMessage: "Antigravity safeguard: Google's agent answers the user's own new message only, not a turn in progress",
+		};
+		const { main, mainCtx } = await delivered();
+		for (let i = 0; i < 4; i++) {
+			await main.handlers.agent_end({ messages: [sgZero] }, mainCtx);
+		}
+		const haltFile = join(process.env.OMP_BOT_STATE, "bots", process.env.OMP_BOT_NAME, "board-halt.json");
+		return { halted: existsSync(haltFile), status: mainCtx.status ?? null };
+	},
+	async external_resume() {
+		const { main, mainCtx, tick } = await delivered();
+		for (let i = 0; i < 3; i++) {
+			main.handlers.before_agent_start({ prompt: main.sent.at(-1)?.content }, mainCtx);
+			await main.handlers.agent_end(ended("error"), mainCtx);
+			now += 60000;
+			await tick();
+		}
+		const haltFile = join(process.env.OMP_BOT_STATE, "bots", process.env.OMP_BOT_NAME, "board-halt.json");
+		const haltedBefore = existsSync(haltFile);
+		rmSync(haltFile, { force: true });
+		now += 60000;
+		await tick();
+		return { haltedBefore, main: main.sent.length, reviewed: main.entries.length, status: mainCtx.status ?? null };
 	},
 	async restored_safeguard() {
 		const safeguardEntry = {

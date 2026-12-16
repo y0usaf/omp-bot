@@ -416,7 +416,11 @@ function overflow(message) {
 }
 
 function safeguard(message) {
-	return message?.stopReason === "error" && typeof message?.errorId === "number" && (message.errorId & SAFEGUARD) === SAFEGUARD;
+	return (
+		message?.stopReason === "error" &&
+		((typeof message?.errorId === "number" && (message.errorId & SAFEGUARD) === SAFEGUARD) ||
+			/^Antigravity safeguard:/i.test(value(message?.errorMessage)))
+	);
 }
 
 function describe(issue: Halt) {
@@ -497,7 +501,7 @@ function pause(cause: Halt["cause"], seqs = unacked) {
 			} catch {}
 		}
 	}
-	visible(`${describe(halt)} After resolution: /board-resume reviewed`);
+	visible(`${describe(halt)} After resolution: omp-bot-ctl resume ${botName || "<bot>"} or /board-resume reviewed`);
 	return report();
 }
 
@@ -580,7 +584,17 @@ async function flushAck() {
 }
 
 async function tick() {
-	if (halt) return report();
+	if (halt) {
+		if (!existsSync(BOARD_HALT)) {
+			host?.appendEntry?.("board-reviewed", { id: halt.id });
+			halt = undefined;
+			errors = wakeErrors = reports = misses = retryAt = retryMs = 0;
+			session?.ui?.setStatus?.("board", undefined);
+			session?.ui?.notify?.("Automatic wakes resumed by operator.", "info");
+		} else {
+			return report();
+		}
+	}
 	if (existsSync(BOARD_HALT)) return;
 	if (pulling || acking || active || !session || !host || !session.isIdle() || session.hasPendingMessages()) return;
 	if (unacked.length && !awaiting) return;
@@ -863,7 +877,7 @@ export default function board(api) {
 		const over = overflow(final);
 		const continuing = Boolean(event.willContinue && !event.awaitingAsyncWork);
 		const handoff = safeguard(final);
-		if (blocked || over || (!continuing && (stop === "error" || (unacked.length && failed && !ctx.hasPendingMessages())))) {
+		if (blocked || over || (!continuing && !handoff && (stop === "error" || (unacked.length && failed && !ctx.hasPendingMessages())))) {
 			errors++;
 			if (unacked.length) wakeErrors++;
 			if (blocked || over || errors >= TRIES || wakeErrors >= TRIES) {
@@ -882,6 +896,7 @@ export default function board(api) {
 		if (failed) {
 			const hadUnacked = unacked.length > 0;
 			unacked = [];
+			if (handoff) return;
 			backoff();
 			if (stop === "error" && !hadUnacked && errors === 1 && !resumeTimer) {
 				const activeClaims = [...agent(ctx).leases.entries()].filter(([, l]) => l.until > Date.now()).map(([u]) => u);

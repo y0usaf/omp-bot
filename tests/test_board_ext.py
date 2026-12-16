@@ -150,6 +150,34 @@ class BoardExtensionTests(unittest.TestCase):
         self.assertEqual(self.acked(), [1])
         self.assertEqual(self.alerts(), [])
 
+    def test_safeguard_zero_error_id_never_trips_halt(self):
+        out = self.run_scenario("safeguard_zero_error_id")
+        self.assertFalse(out["halted"])
+        self.assertIsNone(out["status"])
+
+    def test_external_halt_removal_resumes_wakes_and_records_review(self):
+        out = self.run_scenario("external_resume")
+        self.assertTrue(out["haltedBefore"])
+        self.assertEqual(out["reviewed"], 1)
+        self.assertIsNone(out["status"])
+        self.assertGreaterEqual(out["main"], 4)
+
+    def test_omp_bot_ctl_resume_clears_board_halt(self):
+        root = tempfile.mkdtemp(prefix="omp-ctl-resume-")
+        self.addCleanup(shutil.rmtree, root, True)
+        state = os.path.join(root, "state")
+        bot_dir = os.path.join(state, "bots", "Robert")
+        os.makedirs(bot_dir, exist_ok=True)
+        with open(os.path.join(state, "bots.json"), "w", encoding="utf-8") as fh:
+            json.dump([{"name": "Robert", "tint": "teal", "cwd": "~"}], fh)
+        halt = os.path.join(bot_dir, "board-halt.json")
+        with open(halt, "w", encoding="utf-8") as fh:
+            json.dump({"id": "01ARZ3NDEKTSV4RRFFQ69G5FAV", "cause": "errors", "seqs": [], "reported": True}, fh)
+        env = {"PATH": os.environ.get("PATH", ""), "HOME": root, "OMP_BOT_STATE": state}
+        res = subprocess.run([os.path.join(ROOT, "bin", "omp-bot-ctl"), "resume", "Robert"], env=env, capture_output=True, text=True, check=True)
+        self.assertIn("resumed Robert", res.stdout)
+        self.assertFalse(os.path.exists(halt))
+
     def test_restored_safeguard_handoffs_do_not_double_count_failed_turns(self):
         self.assertEqual(self.run_scenario("restored_safeguard"), {"main": 1, "status": None})
         self.assertEqual(self.alerts(), [])
