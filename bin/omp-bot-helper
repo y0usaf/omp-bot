@@ -15,7 +15,9 @@ import {
 	renameSync,
 	rmSync,
 	statSync,
+	constants,
 	writeFileSync,
+	writeSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -222,10 +224,41 @@ function readJson<T>(path: string): T | undefined {
 		return undefined;
 	}
 }
+const writeViaFd = (target: string, content: string) => {
+	const fd = openSync(target, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC, 0o644);
+	try {
+		const buf = Buffer.from(content, "utf8");
+		let off = 0;
+		while (off < buf.length) {
+			off += writeSync(fd, buf, off, buf.length - off);
+		}
+	} finally {
+		closeSync(fd);
+	}
+};
 const writeAtomic = (path: string, content: string) => {
 	const tmp = `${path}.tmp.${process.pid}`;
-	writeFileSync(tmp, content);
-	renameSync(tmp, path);
+	try {
+		writeFileSync(tmp, content);
+	} catch {
+		try {
+			writeViaFd(tmp, content);
+		} catch {
+			try {
+				rmSync(tmp, { force: true });
+			} catch {}
+			writeViaFd(path, content);
+			return;
+		}
+	}
+	try {
+		renameSync(tmp, path);
+	} catch {
+		try {
+			rmSync(tmp, { force: true });
+		} catch {}
+		writeViaFd(path, content);
+	}
 };
 const readStatus = (h: string) => readJson<JobStatus>(join(h, "status.json"));
 const writeStatus = (h: string, st: JobStatus) => writeAtomic(join(h, "status.json"), `${JSON.stringify(st, null, 2)}\n`);
@@ -810,7 +843,13 @@ if (cmd === "start") {
 
 	const saveStatus = (patch: Partial<JobStatus>) => {
 		Object.assign(st, patch);
-		writeStatus(h, st);
+		try {
+			writeStatus(h, st);
+		} catch (err) {
+			try {
+				console.error(`omp-bot-helper: saveStatus failed: ${err instanceof Error ? err.message : String(err)}`);
+			} catch {}
+		}
 	};
 
 	const deadlineMs = performance.now() + job.max_time * 1000;
@@ -835,6 +874,23 @@ if (cmd === "start") {
 	};
 	process.on("SIGTERM", onStopSignal);
 	process.on("SIGINT", onStopSignal);
+	let crashing = false;
+	const onFatalError = (err: unknown) => {
+		if (crashing) process.exit(1);
+		crashing = true;
+		if (activeChildPgid > 0) killSafe(-activeChildPgid, "SIGKILL");
+		activeChildPgid = 0;
+		const msg = err instanceof Error ? err.message : String(err);
+		try {
+			console.error(`omp-bot-helper: fatal: ${msg}`);
+		} catch {}
+		try {
+			finalize("failed", "1", { summary: `helper fatal: ${msg.slice(0, 300)}` });
+		} catch {}
+		process.exit(1);
+	};
+	process.on("uncaughtException", onFatalError);
+	process.on("unhandledRejection", onFatalError);
 
 	const finalize = (finalState: JobState, rcVal: string, extra?: Partial<JobStatus>) => {
 		if (finalized) return;
@@ -1248,9 +1304,9 @@ if (cmd === "start") {
 				clearTimers();
 				if (pgid > 0) killSafe(-pgid, "SIGKILL");
 				activeChildPgid = 0;
-				saveStatus({ child_pid: "" });
 				closeGuard = setTimeout(() => finish(), 1500);
 				closeGuard.unref();
+				saveStatus({ child_pid: "" });
 			});
 
 			child.once("close", () => {

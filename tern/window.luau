@@ -4,7 +4,13 @@ local STATE = tern.getenv("OMP_BOT_STATE")
 local ROSTER = STATE .. "/bots.json"
 local SERVED = (tern.getenv("XDG_RUNTIME_DIR") or "/tmp") .. "/omp-bot"
 local TINTS = { "purple", "teal", "orange", "pink", "blue", "green", "yellow", "red" }
-local AVATAR = tern.json.decode(tern.fs.read(tern.plugin.dir .. "/avatars.json"))
+local avatar_cache: any = nil
+local function get_avatar(): any
+	if avatar_cache == nil then
+		avatar_cache = tern.json.decode(tern.fs.read(tern.plugin.dir .. "/avatars.json"))
+	end
+	return avatar_cache
+end
 local PARTS = { "shape", "tint", "shading" }
 local LOOKS_PATH = (tern.getenv("XDG_CONFIG_HOME") or ((tern.getenv("HOME") or "") .. "/.config"))
 	.. "/omp-bot/looks.json"
@@ -14,8 +20,20 @@ local LOOK_EDGE =
 local EDGE_DARK =
 	"drop-shadow(0.75px 0 0 rgba(242, 243, 245, 0.65)) drop-shadow(-0.75px 0 0 rgba(242, 243, 245, 0.65)) drop-shadow(0 0.75px 0 rgba(242, 243, 245, 0.65)) drop-shadow(0 -0.75px 0 rgba(242, 243, 245, 0.65))"
 local NO_EDGE = "drop-shadow(0 0 0 transparent)"
-local DECK = tern.fs.read(tern.plugin.dir .. "/deck.css")
-local SIDE = tern.fs.read(tern.plugin.dir .. "/side.css")
+local deck_cache: string? = nil
+local side_cache: string? = nil
+local function get_deck(): string
+	if deck_cache == nil then
+		deck_cache = tern.fs.read(tern.plugin.dir .. "/deck.css")
+	end
+	return deck_cache :: string
+end
+local function get_side(): string
+	if side_cache == nil then
+		side_cache = tern.fs.read(tern.plugin.dir .. "/side.css")
+	end
+	return side_cache :: string
+end
 local HOST = tern.context == "host"
 local UI = tern.ui
 local inbox = require("./inbox")
@@ -59,30 +77,30 @@ local function tint(bot: Bot): Hue
 		local c = { t, t }
 		return { bubble = c, primary = c, text = c }
 	end
-	if not AVATAR.tints[t] then
+	if not get_avatar().tints[t] then
 		print(
 			"omp bots: "
 				.. bot.name
 				.. " has no colour "
 				.. tostring(bot.tint)
 				.. ", so it is drawn in "
-				.. AVATAR.fallback.tint
+				.. get_avatar().fallback.tint
 		)
-		t = AVATAR.fallback.tint
+		t = get_avatar().fallback.tint
 	end
-	return HUES[AVATAR.tints[t]]
+	return HUES[get_avatar().tints[t]]
 end
 
 local function look(bot: Bot): { shape: string, ink: { light: string, dark: string }, shaded: boolean }
 	local own = type(bot.avatar) == "table" and bot.avatar or {}
 	local shape = own.shape
-	if shape ~= nil and not AVATAR.marks[shape] then
+	if shape ~= nil and not get_avatar().marks[shape] then
 		print("omp bots: " .. bot.name .. "'s avatar has no shape " .. tostring(shape))
 		shape = nil
 	end
 	local c = tint(bot).bubble
 	return {
-		shape = shape or AVATAR.shapes[mix(bot.name) % #AVATAR.shapes + 1],
+		shape = shape or get_avatar().shapes[mix(bot.name) % #get_avatar().shapes + 1],
 		ink = { light = c[1], dark = c[2] },
 		shaded = own.shading == true,
 	}
@@ -319,12 +337,12 @@ end
 
 local function face(bot: Bot, theme: string): string
 	local got = look(bot)
-	return still(AVATAR.marks[got.shape], (got.ink :: any)[theme], got.shaded)
+	return still(get_avatar().marks[got.shape], (got.ink :: any)[theme], got.shaded)
 end
 
 local function hero(bot: Bot, theme: string): string
 	local got = look(bot)
-	local mark = AVATAR.marks[got.shape]
+	local mark = get_avatar().marks[got.shape]
 	local fill, tone, defs = painted((got.ink :: any)[theme], got.shaded)
 	return placed(mark.hero.frame, fill, tone, mark.hero.canvas, mark.q, 72, defs)
 end
@@ -698,7 +716,7 @@ local function show_avatars(bots: { Bot })
 		)
 	else
 		local base_rt = ":root:not(#bot):not(#mk) "
-		local fb_rest = 'url("marks/' .. AVATAR.fallback.shape .. '/rest.svgz")'
+		local fb_rest = 'url("marks/' .. get_avatar().fallback.shape .. '/rest.svgz")'
 		rules[#rules + 1] = base_rt
 			.. ".sf-dock .sf-col[data-role^='omp.bot.mark.live/']::before, "
 			.. base_rt
@@ -715,7 +733,7 @@ local function show_avatars(bots: { Bot })
 			.. "; --mk-still: "
 			.. fb_rest
 			.. "; }"
-		local nobody = { name = "", tint = AVATAR.fallback.tint, avatar = AVATAR.fallback } :: any
+		local nobody = { name = "", tint = get_avatar().fallback.tint, avatar = get_avatar().fallback } :: any
 		for _, theme in ipairs({ "light", "dark" }) do
 			local root = theme == "dark" and ":root[data-theme='dark']:not(#bot):not(#mk) "
 				or ":root:not(#bot):not(#mk) "
@@ -1828,9 +1846,9 @@ local function show_faces(cx: WindowCx?, full: (boolean | number)?)
 			direct[#direct + 1] = "> .tn-dk > .tn-dk-c" .. card
 		end
 		local has_cards = table.concat(direct, ", ")
-		local deck = DECK:gsub("%%DECK%%", ":is(#tabbar, #banners) .tn-dk-c" .. list)
+		local deck = get_deck():gsub("%%DECK%%", ":is(#tabbar, #banners) .tn-dk-c" .. list)
 			:gsub("%%TAB%%", "#tabbar .tt:has(" .. has_cards .. ")")
-		local side = SIDE:gsub("%%SIDE%%", "#sidebar .tn-dk-c" .. list)
+		local side = get_side():gsub("%%SIDE%%", "#sidebar .tn-dk-c" .. list)
 			:gsub("%%ROW%%", "#sidebar .nav-row:has(" .. has_cards .. ")")
 		table.insert(rules, 1, deck)
 		table.insert(rules, 2, side)
@@ -2593,7 +2611,7 @@ function pick_part(cx: WindowCx, bot: Bot, own: { [string]: any }, step: number)
 			own.tint,
 			nil
 		)
-		for _, list in ipairs({ AVATAR.shapes, AVATAR.extra }) do
+		for _, list in ipairs({ get_avatar().shapes, get_avatar().extra }) do
 			for _, name in ipairs(list) do
 				add(
 					{ label = name, value = name, current = now.shape == name },
@@ -2604,7 +2622,7 @@ function pick_part(cx: WindowCx, bot: Bot, own: { [string]: any }, step: number)
 		end
 	elseif kind == "tint" then
 		local tints = table.clone(TINTS)
-		if own.tint and not AVATAR.tints[own.tint] then
+		if own.tint and not get_avatar().tints[own.tint] then
 			table.insert(tints, 1, own.tint)
 		end
 		for _, name in ipairs(tints) do
@@ -2868,11 +2886,18 @@ tern.on("unload", function()
 end)
 alert_timer = tern.timer(1000, alert_tick)
 
-inbox.init({ state = STATE, focus_bot = focus_bot })
-
-show(roster())
+local ready = false
+local function ensure_ready()
+	if ready then
+		return
+	end
+	ready = true
+	inbox.init({ state = STATE, focus_bot = focus_bot })
+	show(roster())
+end
 
 local function resync(cx: WindowCx?, pane: number?)
+	ensure_ready()
 	if not cx then
 		return
 	end
@@ -2896,6 +2921,7 @@ end
 
 for _, event in ipairs({ "tab_created", "tab_closed", "pane_created", "pane_closed", "title" }) do
 	tern.on(event, function(ev, cx: WindowCx)
+		ensure_ready()
 		local bots = roster()
 		if bots ~= current then
 			show(bots)
@@ -2911,6 +2937,7 @@ end
 
 for _, event in ipairs({ "agent_state", "agent_finished", "command_started", "command_finished" }) do
 	tern.on(event, function(ev, cx: WindowCx)
+		ensure_ready()
 		mood_event(event, ev)
 		show_faces(cx)
 	end)

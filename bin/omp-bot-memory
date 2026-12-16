@@ -50,11 +50,14 @@ work() {
 		set +f
 		for log in "$dir"/log/*.jsonl; do
 			[ -e "$log" ] || continue
+			case "$log" in
+			*.agy.jsonl) continue ;;
+			esac
 			return 0
 		done
 		return 1
 	fi
-	[ -z "$(find "$dir/log" -maxdepth 1 -name '*.jsonl' -newer "$dir/view.json" -print -quit 2>/dev/null)" ] || return 0
+	[ -z "$(find "$dir/log" -maxdepth 1 -name '*.jsonl' ! -name '*.agy.jsonl' -newer "$dir/view.json" -print -quit 2>/dev/null)" ] || return 0
 	return 1
 }
 
@@ -62,7 +65,7 @@ while :; do
 	if work; then
 		started=$(date +%s)
 		"${OMP_BIN:-omp}" --mode rpc --no-ui --no-session --no-extensions --tools "" --no-lsp --no-skills --no-rules --no-title \
-			--model anthropic/claude-haiku-5-5 -e "$OMP_BOT_OPTCHAT/service.ts" <>"$dir/optchatd.ctl" &
+			--model vercel-ai-gateway/deepseek/deepseek-v4.1-flash-1214 -e "$OMP_BOT_OPTCHAT/service.ts" <>"$dir/optchatd.ctl" &
 		child=$!
 		wait "$child" || true
 		child=
