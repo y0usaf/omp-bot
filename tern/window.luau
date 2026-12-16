@@ -8,7 +8,6 @@ local TINTS = { "purple", "teal", "orange", "pink", "blue", "green", "yellow", "
 local TABS = tern.plugin.data .. "/../agent-tabs/kv.json"
 local AVATAR = tern.json.decode(tern.fs.read(tern.plugin.dir .. "/avatars.json"))
 local PARTS = { "shape", "tint", "shading" }
-local TONE: "white" | "black" | "tint" = "white"
 local LOOKS_PATH = (tern.getenv("XDG_CONFIG_HOME") or ((tern.getenv("HOME") or "") .. "/.config")) .. "/omp-bot/looks.json"
 local LOOK_ZOOM = "200.124%"
 local LOOK_EDGE = "drop-shadow(0.75px 0 0 rgba(30, 34, 43, 0.85)) drop-shadow(-0.75px 0 0 rgba(30, 34, 43, 0.85)) drop-shadow(0 0.75px 0 rgba(30, 34, 43, 0.85)) drop-shadow(0 -0.75px 0 rgba(30, 34, 43, 0.85))"
@@ -202,13 +201,8 @@ local function toward(hex: string, to: number, t: number): string
 	return out
 end
 
-local function second(ink: string): string
-	if TONE == "white" then
-		return "#ffffff"
-	elseif TONE == "black" then
-		return "#000000"
-	end
-	return toward(ink, 1, 0.78)
+local function second(): string
+	return "#ffffff"
 end
 
 local function gradient(id: string, ink: string): string
@@ -217,9 +211,9 @@ end
 
 local function painted(ink: string, shaded: boolean): (string, string, string)
 	if not shaded then
-		return ink, second(ink), ""
+		return ink, second(), ""
 	end
-	return "url(#s)", "url(#t)", "<defs>" .. gradient("s", ink) .. gradient("t", second(ink)) .. "</defs>"
+	return "url(#s)", "url(#t)", "<defs>" .. gradient("s", ink) .. gradient("t", second()) .. "</defs>"
 end
 
 local SHADE = "box-shadow: inset 0.29em 0.25em 0.25em -0.07em rgba(255, 255, 255, 0.3), inset 0 0 0 0.72em rgba(255, 255, 255, 0.12) !important; "
@@ -275,6 +269,14 @@ local function owner_file(name: string): string
 	return STATE .. "/bots/" .. name .. "/owner"
 end
 
+local function owner_id(name: string): number?
+	local path = owner_file(name)
+	if tern.fs.exists(path) then
+		return tonumber((tern.fs.read(path):match("^%s*(%d+)")))
+	end
+	return nil
+end
+
 local function pair(p: { string }): string
 	return "light-dark(" .. p[1] .. ", " .. p[2] .. ")"
 end
@@ -312,20 +314,6 @@ local function legible(hex: string, under: string, to: number): string
 		end
 	end
 	return toward(hex, to, 1)
-end
-
-local function rich(hex: string, to: number, ink: string, from: number): string
-	for step = 0, 40 do
-		local c = toward(hex, to, math.min(1, from + step / 40))
-		if ratio(c, ink) >= 7.5 then
-			return c
-		end
-	end
-	return toward(hex, to, 1)
-end
-
-local function backing(ink: string, near: string, far: string): string
-	return if ratio(ink, near) >= 3 then near else far
 end
 
 local function on(p: { string }): string
@@ -406,8 +394,8 @@ local function shape_manifest(shape: string): any
 end
 moods.init({ hash = mix, manifest = shape_manifest, epoch = EPOCH })
 
-local function toned(shape: string, ink: string): string?
-	return if shape_manifest(shape).tone then second(ink) else nil
+local function toned(shape: string): string?
+	return if shape_manifest(shape).tone then second() else nil
 end
 
 local function state_anim(manifest: any, shape: string, st: string, work: string?): string?
@@ -567,7 +555,7 @@ local function show_avatars(bots: { Bot })
 				local root = theme == "dark" and ":root[data-theme='dark']:not(#bot):not(#mk) " or ":root:not(#bot):not(#mk) "
 				local own = theme == "dark" and ":root[data-theme='dark']:not(#bot):not(#mk):not(#mk3) " or ":root:not(#bot):not(#mk):not(#mk3) "
 				local ink = (got.ink :: any)[theme]
-				local tone = toned(got.shape, ink)
+				local tone = toned(got.shape)
 				local f = face(bot, theme)
 				rules[#rules + 1] = root .. ".tv:has(> .tv-dock > .sf-dock > .sf-col > .sf-col[data-role='omp.bot.top/" .. bot.name .. "']) .sf-chat-reader { --bot-face: " .. f .. "; }"
 				rules[#rules + 1] = own .. still_sel .. " { background-image: " .. f .. "; }"
@@ -800,7 +788,7 @@ local function phone_marks(shape: string, group: { Bot }, bare: boolean?): strin
 			for _, theme in ipairs({ "light", "dark" }) do
 				local root = theme == "dark" and PHONE_TONE_DARK or PHONE_TONE
 				local c = (ink :: any)[theme]
-				rules[#rules + 1] = root .. card .. "::before { left: -" .. num((PHONE_TILE - 100) / 2) .. "% !important; " .. tinted(c, false, second(c)) .. "}"
+				rules[#rules + 1] = root .. card .. "::before { left: -" .. num((PHONE_TILE - 100) / 2) .. "% !important; " .. tinted(c, false, second()) .. "}"
 			end
 		end
 	end
@@ -843,7 +831,7 @@ local function phone_marks(shape: string, group: { Bot }, bare: boolean?): strin
 		return PHONE_LAYER .. ".tv-dock:has(" .. table.concat(out, ", ") .. ") ~ " .. layer .. "::after"
 	end
 	local NOW = "background-image: var(--mk-now-img); background-size: var(--mk-now-size);"
-	local C, D = "[data-role*='/c/']", "[data-role*='/d/']"
+	local D = "[data-role*='/d/']"
 	local CP, DP = "[data-role*='/c:']", "[data-role*='/d:']"
 	local layer_tops, fx_tops = {}, {}
 	for i, top in ipairs(tops) do
@@ -1034,7 +1022,7 @@ local function show_remote(bots: { Bot })
 			for _, theme in ipairs({ "light", "dark" }) do
 				local root = theme == "dark" and ":root.tn-phone[data-theme='dark']:not(#bot):not(#mk) " or PHONE
 				local ink = (got.ink :: any)[theme]
-				local tone = toned(got.shape, ink)
+				local tone = toned(got.shape)
 				local f = face(bot, theme)
 				local edge = edge_of(ink, theme == "dark") or NO_EDGE
 				rules[#rules + 1] = root .. ".tv:has(> .tv-dock > .sf-dock > .sf-col > .sf-col[data-role='omp.bot.top/" .. bot.name .. "']) .sf-chat-reader { --bot-face: " .. f .. "; }"
@@ -1143,12 +1131,9 @@ local function show_faces(cx: WindowCx?, full: (boolean | number)?)
 	end
 	local pane_owner: { [number]: Bot } = {}
 	for _, bot in ipairs(drawn) do
-		local path = owner_file(bot.name)
-		if tern.fs.exists(path) then
-			local id = tonumber((tern.fs.read(path):match("^%s*(%d+)")))
-			if id then
-				pane_owner[id] = bot
-			end
+		local id = owner_id(bot.name)
+		if id then
+			pane_owner[id] = bot
 		end
 	end
 	local cards = {}
@@ -1175,10 +1160,10 @@ local function show_faces(cx: WindowCx?, full: (boolean | number)?)
 				rules[#rules + 1] = ":root:not(#bot) " .. selector .. " { --mk-ink: " .. got.ink.light .. "; --mk-edge: " .. edge_light .. "; }"
 				rules[#rules + 1] = ":root[data-theme='dark']:not(#bot) " .. selector .. " { --mk-ink: " .. got.ink.dark .. "; --mk-edge: " .. edge_dark .. "; }"
 				rules[#rules + 1] = LOOKED .. selector .. "::before { background-image: url(\"marks/" .. got.shape .. "/rest.svgz\"); left: -1000px !important; filter: drop-shadow(1000px 0 0 var(--mk-ink, transparent)) var(--mk-edge, " .. NO_EDGE .. ") !important; }"
-				local tone = toned(got.shape, got.ink.light)
+				local tone = toned(got.shape)
 				if got.shaded or tone then
 					rules[#rules + 1] = ":root:not(#bot):not(#mk):not(#mk3):not(#mk4) " .. selector .. "::before { left: 0 !important; " .. tinted(got.ink.light, got.shaded, tone) .. "}"
-					rules[#rules + 1] = ":root[data-theme='dark']:not(#bot):not(#mk):not(#mk3):not(#mk4) " .. selector .. "::before { left: 0 !important; " .. tinted(got.ink.dark, got.shaded, toned(got.shape, got.ink.dark)) .. "}"
+					rules[#rules + 1] = ":root[data-theme='dark']:not(#bot):not(#mk):not(#mk3):not(#mk4) " .. selector .. "::before { left: 0 !important; " .. tinted(got.ink.dark, got.shaded, toned(got.shape)) .. "}"
 				end
 				pane_bots[pane.pane] = { name = bot.name, shape = got.shape }
 				local again = full == true or full == pane.pane
@@ -1278,14 +1263,9 @@ local function open_names(cx: WindowCx): { [string]: number }
 		end
 	end
 	for _, bot in ipairs(roster()) do
-		if not names[bot.name] then
-			local path = owner_file(bot.name)
-			if tern.fs.exists(path) then
-				local id = tonumber((tern.fs.read(path):match("^%s*(%d+)")))
-				if id and live_local[id] then
-					names[bot.name] = id
-				end
-			end
+		local id = owner_id(bot.name)
+		if not names[bot.name] and id and live_local[id] then
+			names[bot.name] = id
 		end
 	end
 	return names
@@ -1308,11 +1288,7 @@ local registered = ""
 
 local function parked_pane(cx: WindowCx, name: string): number?
 	local _, local_panes = local_sets(cx)
-	local path = owner_file(name)
-	if not tern.fs.exists(path) then
-		return nil
-	end
-	local id = tonumber((tern.fs.read(path):match("^%s*(%d+)")))
+	local id = owner_id(name)
 	if not id then
 		return nil
 	end

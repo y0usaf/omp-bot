@@ -532,12 +532,11 @@ class Board:
                 if not acl_allows(ident["read"], parent["topic"]):
                     raise BoardError("forbidden", "reply_to not readable")
             chain_sender = self._chain_sender(conn, bot, now)
+            post_id = post_id or self._mint.mint(now)
             if root:
-                post_id = post_id or self._mint.mint(now)
                 chain = self._mint.mint(now)
                 hop = 0
             else:
-                post_id = post_id or self._mint.mint(now)
                 chain = chain_sender or ("!" + bot)
                 parent_hop = parent["hop"] if parent is not None and parent["chain"] == chain_sender else 0
                 hop = max(self._hop_sender(conn, bot, chain_sender, now), parent_hop) + (1 if recipients else 0)

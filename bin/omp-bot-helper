@@ -72,10 +72,9 @@ interface WorkerReceipt {
 	summary?: string;
 }
 
-interface JobSpec {
+interface JobBase {
 	name: string;
 	run_id: string;
-	task: string;
 	cwd: string;
 	worktree: string;
 	repo: string;
@@ -83,6 +82,10 @@ interface JobSpec {
 	swarm?: string;
 	swarm_size?: number;
 	read_only: boolean;
+}
+
+interface JobSpec extends JobBase {
+	task: string;
 	check: string;
 	check_rounds: number;
 	check_timeout: number;
@@ -90,19 +93,10 @@ interface JobSpec {
 	stall_timeout?: number;
 }
 
-interface JobStatus {
-	name: string;
+interface JobStatus extends JobBase {
 	state: JobState;
-	run_id: string;
 	started_at: string;
 	finished_at: string;
-	cwd: string;
-	worktree: string;
-	repo: string;
-	base_sha?: string;
-	swarm?: string;
-	swarm_size?: number;
-	read_only: boolean;
 	check_rounds: number;
 	child_pid: string;
 	rc: string;
@@ -653,6 +647,15 @@ if (cmd === "start") {
 
 	const prev = readStatus(h);
 	const defaultWt = join(wtRoot, name);
+	const clearWorktrees = (paths: (string | undefined)[], repo: string) => {
+		const existingPaths = [...new Set(paths.filter((p): p is string => Boolean(p) && pathExists(p)))];
+		if (existingPaths.length > 0) {
+			if (!force) fail(`worktree ${existingPaths[0]} already exists (pass --force or run clean ${name})`);
+			for (const p of existingPaths) removeWorktreePath(p, [prev?.repo || "", repo]);
+			return;
+		}
+		if (prev?.worktree && prev.repo && prev.repo !== repo && existsSync(prev.repo)) git(prev.repo, ["worktree", "prune"]);
+	};
 	if (worktreeRepo) {
 		repo = resolve(worktreeRepo);
 		const checkRepo = git(repo, ["rev-parse", "--git-dir"]);
@@ -664,33 +667,13 @@ if (cmd === "start") {
 		}
 		git(repo, ["worktree", "prune"]);
 		worktree = defaultWt;
-		const existingPaths: string[] = [];
-		if (pathExists(worktree)) existingPaths.push(worktree);
-		if (prev?.worktree && prev.worktree !== worktree && pathExists(prev.worktree)) existingPaths.push(prev.worktree);
-		if (existingPaths.length > 0) {
-			if (!force) fail(`worktree ${existingPaths[0]} already exists (pass --force or run clean ${name})`);
-			for (const p of existingPaths) {
-				removeWorktreePath(p, [prev?.repo || "", repo]);
-			}
-		} else if (prev?.worktree && prev.repo && prev.repo !== repo && existsSync(prev.repo)) {
-			git(prev.repo, ["worktree", "prune"]);
-		}
+		clearWorktrees([worktree, prev?.worktree], repo);
 		mkdirSync(wtRoot, { recursive: true });
 		const add = git(repo, ["worktree", "add", "--detach", "--", worktree, worktreeRef || "HEAD"]);
 		if (add.status !== 0) fail(`git worktree add failed: ${(add.stderr || add.stdout || "").trim()}`);
 		cwd = worktree;
 	} else {
-		const existingPaths: string[] = [];
-		if (prev?.worktree && pathExists(prev.worktree)) existingPaths.push(prev.worktree);
-		if (pathExists(defaultWt) && !existingPaths.includes(defaultWt)) existingPaths.push(defaultWt);
-		if (existingPaths.length > 0) {
-			if (!force) fail(`worktree ${existingPaths[0]} already exists (pass --force or run clean ${name})`);
-			for (const p of existingPaths) {
-				removeWorktreePath(p, [prev?.repo || ""]);
-			}
-		} else if (prev?.worktree && prev.repo && existsSync(prev.repo)) {
-			git(prev.repo, ["worktree", "prune"]);
-		}
+		clearWorktrees([prev?.worktree, defaultWt], "");
 	}
 
 	let baseSha = "";
@@ -806,14 +789,15 @@ if (cmd === "start") {
 	const totalUsage = emptyUsage();
 	let lastCheckReceipt: CheckReceipt | undefined;
 
+	const signalChild = (pgid: number) => {
+		if (pgid <= 0) return;
+		killSafe(-pgid, "SIGTERM");
+		signalEscalationTimer = sigkill(pgid);
+	};
 	const onStopSignal = () => {
 		if (stopping) return;
 		stopping = true;
-		if (activeChildPgid > 0) {
-			const pgid = activeChildPgid;
-			killSafe(-pgid, "SIGTERM");
-			signalEscalationTimer = sigkill(pgid);
-		}
+		if (activeChildPgid > 0) signalChild(activeChildPgid);
 	};
 	process.on("SIGTERM", onStopSignal);
 	process.on("SIGINT", onStopSignal);
@@ -886,10 +870,7 @@ if (cmd === "start") {
 				saveStatus({ child_pid: "" });
 			};
 
-			if (stopping && pgid > 0) {
-				killSafe(-pgid, "SIGTERM");
-				signalEscalationTimer = sigkill(pgid);
-			}
+			if (stopping) signalChild(pgid);
 
 			const effectiveTimeout = Math.max(1, opts.timeoutMs);
 			timeoutTimer = setTimeout(() => {
@@ -1205,10 +1186,7 @@ if (cmd === "start") {
 				} catch {}
 			});
 
-			if (stopping && pgid > 0) {
-				killSafe(-pgid, "SIGTERM");
-				signalEscalationTimer = sigkill(pgid);
-			}
+			if (stopping) signalChild(pgid);
 
 			const effectiveTimeout = Math.max(1, opts.timeoutMs);
 			timeoutTimer = setTimeout(() => {
@@ -1233,14 +1211,7 @@ if (cmd === "start") {
 				exited = true;
 				exitCode = code;
 				exitSignal = signal;
-				if (timeoutTimer) clearTimeout(timeoutTimer);
-				if (timeoutEscalation) clearTimeout(timeoutEscalation);
-				if (stallTimer) clearTimeout(stallTimer);
-				if (stallEscalation) clearTimeout(stallEscalation);
-				if (signalEscalationTimer) {
-					clearTimeout(signalEscalationTimer);
-					signalEscalationTimer = null;
-				}
+				clearTimers();
 				if (pgid > 0) killSafe(-pgid, "SIGKILL");
 				activeChildPgid = 0;
 				saveStatus({ child_pid: "" });

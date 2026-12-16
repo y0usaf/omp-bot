@@ -23,43 +23,26 @@ const HISTORY_CHUNK = 40;
 const IDLE = ["Ready when you are.", "What are we building?", "Standing by.", "Ask me anything."];
 const THINKING = ["Thinking it through", "Mulling it over", "Putting it together"];
 const WORKING = ["Getting it done", "Making progress", "Working on it", "Handling it", "Chipping away"];
-const DOING: Record<string, string> = {
-	bash: "Running a few commands",
-	eval: "Running a few commands",
-	ssh: "Running a few commands",
-	read: "Reading the file",
-	grep: "Digging around",
-	glob: "Digging around",
-	find: "Digging around",
-	ast_grep: "Digging around",
-	lsp: "Digging around",
-	edit: "Jotting it down",
-	write: "Jotting it down",
-	ast_edit: "Jotting it down",
-	web_search: "Digging around",
-	web_fetch: "Doing some reading",
-	fetch: "Doing some reading",
-	browser: "Clicking through pages",
-	message_helper: "Checking with another Bot",
-	wait: "Waiting on results",
-	ask: "Needs your input",
-};
-const TOOL_MOOD: Record<string, string> = {
-	ask: "blocked",
-	web_search: "searching",
-	read: "searching",
-	grep: "searching",
-	glob: "searching",
-	find: "searching",
-	ast_grep: "searching",
-	lsp: "searching",
-	web_fetch: "searching",
-	fetch: "searching",
-	edit: "writing",
-	write: "writing",
-	ast_edit: "writing",
-	wait: "pending",
-	message_helper: "sending",
+const TOOLS: Record<string, { mood?: string; doing?: string }> = {
+	bash: { doing: "Running a few commands" },
+	eval: { doing: "Running a few commands" },
+	ssh: { doing: "Running a few commands" },
+	read: { mood: "searching", doing: "Reading the file" },
+	grep: { mood: "searching", doing: "Digging around" },
+	glob: { mood: "searching", doing: "Digging around" },
+	find: { mood: "searching", doing: "Digging around" },
+	ast_grep: { mood: "searching", doing: "Digging around" },
+	lsp: { mood: "searching", doing: "Digging around" },
+	edit: { mood: "writing", doing: "Jotting it down" },
+	write: { mood: "writing", doing: "Jotting it down" },
+	ast_edit: { mood: "writing", doing: "Jotting it down" },
+	web_search: { mood: "searching", doing: "Digging around" },
+	web_fetch: { mood: "searching", doing: "Doing some reading" },
+	fetch: { mood: "searching", doing: "Doing some reading" },
+	browser: { doing: "Clicking through pages" },
+	message_helper: { mood: "sending", doing: "Checking with another Bot" },
+	wait: { mood: "pending", doing: "Waiting on results" },
+	ask: { mood: "blocked", doing: "Needs your input" },
 };
 const MARK_STATE: Record<string, string> = {
 	thinking: "thinking",
@@ -116,8 +99,6 @@ interface AskedQuestion {
 interface EventInfo {
 	action: string;
 	name: string;
-	bot?: string;
-	ts?: number;
 }
 
 interface SessionEntryLike {
@@ -583,7 +564,7 @@ function createBotEvent(block: UiNode, info: EventInfo): UiNode {
 					},
 					children: [
 						jsx("text", { role: "omp.bot.event.action", wrap: "none", text: info.action }),
-						jsx("col", { role: "omp.bot.event.avatar", children: [drawAvatar("event", info.bot || info.name, false)] }),
+						jsx("col", { role: "omp.bot.event.avatar", children: [drawAvatar("event", info.name, false)] }),
 						jsx("text", { role: "omp.bot.event.name", truncate: "end", shrink: 1, text: info.name }),
 						jsx("text", { role: "omp.bot.event.more", wrap: "none", text: isOpen ? "⌃" : "›" }),
 					],
@@ -853,9 +834,7 @@ export default function ompBot(pi: ExtensionAPI) {
 	function stampOf(entry: ShownEntry, restoring: boolean): number | undefined {
 		const block = entry.block;
 		if (stamps.has(block)) return stamps.get(block) ?? undefined;
-		const ts =
-			(entry.kind === "event" ? entry.info?.ts : undefined) ??
-			(restoring ? (state.clock?.find(block) ?? (bot.hero ? Date.now() : null)) : Date.now());
+		const ts = restoring ? (state.clock?.find(block) ?? (bot.hero ? Date.now() : null)) : Date.now();
 		stamps.set(block, ts);
 		return ts ?? undefined;
 	}
@@ -1075,8 +1054,9 @@ export default function ompBot(pi: ExtensionAPI) {
 		const ev = event as { toolCallId: string; toolName: string; intent?: unknown; args?: unknown };
 		const captured = bot.intents.get(ev.toolCallId);
 		bot.intents.delete(ev.toolCallId);
-		const label = stepOf(ev, captured) || (DOING[ev.toolName] ?? pick(WORKING, bot.turnStart + bot.running.size));
-		const mood = TOOL_MOOD[ev.toolName] ?? "working";
+		const tool = TOOLS[ev.toolName];
+		const label = stepOf(ev, captured) || tool?.doing || pick(WORKING, bot.turnStart + bot.running.size);
+		const mood = tool?.mood ?? "working";
 		bot.running.set(ev.toolCallId, { mood, label });
 		bot.set(mood, label);
 	});

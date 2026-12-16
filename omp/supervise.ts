@@ -105,7 +105,6 @@ function handled(session, id) {
 
 export default function supervise(pi) {
 	if (!process.env.OMP_BOT_NAME) return;
-	let ctx;
 	let recovered = false;
 
 	pi.setLabel("Bot helpers");
@@ -200,7 +199,6 @@ export default function supervise(pi) {
 	};
 
 	pi.on("session_start", async (_event, c) => {
-		ctx = c;
 		if (c.agent?.kind === "sub") {
 			register(c);
 			return;
@@ -209,7 +207,7 @@ export default function supervise(pi) {
 			try {
 				recover(c);
 			} catch (error) {
-				ctx?.ui?.notify?.(`omp-bot: couldn't recover helper results: ${error?.message ?? error}`, "warning");
+				c.ui?.notify?.(`omp-bot: couldn't recover helper results: ${error?.message ?? error}`, "warning");
 			}
 		}, 1500);
 	});

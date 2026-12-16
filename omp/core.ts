@@ -51,13 +51,11 @@ export default function core(pi) {
 		return;
 	}
 	const restart = join(STATE, "bots", name, "restart");
-	let ctx;
 
 	pi.setLabel("Bot core");
 
 	pi.on("session_start", async (_event, c) => {
 		if (c.agent?.kind === "sub") return;
-		ctx = c;
 		const relaunch = (why?: string) => {
 			if (why) c.ui?.notify?.(why, "warning");
 			if (process.env.OMP_BOT_RELAUNCH) writeFileSync(process.env.OMP_BOT_RELAUNCH, "");
@@ -69,8 +67,8 @@ export default function core(pi) {
 				relaunch(`omp-bot: ${LOOP_ABORTS} aborted turns in a row, restarting`);
 				return;
 			}
-			if (!existsSync(restart) || !ctx?.isIdle() || ctx.hasPendingMessages?.()) return;
-			if ((ctx.getAsyncJobSnapshot?.()?.running.length ?? 0) > 0) return;
+			if (!existsSync(restart) || !c.isIdle() || c.hasPendingMessages?.()) return;
+			if ((c.getAsyncJobSnapshot?.()?.running.length ?? 0) > 0) return;
 			rmSync(restart, { force: true });
 			relaunch();
 		}, 1000);

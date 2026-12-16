@@ -4,7 +4,7 @@ import re
 import sqlite3
 import threading
 
-from .schedule import evaluate_due, iso_utc, parse_iso
+from .schedule import evaluate_due, iso_utc
 
 DB_LOCK = threading.Lock()
 
@@ -216,10 +216,6 @@ def get_job_stats(conn, job, now_utc):
     completed = get_completed_slots(conn, name)
     state = get_job_state(conn, name)
     due, slot, next_dt = evaluate_due(job, now_utc, anchor, completed)
-    if next_dt is None and enabled and schedule.get("kind") == "interval":
-        anchor_dt = parse_iso((anchor or {}).get("finished_at") or (anchor or {}).get("started_at"))
-        if anchor_dt is not None:
-            next_dt = anchor_dt + datetime.timedelta(seconds=schedule["interval_sec"])
     since_iso = iso_utc(now_utc - datetime.timedelta(hours=24))
     recent = conn.execute(
         "SELECT COUNT(*) FROM runs WHERE job_name = ? AND started_at >= ?",

@@ -131,12 +131,7 @@ def safe_extract_tar(raw_bytes, dest_dir):
 
 
 def should_skip_gws_rel(rel_parts):
-    if not rel_parts:
-        return True
-    top = rel_parts[0]
-    if top == "cache" or top.startswith("token-cache-backup-"):
-        return True
-    return False
+    return not rel_parts or rel_parts[0] == "cache" or rel_parts[0].startswith("token-cache-backup-")
 
 
 def gws_files(root_dir):

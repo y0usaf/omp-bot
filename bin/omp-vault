@@ -623,6 +623,15 @@ def add_common_flags(p, suppress=False):
     p.add_argument("--db", help="explicit vault.db path", **kw)
 
 
+def add_list_flags(p, limit=20, full=True):
+    flags = ("--source", "--kind", "--container", "--since", "--until") if full else ("--source",)
+    for flag in flags:
+        p.add_argument(flag)
+    p.add_argument("--limit", type=int, default=limit)
+    p.add_argument("--raw", action="store_true")
+    p.add_argument("--rw", action="store_true")
+
+
 def main():
     parser = argparse.ArgumentParser(prog="omp-vault")
     add_common_flags(parser)
@@ -636,35 +645,18 @@ def main():
     p_search = sub.add_parser("search")
     add_common_flags(p_search, suppress=True)
     p_search.add_argument("query")
-    p_search.add_argument("--source")
-    p_search.add_argument("--kind")
-    p_search.add_argument("--container")
-    p_search.add_argument("--since")
-    p_search.add_argument("--until")
-    p_search.add_argument("--limit", type=int, default=20)
-    p_search.add_argument("--raw", action="store_true")
-    p_search.add_argument("--rw", action="store_true")
+    add_list_flags(p_search)
     p_search.set_defaults(func=cmd_search)
 
     p_recent = sub.add_parser("recent")
     add_common_flags(p_recent, suppress=True)
-    p_recent.add_argument("--source")
-    p_recent.add_argument("--kind")
-    p_recent.add_argument("--container")
-    p_recent.add_argument("--since")
-    p_recent.add_argument("--until")
-    p_recent.add_argument("--limit", type=int, default=20)
-    p_recent.add_argument("--raw", action="store_true")
-    p_recent.add_argument("--rw", action="store_true")
+    add_list_flags(p_recent)
     p_recent.set_defaults(func=cmd_recent)
 
     p_thread = sub.add_parser("thread")
     add_common_flags(p_thread, suppress=True)
     p_thread.add_argument("target")
-    p_thread.add_argument("--source")
-    p_thread.add_argument("--limit", type=int, default=200)
-    p_thread.add_argument("--raw", action="store_true")
-    p_thread.add_argument("--rw", action="store_true")
+    add_list_flags(p_thread, 200, False)
     p_thread.set_defaults(func=cmd_thread)
 
     p_get = sub.add_parser("get")

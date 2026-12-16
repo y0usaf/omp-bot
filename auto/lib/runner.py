@@ -1,4 +1,3 @@
-import datetime
 import hashlib
 import os
 import signal
@@ -251,16 +250,14 @@ def _run_once(argv, cwd, env, log_path, timeout_sec, registry, stop_event, attem
                 except subprocess.TimeoutExpired:
                     if stop_event is not None and stop_event.is_set():
                         stopped = True
-                        _signal_group(proc, signal.SIGTERM)
-                        _wait_grace(proc, TERM_GRACE_SEC)
-                        code = _reap(proc, 1.0)
-                        break
-                    if time.monotonic() >= deadline:
+                    elif time.monotonic() >= deadline:
                         timed_out = True
-                        _signal_group(proc, signal.SIGTERM)
-                        _wait_grace(proc, TERM_GRACE_SEC)
-                        code = _reap(proc, 1.0)
-                        break
+                    else:
+                        continue
+                    _signal_group(proc, signal.SIGTERM)
+                    _wait_grace(proc, TERM_GRACE_SEC)
+                    code = _reap(proc, 1.0)
+                    break
         finally:
             registry.unregister(proc)
     if code is None:
