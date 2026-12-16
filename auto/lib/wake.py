@@ -54,6 +54,8 @@ def deliver_wake(state, target_bot, text):
 def should_wake(wake_cfg, status, output_hash, prev_output_hash):
     if not wake_cfg:
         return False
+    if status == "skipped":
+        return False
     when = str(wake_cfg.get("when") or "on_ok")
     if when == "never":
         return False

@@ -730,8 +730,6 @@ if (cmd === "start") {
 	writeFileSync(join(h, "cwd"), cwd);
 
 	const cfg: Record<string, unknown> = {
-		bash: { autoBackground: { enabled: false } },
-		eval: { autoBackground: { enabled: false } },
 		advisor: { enabled: false },
 	};
 	if (readOnly) {

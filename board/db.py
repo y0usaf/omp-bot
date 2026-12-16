@@ -681,8 +681,9 @@ class Board:
         conn = self.conn()
         limit = _clamp(req.get("limit"), 1, CLAIM_LIMIT_MAX, CLAIM_LIMIT_MAX)
         acl_sql, acl_params = _acl_sql(ident["read"], "c")
+        requester = req.get("holder_id")
         sql = (
-            "SELECT c.topic, c.unit, c.holder, c.epoch, c.lease_until, c.done "
+            "SELECT c.topic, c.unit, c.holder, c.holder_id, c.epoch, c.lease_until, c.done "
             "FROM claims c WHERE " + acl_sql
         )
         params = list(acl_params)
@@ -702,7 +703,8 @@ class Board:
                 "epoch": row["epoch"],
                 "lease_until": row["lease_until"],
                 "done": row["done"],
-                "mine": row["holder"] == ident["bot"],
+                "mine": row["holder"] == ident["bot"]
+                and (not requester or row["holder_id"] == requester),
             }
             for row in rows[:limit]
         ]

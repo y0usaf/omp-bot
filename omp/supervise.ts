@@ -8,6 +8,8 @@ const TAIL = 65536;
 const KEEP = 24 * 60 * 60 * 1000;
 const OUTPUT = 6000;
 
+const terminal = stop => stop === "stop" || stop === "end_turn";
+
 const key = (parent, id) => `${basename(parent, ".jsonl")}.${String(id).replace(/[^A-Za-z0-9._-]/g, "_")}`;
 
 function lines(file) {
@@ -75,7 +77,7 @@ function lastAnsweredAt(session) {
 		}
 		if (entry?.type !== "message" || entry.message?.role !== "assistant") continue;
 		const stop = entry.message.stopReason;
-		if (stop === "aborted" || stop === "error") continue;
+		if (!terminal(stop)) continue;
 		const at = entryTime(entry);
 		if (at > 0) return at;
 	}
@@ -97,7 +99,7 @@ function handled(session, id) {
 		}
 		if (entry?.type !== "message" || entry.message?.role !== "assistant") continue;
 		const stop = entry.message.stopReason;
-		if (stop === "aborted" || stop === "error") continue;
+		if (!terminal(stop)) continue;
 		return true;
 	}
 	return false;
@@ -158,7 +160,7 @@ export default function supervise(pi) {
 			if (entry.parent !== session) continue;
 			const words = lastMessage(entry.transcript);
 			if (!words || words.role !== "assistant" || !words.text) continue;
-			if (words.stop === "aborted" || words.stop === "error") continue;
+			if (!terminal(words.stop)) continue;
 			if (!transcript) {
 				try {
 					transcript = readFileSync(session, "utf8");

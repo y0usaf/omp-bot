@@ -186,6 +186,9 @@ def _request(op, req):
         if "after_seq" in req:
             out["after_seq"] = _bounded(_seq(req["after_seq"]), 0, MAX_INT, 0)
         if claims:
+            if "holder_id" in req:
+                _holder(req.get("holder_id"))
+                out["holder_id"] = req["holder_id"]
             out["limit"] = _bounded(req.get("limit"), 1, db.CLAIM_LIMIT_MAX, db.CLAIM_LIMIT_MAX)
         else:
             out["limit"] = _bounded(req.get("limit"), 1, db.READ_LIMIT_MAX, db.READ_LIMIT_DEFAULT)

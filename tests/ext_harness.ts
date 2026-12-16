@@ -222,6 +222,45 @@ const scenarios = {
 
 		return { agyCount, agyTrigger, agyHasStale, agyHasFresh, staleGone, freshGoneAfterAgy, codexTrigger, freshKeptAfterCodex };
 	},
+	async superviseTerminal() {
+		const { default: supervise } = await import(join(ROOT, "omp/supervise.ts"));
+		const botDir = join(process.env.OMP_BOT_STATE, "bots", process.env.OMP_BOT_NAME);
+		const helpersDir = join(botDir, "helpers");
+		const sessDir = join(botDir, "sessions");
+		mkdirSync(helpersDir, { recursive: true });
+		mkdirSync(sessDir, { recursive: true });
+		const parent = join(sessDir, "p.jsonl");
+		const earlier = now - 120000;
+		writeFileSync(parent, `${JSON.stringify({ type: "message", timestamp: new Date(earlier).toISOString(), message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "earlier" }], timestamp: earlier } })}\n`);
+		const negSub = join(sessDir, "neg.jsonl");
+		const posSub = join(sessDir, "pos.jsonl");
+		writeFileSync(negSub, `${JSON.stringify({ type: "message", timestamp: new Date(now).toISOString(), message: { role: "assistant", stopReason: "tool_calls", content: [{ type: "text", text: "partial" }], timestamp: now } })}\n`);
+		writeFileSync(posSub, `${JSON.stringify({ type: "message", timestamp: new Date(now).toISOString(), message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "final" }], timestamp: now } })}\n`);
+		const negMarker = join(helpersDir, "p.Neg.json");
+		const posMarker = join(helpersDir, "p.Pos.json");
+		writeFileSync(negMarker, JSON.stringify({ id: "Neg", agent: "task", transcript: negSub, parent, since: now }));
+		const negApi = api();
+		const negCtx = context("main", { sessionManager: { getSessionFile: () => parent } });
+		supervise(negApi);
+		await negApi.handlers.session_start({}, negCtx);
+		negCtx.timers[0]();
+		const negCount = negApi.sent.length;
+		writeFileSync(posMarker, JSON.stringify({ id: "Pos", agent: "task", transcript: posSub, parent, since: now }));
+		const posApi = api();
+		const posCtx = context("main", { sessionManager: { getSessionFile: () => parent } });
+		supervise(posApi);
+		await posApi.handlers.session_start({}, posCtx);
+		posCtx.timers[0]();
+		const posCount = posApi.sent.length;
+		const posText = String(posApi.sent[0]?.content ?? "");
+		return {
+			negCount,
+			negMarkerKept: existsSync(negMarker),
+			posCount,
+			posSentNeg: posText.includes("Neg"),
+			posCompleted: posText.includes('status="completed"') && posText.includes('id="Pos"'),
+		};
+	},
 	async wakeCoalesce() {
 		const { default: wake } = await import(join(ROOT, "omp/wake.ts"));
 		const dir = join(process.env.OMP_BOT_STATE, "bots", process.env.OMP_BOT_NAME, "wake");

@@ -158,7 +158,7 @@ def _row_dict(row):
 
 def get_last_non_skipped_run(conn, job_name):
     row = conn.execute(
-        "SELECT * FROM runs WHERE job_name = ? AND status != 'skipped' ORDER BY id DESC LIMIT 1",
+        "SELECT * FROM runs WHERE job_name = ? ORDER BY id DESC LIMIT 1",
         (job_name,),
     ).fetchone()
     return _row_dict(row)
@@ -170,7 +170,7 @@ def get_completed_slots(conn, job_name, limit=64):
     rows = conn.execute(
         """
         SELECT slot_key FROM runs
-        WHERE job_name = ? AND status IN ('ok', 'failed', 'timeout', 'running') AND slot_key != ''
+        WHERE job_name = ? AND status IN ('ok', 'failed', 'timeout', 'running', 'skipped') AND slot_key != ''
         ORDER BY id DESC LIMIT ?
         """,
         (job_name, int(limit)),

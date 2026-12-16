@@ -197,6 +197,18 @@ class BoardExtensionTests(unittest.TestCase):
             },
         )
 
+    def test_supervise_recovery_requires_terminal_stop_reason(self):
+        self.assertEqual(
+            self.run_scenario("superviseTerminal"),
+            {
+                "negCount": 0,
+                "negMarkerKept": True,
+                "posCount": 1,
+                "posSentNeg": False,
+                "posCompleted": True,
+            },
+        )
+
     def test_multiple_self_notes_coalesce_without_absorbing_user_wakes(self):
         self.assertEqual(
             self.run_scenario("wakeCoalesce"),

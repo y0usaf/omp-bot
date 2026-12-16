@@ -1,3 +1,4 @@
+import fcntl
 import json
 import os
 import shutil
@@ -489,6 +490,52 @@ class IntervalAndLogTests(CliTestCase):
         rows = h.run_list("lockjob")
         self.assertEqual(len(rows), 2)
         self.assertEqual(sorted(row["status"] for row in rows), ["ok", "skipped"])
+
+    def test_daemon_lock_contention_does_not_hot_loop_or_wake(self):
+        h = self.make()
+        locks = os.path.join(h.state, "auto", "locks")
+        os.makedirs(locks, exist_ok=True)
+        lock_path = os.path.join(locks, "shared.lock")
+        marker = os.path.join(h.tmp, "ran.txt")
+        h.write_jobs(
+            [
+                self.ok_job(
+                    "sharedjob",
+                    interval_sec=1,
+                    lock="shared",
+                    command=["/bin/sh", "-c", "printf x >> " + marker],
+                    wake={"when": "always", "message": "woke {name} {status}"},
+                )
+            ]
+        )
+        holder = open(lock_path, "a+")
+        try:
+            fcntl.flock(holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            proc = h.popen("daemon", "--tick", "0.2")
+            time.sleep(1.6)
+            proc.terminate()
+            proc.communicate(timeout=15)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            rows = h.run_list("sharedjob")
+            skipped = [row for row in rows if row["status"] == "skipped"]
+            self.assertGreaterEqual(len(skipped), 1)
+            self.assertLessEqual(len(skipped), 2)
+            times = sorted(sched.parse_iso(row["started_at"]) for row in skipped)
+            for earlier, later in zip(times, times[1:]):
+                self.assertGreaterEqual((later - earlier).total_seconds(), 0.8)
+            self.assertEqual(h.wakes(), [])
+            self.assertFalse(os.path.exists(marker))
+        finally:
+            fcntl.flock(holder.fileno(), fcntl.LOCK_UN)
+            holder.close()
+        time.sleep(1.2)
+        done = h.cli("daemon", "--once", "--tick", "0.05")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        rows = h.run_list("sharedjob")
+        self.assertEqual(rows[0]["status"], "ok")
+        self.assertEqual(rows[0]["exit_code"], 0)
+        self.assertTrue(os.path.exists(marker))
+        self.assertEqual(len(h.wakes()), 1)
 
     def test_timeout_status_and_exit_124(self):
         h = self.make()

@@ -982,6 +982,26 @@ class SpecDeltaEdgeTests(unittest.TestCase):
         self.assertTrue(own["claims"][0]["mine"])
         self.assertEqual(own["claims"][0]["holder"], "Alpha")
 
+    def test_claim_read_distinguishes_sessions_of_the_same_bot(self):
+        h1 = mint_ulid()
+        h2 = mint_ulid()
+        unit = "t/x:a"
+        first = self.h.claim("Alpha", unit=unit, holder_id=h1, ttl_ms=600000)
+        self.assertTrue(first["acquired"])
+        other = self.h.read("Alpha", claims=True, topic="t/x", holder_id=h2)
+        self.assertEqual(len(other["claims"]), 1)
+        self.assertFalse(other["claims"][0]["mine"])
+        self.assertEqual(other["claims"][0]["holder"], "Alpha")
+        own = self.h.read("Alpha", claims=True, topic="t/x", holder_id=h1)
+        self.assertTrue(own["claims"][0]["mine"])
+        stale = self.h.release("Alpha", unit=unit, holder_id=h2, epoch=1)
+        self.assertTrue(stale["ok"])
+        self.assertFalse(stale["released"])
+        self.assertEqual(stale["reason"], "stale")
+        self.assertEqual(stale["holder"], "Alpha")
+        released = self.h.release("Alpha", unit=unit, holder_id=h1, epoch=1)
+        self.assertTrue(released["released"])
+
     def test_done_claim_is_not_taken_over_implicitly(self):
         hid = mint_ulid()
         unit = "t/done:item"

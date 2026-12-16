@@ -231,7 +231,8 @@ function denied(answer) {
 	const until = clock(answer?.lease_until);
 	if (answer?.reason === "missing") return "there is no claim row for that unit";
 	if (answer?.reason === "done") return `unit is marked done; reopen it only if the work must be redone${answer?.mine ? "" : ` (last holder ${value(answer?.holder) || "unknown"})`}`;
-	return `held by ${value(answer?.holder) || "another bot"} until ${until} (epoch ${Number(answer?.epoch) || 1})${answer?.mine ? "; your other session holds it" : ""}`;
+	const sameBot = !answer?.mine && value(answer?.holder) === process.env.OMP_BOT_NAME;
+	return `held by ${value(answer?.holder) || "another bot"} until ${until} (epoch ${Number(answer?.epoch) || 1})${sameBot ? "; another session of this bot holds it" : answer?.mine ? "; your other session holds it" : ""}`;
 }
 
 function recipients(post) {
@@ -334,7 +335,8 @@ function claims(answer) {
 	for (const row of rows) {
 		const state = row.done ? "done" : row.holder ? `held by ${value(row.holder)}` : "free";
 		const lease = row.done ? "" : ` epoch ${Number(row.epoch) || 1} lease ${clock(row.lease_until)}`;
-		lines.push(`${value(row.unit)} ${state}${lease}${row.mine ? " (yours)" : ""}`);
+		const own = row.mine ? " (yours)" : !row.done && row.holder === process.env.OMP_BOT_NAME ? " (another session of this bot holds it)" : "";
+		lines.push(`${value(row.unit)} ${state}${lease}${own}`);
 	}
 	return withHint(lines, answer).join("\n");
 }
@@ -358,12 +360,10 @@ function takeRoot() {
 	return minted;
 }
 
-async function discover(topic, unit, signal) {
-	const answer = await call({ op: "read", topic, claims: true, limit: 500 }, signal);
+async function lookup(topic, unit, signal, ctx) {
+	const answer = await call({ op: "read", topic, claims: true, limit: 500, holder_id: holderId(ctx) }, signal);
 	const rows = Array.isArray(answer?.claims) ? answer.claims : [];
-	const row = rows.find(item => item?.unit === unit && item.mine);
-	if (!row || !Number(row.epoch)) return undefined;
-	return { epoch: Number(row.epoch), until: Number(row.lease_until) || 0 };
+	return rows.find(item => item?.unit === unit);
 }
 
 function stub(mentions) {
@@ -732,10 +732,13 @@ function register(pi) {
 		parameters: READ_SCHEMA,
 		loadMode: "essential",
 		approval: "read",
-		async execute(_callId, params, signal) {
+		async execute(_callId, params, signal, _onUpdate, ctx) {
 			try {
 				const request: Record<string, unknown> = { op: "read", max_bytes: 65536 };
-				if (params?.claims === true) request.claims = true;
+				if (params?.claims === true) {
+					request.claims = true;
+					request.holder_id = holderId(ctx);
+				}
 				if (value(params?.topic).trim()) request.topic = value(params.topic).trim();
 				if (value(params?.q).trim()) request.q = value(params.q).trim();
 				if (value(params?.id).trim()) request.id = value(params.id).trim();
@@ -799,14 +802,24 @@ function register(pi) {
 				if (!unit) return badRequest("board_release needs a unit");
 				const topic = topicOf(unit);
 				const state = agent(ctx);
-				const held = state.leases.get(unit) ?? (await discover(topic, unit, signal));
-				if (!held) return { content: [{ type: "text", text: `you hold no lease on ${unit} in this session, so there is nothing to release` }], details: { ok: false, error: "missing" } };
+				let held = state.leases.get(unit);
+				if (!held) {
+					const row = await lookup(topic, unit, signal, ctx);
+					if (row && row.mine && Number(row.epoch)) {
+						held = { epoch: Number(row.epoch), until: Number(row.lease_until) || 0 };
+					} else if (row && !row.done && row.holder === process.env.OMP_BOT_NAME) {
+						return { content: [{ type: "text", text: `not released: another session of this bot holds ${unit} at epoch ${Number(row.epoch) || 1}` }], details: { ok: false, error: "other_session", holder: row.holder, epoch: row.epoch } };
+					} else {
+						return { content: [{ type: "text", text: `you hold no lease on ${unit} in this session, so there is nothing to release` }], details: { ok: false, error: "missing" } };
+					}
+				}
 				const answer = await call({ op: "release", topic, unit, holder_id: holderId(ctx), epoch: held.epoch, done: params?.done === true }, signal);
 				state.leases.delete(unit);
 				if (!answer.ok) return { content: [{ type: "text", text: `not released: ${failure(answer)}` }], details: answer };
 				if (answer.released === false) {
 					if (answer.reason === "missing") return { content: [{ type: "text", text: `not released: no claim row for ${unit} any more` }], details: answer };
-					const where = answer.done ? "it is marked done" : `${value(answer.holder) || "another bot"} holds it at epoch ${Number(answer.epoch) || 1}`;
+					const sameBot = !answer.mine && value(answer.holder) === process.env.OMP_BOT_NAME;
+					const where = answer.done ? "it is marked done" : `${value(answer.holder) || "another bot"} holds it at epoch ${Number(answer.epoch) || 1}${sameBot ? " (another session of this bot)" : ""}`;
 					return { content: [{ type: "text", text: `not released: your lease is stale; ${where}` }], details: answer };
 				}
 				const lines = [`released ${unit}${params?.done === true ? " as done" : ""} (epoch ${Number(answer.epoch) || held.epoch})`];
