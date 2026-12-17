@@ -23,7 +23,7 @@ const MAX_TIMEOUT_SEC = 3600;
 const MIN_TIMEOUT_SEC = 0.05;
 const MEMORY_MB = 512;
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
-const WORKER_FILE = fileURLToPath(new URL("./repl-worker.mjs", import.meta.url));
+const WORKER_FILE = fileURLToPath(new URL("./repl-mode-worker.mjs", import.meta.url));
 
 const SCHEMA = {
 	type: "object",
@@ -37,31 +37,14 @@ const SCHEMA = {
 	},
 };
 
-const CHEAT_SHEET = `[js_repl single-tool mode] Only js_repl exists. Persistent Node.js v24 REPL inside luin shell (Landlock, 512 MiB cap). Top-level await and const/let/var/function persist across calls.
+const CHEAT_SHEET = `[codemode single-tool mode] Only codemode exists. Persistent Node.js v24 REPL inside luin shell (Landlock, 512 MiB cap). Top-level await and const/let/var/function persist across calls.
 files: node:fs (fs/promises), child_process, path, etc. run via await import("node:fs")
 helpers: searchTools(query?), describeTool(server, tool?), tools.<server>(args), tools.call(server, tool, args), luin.eval("(luin-expr)"), image(path)
 reset: pass reset:true (or OOM/crash/timeout auto-resets) to start a fresh worker.
 mcp: pass mcp_grants: ["SERVER:TOOLGLOB[:call]"]; calls route through mcpd.
 Output >16KiB spills to spill_path.`;
 
-function findBin(name) {
-	const dirs = String(process.env.PATH || "").split(":").filter(Boolean);
-	if (!dirs.includes("/run/luin/booted/bin")) {
-		try {
-			if (statSync("/run/luin/booted/bin").isDirectory()) dirs.push("/run/luin/booted/bin");
-		} catch {}
-	}
-	for (const dir of dirs) {
-		const candidate = join(dir, name);
-		try {
-			const info = statSync(candidate);
-			if (info.isFile() && (info.mode & 0o111) !== 0) return candidate;
-		} catch {}
-	}
-	return undefined;
-}
-
-function withLuinPath(current) {
+function luinPath(current) {
 	const dirs = String(current || "").split(":").filter(Boolean);
 	if (!dirs.includes("/run/luin/booted/bin")) {
 		try {
@@ -71,9 +54,21 @@ function withLuinPath(current) {
 	return dirs.join(":");
 }
 
+function findBin(name) {
+	for (const dir of luinPath(process.env.PATH || "").split(":")) {
+		if (!dir) continue;
+		const candidate = join(dir, name);
+		try {
+			const info = statSync(candidate);
+			if (info.isFile() && (info.mode & 0o111) !== 0) return candidate;
+		} catch {}
+	}
+	return undefined;
+}
+
 function cleanEnv(basePath) {
 	const env = {
-		PATH: basePath,
+		PATH: luinPath(basePath),
 		HOME: process.env.HOME || "",
 		USER: process.env.USER || "",
 		LOGNAME: process.env.LOGNAME || process.env.USER || "",
@@ -92,7 +87,7 @@ function clampNumber(value, min, max, fallback) {
 
 function registryDir() {
 	const runtime = process.env.XDG_RUNTIME_DIR || `/run/user/${process.getuid()}`;
-	return join(runtime, "omp-repl");
+	return join(runtime, "omp-repl-mode");
 }
 
 function spill(bytes) {
@@ -127,7 +122,7 @@ function tailSlice(bytes, max) {
 }
 
 function receiptText(receipt, body) {
-	const footer = `[js_repl ${JSON.stringify(receipt)}]`;
+	const footer = `[codemode ${JSON.stringify(receipt)}]`;
 	return body ? `${body}\n${footer}` : footer;
 }
 
@@ -190,8 +185,8 @@ function runCommand(argv, options = {}) {
 
 async function makeGrant(grants, timeoutMs, cwd) {
 	const luinBin = findBin("luin");
-	if (!luinBin) throw new Error("js_repl: luin mcp unavailable for mcp_grants");
-	const env = cleanEnv(withLuinPath(process.env.PATH || ""));
+	if (!luinBin) throw new Error("codemode: luin mcp unavailable for mcp_grants");
+	const env = cleanEnv(process.env.PATH || "");
 	const result = await runCommand(
 		[luinBin, "mcp", "_grant", "--ttl-ms", String(timeoutMs + 5000), "--rule", ...grants],
 		{ cwd, env, timeoutMs: 5000 },
@@ -199,7 +194,7 @@ async function makeGrant(grants, timeoutMs, cwd) {
 	const grantId = result.stdout.trim();
 	if (result.exitCode !== 0 || result.timedOut || !grantId) {
 		const detail = result.stderr.trim() || result.stdout.trim() || "grant failed";
-		throw new Error(`js_repl: mcp grant failed: ${detail}`);
+		throw new Error(`codemode: mcp grant failed: ${detail}`);
 	}
 	return grantId;
 }
@@ -208,12 +203,12 @@ async function endGrant(grantId, cwd) {
 	if (!grantId) return;
 	const luinBin = findBin("luin");
 	if (!luinBin) return;
-	const env = cleanEnv(withLuinPath(process.env.PATH || ""));
+	const env = cleanEnv(process.env.PATH || "");
 	await runCommand([luinBin, "mcp", "_grant-end", grantId], { cwd, env, timeoutMs: 2000 }).catch(() => {});
 }
 
-export default function jsRepl(pi) {
-	pi.setLabel?.("JS REPL");
+export default function codemode(pi) {
+	pi.setLabel?.("CodeMode");
 	let worker = null;
 	let nextId = 1;
 
@@ -257,7 +252,7 @@ export default function jsRepl(pi) {
 		if (!target) return;
 		const tailErr = target.turnRaw ? target.turnRaw.err.join("") : target.bootErr.join("");
 		const tailOut = target.turnRaw ? target.turnRaw.out.join("") : target.bootOut.join("");
-		const error = new Error("js_repl worker reset");
+		const error = new Error("codemode worker reset");
 		error.reset = true;
 		error.reason = "reset";
 		error.worker_pid = target.pid;
@@ -296,7 +291,7 @@ export default function jsRepl(pi) {
 			server: null,
 			socket: null,
 			socketPath,
-			session: `omp-repl-${id}`,
+			session: `omp-repl-mode-${id}`,
 			pending: new Map(),
 			stopped: false,
 			exited: false,
@@ -344,8 +339,8 @@ export default function jsRepl(pi) {
 					const reason = oom ? "oom" : "worker_connection_lost";
 					const error = new Error(
 						oom
-							? "js_repl worker ran out of memory (512 MiB heap limit)"
-							: "js_repl worker connection lost",
+							? "codemode worker ran out of memory (512 MiB heap limit)"
+							: "codemode worker connection lost",
 					);
 					error.reset = true;
 					error.reason = reason;
@@ -386,7 +381,7 @@ export default function jsRepl(pi) {
 			chmodSync(socketPath, 0o600);
 		} catch {}
 		const luinBin = findBin("luin") || "luin";
-		const env = cleanEnv(withLuinPath(process.env.PATH || ""));
+		const env = cleanEnv(process.env.PATH || "");
 		if (grantId) env.LUIN_MCP_SESSION = grantId;
 		const args = ["shell", "--session", target.session];
 		if (grantId) args.push("--env", `LUIN_MCP_SESSION=${grantId}`);
@@ -450,8 +445,8 @@ export default function jsRepl(pi) {
 						: `exit_${code}`;
 			const error = new Error(
 				oom
-					? "js_repl worker ran out of memory (512 MiB heap limit)"
-					: `js_repl worker exited (${signal ? `signal ${signal}` : `code ${code}`})`,
+					? "codemode worker ran out of memory (512 MiB heap limit)"
+					: `codemode worker exited (${signal ? `signal ${signal}` : `code ${code}`})`,
 			);
 			error.reset = true;
 			error.reason = reason;
@@ -472,7 +467,7 @@ export default function jsRepl(pi) {
 		child.once("exit", (code, signal) => handleExit(code, signal, null));
 		child.once("error", error => handleExit(127, null, error));
 		const connectTimer = setTimeout(() => {
-			const error = new Error("js_repl worker failed to start");
+			const error = new Error("codemode worker failed to start");
 			error.reset = true;
 			error.reason = "connect_timeout";
 			error.worker_pid = target.pid;
@@ -492,7 +487,7 @@ export default function jsRepl(pi) {
 		}
 		clearTimeout(connectTimer);
 		if (target.stopped) {
-			const error = new Error("js_repl worker stopped during startup");
+			const error = new Error("codemode worker stopped during startup");
 			error.reset = true;
 			error.reason = target.stopReason || "start_failed";
 			throw error;
@@ -525,7 +520,7 @@ export default function jsRepl(pi) {
 			};
 			timer = setTimeout(() => {
 				if (settled) return;
-				const error = new Error(`js_repl timed out after ${timeoutMs} ms`);
+				const error = new Error(`codemode timed out after ${timeoutMs} ms`);
 				error.reset = true;
 				error.reason = "timeout";
 				error.timed_out = true;
@@ -534,7 +529,7 @@ export default function jsRepl(pi) {
 			}, timeoutMs);
 			abortHandler = () => {
 				if (settled) return;
-				const error = new Error("js_repl aborted");
+				const error = new Error("codemode aborted");
 				error.reset = true;
 				error.reason = "aborted";
 				error.worker_pid = target.pid;
@@ -556,7 +551,7 @@ export default function jsRepl(pi) {
 			try {
 				target.socket.write(`${JSON.stringify(request)}\n`);
 			} catch (error) {
-				const wrapped = new Error(`js_repl worker write failed: ${error?.message || error}`);
+				const wrapped = new Error(`codemode worker write failed: ${error?.message || error}`);
 				wrapped.reset = true;
 				wrapped.reason = "write_failed";
 				fail(wrapped, "write_failed");
@@ -600,8 +595,8 @@ export default function jsRepl(pi) {
 	pi.on?.("session_shutdown", cleanupSync);
 
 	pi.registerTool({
-		name: "js_repl",
-		label: "JS REPL",
+		name: "codemode",
+		label: "CodeMode",
 		description:
 			"Run persistent Node.js v24 REPL code inside luin shell with top-level await, 512 MiB cap, spill, and mcpd/Luin helpers.",
 		parameters: SCHEMA,
@@ -635,7 +630,7 @@ export default function jsRepl(pi) {
 					try {
 						spillPath = spill(bytes);
 					} catch (error) {
-						inline = `${inline}\njs_repl: spill failed: ${String(error?.message || error)}`;
+						inline = `${inline}\ncodemode: spill failed: ${String(error?.message || error)}`;
 					}
 					if (spillPath) {
 						const head = headSlice(bytes, HEAD_BYTES);
@@ -684,7 +679,7 @@ export default function jsRepl(pi) {
 					extraReceipt: { exit_code: codeValue },
 				});
 
-			if (!code.trim() && !resetRequested) return failure("js_repl needs code");
+			if (!code.trim() && !resetRequested) return failure("codemode needs code");
 
 			let grantId = "";
 			try {
@@ -701,7 +696,7 @@ export default function jsRepl(pi) {
 				if (resetRequested && !code.trim()) {
 					return finish({
 						ok: true,
-						body: "js_repl: worker reset",
+						body: "codemode: worker reset",
 						reset: true,
 						resetReason: "requested",
 						workerPid: target.pid,
@@ -714,9 +709,9 @@ export default function jsRepl(pi) {
 					const reason = error?.reason || "worker_reset";
 					const oom = reason === "oom" || /out of memory|heap limit/i.test(String(error?.stderr || error?.message || ""));
 					let body;
-					if (oom) body = "js_repl: worker reset after 512 MiB out of memory; next call starts a fresh worker";
-					else if (error?.timed_out) body = `js_repl: worker timed out after ${timeoutMs} ms and was reset; next call starts a fresh worker`;
-					else body = `js_repl: worker reset (${reason}); next call starts a fresh worker`;
+					if (oom) body = "codemode: worker reset after 512 MiB out of memory; next call starts a fresh worker";
+					else if (error?.timed_out) body = `codemode: worker timed out after ${timeoutMs} ms and was reset; next call starts a fresh worker`;
+					else body = `codemode: worker reset (${reason}); next call starts a fresh worker`;
 					return finish({
 						ok: false,
 						body,
@@ -759,7 +754,7 @@ export default function jsRepl(pi) {
 				});
 			} catch (error) {
 				const reason = error?.reason || "worker_reset";
-				const body = `js_repl: worker reset (${reason}); next call starts a fresh worker`;
+				const body = `codemode: worker reset (${reason}); next call starts a fresh worker`;
 				return finish({
 					ok: false,
 					body,
@@ -781,7 +776,7 @@ export default function jsRepl(pi) {
 			: typeof event?.systemPrompt === "string"
 				? [event.systemPrompt]
 				: [];
-		if (current.some(part => typeof part === "string" && part.includes("[js_repl single-tool mode]"))) {
+		if (current.some(part => typeof part === "string" && part.includes("[codemode single-tool mode]"))) {
 			return { systemPrompt: current };
 		}
 		return { systemPrompt: [...current, CHEAT_SHEET] };

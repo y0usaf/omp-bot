@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { closeSync, openSync, readSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import net from "node:net";
 import { extname, resolve } from "node:path";
 import repl from "node:repl";
@@ -8,7 +8,7 @@ import util from "node:util";
 
 const socketPath = process.argv[2];
 if (!socketPath) {
-	process.stderr.write("repl-worker: missing socket path\n");
+	process.stderr.write("codemode: missing socket path\n");
 	process.exit(2);
 }
 
@@ -256,13 +256,6 @@ const image = path => {
 	if (!info.isFile()) throw new Error(`image is not a file: ${path}`);
 	if (info.size <= 0) throw new Error(`image is empty: ${path}`);
 	if (info.size > MAX_IMAGE_BYTES) throw new Error(`image too large: ${info.size} > ${MAX_IMAGE_BYTES}`);
-	const fd = openSync(full, "r");
-	try {
-		const head = Buffer.alloc(16);
-		readSync(fd, head, 0, 16, 0);
-	} finally {
-		closeSync(fd);
-	}
 	return { type: "image", path: full, mimeType, bytes: info.size, size: info.size };
 };
 
@@ -401,7 +394,7 @@ socket.on("data", chunk => {
 
 socket.on("error", error => {
 	try {
-		realStderrWrite(`repl-worker: socket error: ${error.message}\n`);
+		realStderrWrite(`codemode: socket error: ${error.message}\n`);
 	} catch {}
 	process.exit(1);
 });

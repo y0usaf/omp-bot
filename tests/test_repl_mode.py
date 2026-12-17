@@ -14,7 +14,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NODE = shutil.which("node")
 OMP = shutil.which("omp")
 LUIN = "/run/luin/booted/bin/luin"
-EXT_URL = pathlib.Path(os.path.join(ROOT, "omp", "repl.ts")).as_uri()
+EXT_URL = pathlib.Path(os.path.join(ROOT, "omp", "repl-mode.ts")).as_uri()
 PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
 )
@@ -30,7 +30,7 @@ const pi = {
   on(event, handler) { handlers[event] = handler; },
 };
 replExt(pi);
-const tool = tools.get("js_repl");
+const tool = tools.get("codemode");
 const readline = (await import("node:readline")).createInterface({ input: process.stdin });
 readline.on("line", async line => {
   let request;
@@ -53,15 +53,15 @@ readline.on("line", async line => {
 def receipt_of(result):
     text = result["content"][0]["text"]
     for line in reversed(text.splitlines()):
-        if line.startswith("[js_repl ") and line.endswith("]"):
-            return json.loads(line[len("[js_repl "):-1])
+        if line.startswith("[codemode ") and line.endswith("]"):
+            return json.loads(line[len("[codemode "):-1])
     return dict(result.get("details") or {})
 
 
 def body_of(result):
     text = result["content"][0]["text"]
     lines = text.splitlines()
-    if lines and lines[-1].startswith("[js_repl ") and lines[-1].endswith("]"):
+    if lines and lines[-1].startswith("[codemode ") and lines[-1].endswith("]"):
         return "\n".join(lines[:-1])
     return text
 
@@ -93,7 +93,7 @@ def pid_alive(pid):
 
 class Harness:
     def __init__(self, env=None):
-        self.tmp = tempfile.mkdtemp(prefix="omp-repl-test-")
+        self.tmp = tempfile.mkdtemp(prefix="omp-repl-mode-test-")
         self.harness_path = os.path.join(self.tmp, "harness.mjs")
         with open(self.harness_path, "w", encoding="utf-8") as fh:
             fh.write(HARNESS_SOURCE.replace("FILEURL", EXT_URL))
@@ -116,7 +116,7 @@ class Harness:
         self.proc.stdin.flush()
         ready, _, _ = select.select([self.proc.stdout], [], [], timeout)
         if not ready:
-            raise TimeoutError(f"js_repl call timed out after {timeout}s: {params}")
+            raise TimeoutError(f"codemode call timed out after {timeout}s: {params}")
         line = self.proc.stdout.readline()
         if not line:
             error = self.proc.stderr.read()
@@ -150,7 +150,7 @@ class Harness:
 
 
 @unittest.skipUnless(NODE, "needs node")
-class JsReplTests(unittest.TestCase):
+class CodemodeTests(unittest.TestCase):
     def test_extension_schema_and_cheat_sheet(self):
         script = """
 import replExt from "FILEURL";
@@ -163,7 +163,7 @@ const pi = {
   on(event, handler) { handlers[event] = handler; },
 };
 replExt(pi);
-const tool = tools.get("js_repl");
+const tool = tools.get("codemode");
 const first = handlers.before_agent_start({ systemPrompt: ["base"] });
 const second = handlers.before_agent_start({ systemPrompt: first.systemPrompt });
 console.log(JSON.stringify({
@@ -186,14 +186,14 @@ console.log(JSON.stringify({
         )
         self.assertEqual(out.returncode, 0, out.stderr)
         info = json.loads(out.stdout)
-        self.assertEqual(info["label"], "JS REPL")
-        self.assertEqual(info["names"], ["js_repl"])
+        self.assertEqual(info["label"], "CodeMode")
+        self.assertEqual(info["names"], ["codemode"])
         self.assertEqual(info["required"], ["code"])
         self.assertEqual(info["properties"], ["code", "timeout_sec", "reset", "mcp_grants"])
         self.assertFalse(info["additionalProperties"])
         self.assertEqual(info["loadMode"], "essential")
         self.assertEqual(info["approval"], "write")
-        self.assertIn("[js_repl single-tool mode]", info["cheat"])
+        self.assertIn("[codemode single-tool mode]", info["cheat"])
         self.assertIn("searchTools", info["cheat"])
         self.assertTrue(info["cheat_idempotent"])
 
@@ -222,7 +222,7 @@ console.log(JSON.stringify({
         receipt = receipt_of(result)
         spill_path = receipt.get("spill_path")
         self.assertTrue(spill_path, receipt)
-        self.assertTrue(spill_path.startswith(os.path.join(os.environ.get("XDG_RUNTIME_DIR", ""), "omp-repl")))
+        self.assertTrue(spill_path.startswith(os.path.join(os.environ.get("XDG_RUNTIME_DIR", ""), "omp-repl-mode")))
         self.assertTrue(spill_path.endswith(".out"))
         self.assertTrue(os.path.isfile(spill_path))
         self.assertEqual(os.stat(spill_path).st_mode & 0o777, 0o600)
@@ -238,7 +238,7 @@ console.log(JSON.stringify({
     def test_oom_512m_reset_and_recovery(self):
         harness = Harness()
         self.addCleanup(harness.close)
-        marker = f"omp-repl-{harness.proc.pid}-"
+        marker = f"omp-repl-mode-{harness.proc.pid}-"
         before = harness.call({"code": "const survived = 1; survived"})
         self.assertTrue(before["details"]["ok"])
         old_pid = before["details"]["worker_pid"]
@@ -304,7 +304,7 @@ console.log(JSON.stringify({
     def test_landlock_blocks_escape(self):
         harness = Harness()
         self.addCleanup(harness.close)
-        escape = f"/tmp/omp-repl-escape-{os.getpid()}-{int(time.time() * 1000)}"
+        escape = f"/tmp/omp-repl-mode-escape-{os.getpid()}-{int(time.time() * 1000)}"
         result = harness.call(
             {
                 "code": (
@@ -416,7 +416,7 @@ console.log(JSON.stringify({
         self.assertIn("unsupported image type", body_of(unsupported))
 
     def test_launcher_dry_run_preserves_extensions_and_pure_mode(self):
-        launcher = os.path.join(ROOT, "bin", "omp-repl")
+        launcher = os.path.join(ROOT, "bin", "omp-repl-mode")
         self.assertTrue(os.access(launcher, os.X_OK))
         with tempfile.TemporaryDirectory() as tmp:
             log = os.path.join(tmp, "args.json")
@@ -441,7 +441,7 @@ console.log(JSON.stringify({
             env["OMP_EXT_DIR"] = extdir
             env["OMP_BOT_NAME"] = "Robert"
             env["PI_CODING_AGENT_DIR"] = os.path.join(tmp, "agent")
-            env.pop("OMP_REPL_PURE", None)
+            env.pop("OMP_REPL_MODE_PURE", None)
             env.pop("OMP_BOT_EXTENSION", None)
             out = subprocess.run([launcher, "--model", "test", "hello"], env=env, capture_output=True, text=True, timeout=30)
             self.assertEqual(out.returncode, 0, out.stderr)
@@ -449,12 +449,12 @@ console.log(JSON.stringify({
                 args = json.load(fh)
             self.assertNotIn("--no-extensions", args)
             self.assertIn("--tools", args)
-            self.assertEqual(args[args.index("--tools") + 1], "js_repl")
+            self.assertEqual(args[args.index("--tools") + 1], "codemode")
             self.assertIn("--no-lsp", args)
             for name in ("read", "write", "edit", "grep", "bash"):
                 self.assertNotIn(name, args[args.index("--tools") + 1].split(","))
             expected = [
-                os.path.join(ROOT, "omp", "repl.ts"),
+                os.path.join(ROOT, "omp", "repl-mode.ts"),
                 os.path.join(ROOT, "omp", "omp-bot.ts"),
                 os.path.join(ROOT, "omp", "core.ts"),
                 os.path.join(ROOT, "omp", "wake.ts"),
@@ -481,14 +481,14 @@ console.log(JSON.stringify({
                 )
             os.chmod(fake, 0o755)
             env_nonpure = env.copy()
-            env_nonpure["OMP_REPL_PURE"] = "0"
+            env_nonpure["OMP_REPL_MODE_PURE"] = "0"
             out2 = subprocess.run([launcher, "--model", "test", "hello"], env=env_nonpure, capture_output=True, text=True, timeout=30)
             self.assertEqual(out2.returncode, 0, out2.stderr)
             with open(log2, encoding="utf-8") as fh:
                 args2 = json.load(fh)
             self.assertNotIn("--tools", args2)
             self.assertNotIn("--no-extensions", args2)
-            self.assertIn(os.path.join(ROOT, "omp", "repl.ts"), args2)
+            self.assertIn(os.path.join(ROOT, "omp", "repl-mode.ts"), args2)
 
     def test_dogfood_benchmark(self):
         harness = Harness()
