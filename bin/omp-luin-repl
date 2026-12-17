@@ -1,0 +1,41 @@
+#!/bin/sh
+set -eu
+root=$(cd -P "$(dirname "$0")/.." && pwd)
+ext=${OMP_LUIN_REPL_EXTENSION:-$root/omp/luin-repl.ts}
+omp=${OMP_BIN:-omp}
+extdir=${OMP_EXT_DIR:-${PI_CODING_AGENT_DIR:-$HOME/.omp/agent}/ext}
+has_arg() {
+	want=$1
+	shift
+	for a in "$@"; do
+		[ "$a" = "$want" ] && return 0
+	done
+	return 1
+}
+for f in crest-reroute.ts crest-auth.ts; do
+	[ ! -f "$extdir/$f" ] || set -- -e "$extdir/$f" "$@"
+done
+if [ -n "${OMP_BOT_NAME:-}" ]; then
+	for e in "${OMP_BOT_EXTENSION:-}" "${OMP_BOT_CWD_EXTENSION:-}" "${OMP_BOT_SECRETS_EXTENSION:-}" "${OMP_BOT_WORK_FOLD_EXTENSION:-}" "${OMP_BOT_CHAT_LOOK_EXTENSION:-}"; do
+		[ -z "$e" ] || [ ! -f "$e" ] || has_arg "$e" "$@" || set -- -e "$e" "$@"
+	done
+	botexts="$root/omp/omp-bot.ts $root/omp/core.ts $root/omp/wake.ts $root/omp/cwd.ts $root/omp/done.ts $root/omp/supervise.ts $extdir/board.ts"
+	for f in $botexts; do
+		[ ! -f "$f" ] || has_arg "$f" "$@" || set -- -e "$f" "$@"
+	done
+	optchat=${OMP_BOT_OPTCHAT:-$extdir/optchat}/extension.ts
+	if [ -f "$optchat" ] && ! has_arg "$optchat" "$@"; then
+		set -- -e "$optchat" "$@"
+		if [ -f "$root/omp/memory.yml" ] && ! has_arg "$root/omp/memory.yml" "$@"; then
+			set -- --config "$root/omp/memory.yml" "$@"
+		fi
+	fi
+fi
+if [ -f "$ext" ] && ! has_arg "$ext" "$@"; then
+	set -- -e "$ext" "$@"
+fi
+pure=${OMP_LUIN_REPL_PURE:-1}
+if [ "$pure" != "0" ]; then
+	set -- --tools "luin_repl" --no-lsp "$@"
+fi
+exec "$omp" "$@"
