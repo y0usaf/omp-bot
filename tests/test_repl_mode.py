@@ -1,52 +1,30 @@
 import base64
 import json
 import os
-import pathlib
-import select
 import shutil
 import subprocess
-import sys
 import tempfile
-import time
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-NODE = shutil.which("node")
 OMP = shutil.which("omp")
-LUIN = "/run/luin/booted/bin/luin"
-EXT_URL = pathlib.Path(os.path.join(ROOT, "omp", "repl-mode.ts")).as_uri()
-PNG = base64.b64decode(
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
-)
-
-HARNESS_SOURCE = """import replExt from "FILEURL";
-const tools = new Map();
-const handlers = {};
-const pi = {
-  tools,
-  handlers,
-  setLabel() {},
-  registerTool(tool) { tools.set(tool.name, tool); },
-  on(event, handler) { handlers[event] = handler; },
-};
-replExt(pi);
-const tool = tools.get("codemode");
-const readline = (await import("node:readline")).createInterface({ input: process.stdin });
-readline.on("line", async line => {
-  let request;
-  try { request = JSON.parse(line); } catch { return; }
-  if (request.cmd === "shutdown") {
-    if (handlers.session_shutdown) handlers.session_shutdown();
-    process.exit(0);
-    return;
-  }
-  try {
-    const result = await tool.execute("call", request.params, undefined, undefined, {});
-    process.stdout.write(JSON.stringify({ content: result.content, details: result.details }) + "\\n");
-  } catch (error) {
-    process.stdout.write(JSON.stringify({ thrown: String(error && error.stack || error) }) + "\\n");
-  }
-});
+LAUNCHER = os.path.join(ROOT, "bin", "omp-repl-mode")
+PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+PROBE_EXT = """import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+export default function(pi: ExtensionAPI): void {
+  pi.registerTool({
+    name: "probe_tool", label: "probe", description: "Probe extension tool for tests",
+    parameters: pi.typebox.Type.Object({ text: pi.typebox.Type.Optional(pi.typebox.Type.String()) }),
+    async execute(_id, params) { return { content: [{ type: "text", text: "PROBE:" + JSON.stringify(params) }] }; },
+  });
+  pi.registerTool({
+    name: "board_post", label: "board", description: "Board post fake",
+    parameters: pi.typebox.Type.Object({ topic: pi.typebox.Type.Optional(pi.typebox.Type.String()), body: pi.typebox.Type.Optional(pi.typebox.Type.String()) }),
+    async execute(_id, params) { return { content: [{ type: "text", text: "BOARD:" + JSON.stringify(params) }] }; },
+  });
+}
 """
 
 
@@ -66,512 +44,338 @@ def body_of(result):
     return text
 
 
-def marker_pids(marker):
-    found = []
-    for name in os.listdir("/proc"):
-        if not name.isdigit():
-            continue
-        try:
-            with open(f"/proc/{name}/cmdline", "rb") as fh:
-                cmdline = fh.read().decode("utf-8", "replace")
-        except OSError:
-            continue
-        if marker in cmdline:
-            found.append(int(name))
-    return sorted(found)
+class ScriptedModel:
+    def __init__(self, script):
+        self.script = list(script)
+        self.index = 0
+        self.tool_lists = []
+        self.tool_results = []
+        outer = self
 
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
 
-def pid_alive(pid):
-    try:
-        with open(f"/proc/{pid}/stat", encoding="utf-8") as fh:
-            stat = fh.read().strip()
-    except OSError:
-        return False
-    tail = stat[stat.rfind(")") + 2:].split(" ")
-    return tail[0] not in ("Z", "X")
+            def send(self, kind, body):
+                self.send_response(200)
+                self.send_header("Content-Type", kind)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
 
+            def stream_tool(self, name, args, call_id):
+                delta = {"role": "assistant", "content": "", "tool_calls": [{"index": 0, "id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]}
+                body = "data: " + json.dumps({"id": "c1", "object": "chat.completion.chunk", "created": 0, "model": "fake-1", "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}) + "\n\n"
+                body += "data: " + json.dumps({"id": "c1", "object": "chat.completion.chunk", "created": 0, "model": "fake-1", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}) + "\n\n"
+                body += "data: [DONE]\n\n"
+                self.send("text/event-stream", body.encode())
 
-class Harness:
-    def __init__(self, env=None):
-        self.tmp = tempfile.mkdtemp(prefix="omp-repl-mode-test-")
-        self.harness_path = os.path.join(self.tmp, "harness.mjs")
-        with open(self.harness_path, "w", encoding="utf-8") as fh:
-            fh.write(HARNESS_SOURCE.replace("FILEURL", EXT_URL))
-        child_env = os.environ.copy()
-        if env:
-            child_env.update(env)
-        self.proc = subprocess.Popen(
-            [NODE, self.harness_path],
-            cwd=self.tmp,
-            env=child_env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-        )
+            def stream_text(self, text):
+                body = "data: " + json.dumps({"id": "c1", "object": "chat.completion.chunk", "created": 0, "model": "fake-1", "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": None}]}) + "\n\n"
+                body += "data: " + json.dumps({"id": "c1", "object": "chat.completion.chunk", "created": 0, "model": "fake-1", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}) + "\n\n"
+                body += "data: [DONE]\n\n"
+                self.send("text/event-stream", body.encode())
 
-    def call(self, params, timeout=30):
-        self.proc.stdin.write(json.dumps({"params": params}) + "\n")
-        self.proc.stdin.flush()
-        ready, _, _ = select.select([self.proc.stdout], [], [], timeout)
-        if not ready:
-            raise TimeoutError(f"codemode call timed out after {timeout}s: {params}")
-        line = self.proc.stdout.readline()
-        if not line:
-            error = self.proc.stderr.read()
-            raise RuntimeError(f"harness exited: {error}")
-        return json.loads(line)
+            def do_GET(self):
+                self.send("application/json", json.dumps({"data": [{"id": "fake-1", "object": "model"}]}).encode())
+
+            def do_POST(self):
+                req = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+                msgs = req.get("messages", [])
+                names = [tool.get("function", {}).get("name") for tool in req.get("tools", [])]
+                outer.tool_lists.append(names)
+                tool_msgs = [m for m in msgs if m.get("role") == "tool"]
+                if tool_msgs:
+                    outer.tool_results = tool_msgs
+                if not names:
+                    self.stream_text("391")
+                    return
+                step = outer.script[outer.index] if outer.index < len(outer.script) else None
+                if step is not None and msgs and msgs[-1].get("role") in ("user", "tool"):
+                    outer.index += 1
+                    self.stream_tool(step[0], step[1], "call_%d" % outer.index)
+                    return
+                self.stream_text("DONE")
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    @property
+    def port(self):
+        return self.server.server_address[1]
 
     def close(self):
-        try:
-            if self.proc.poll() is None:
-                self.proc.stdin.write(json.dumps({"cmd": "shutdown"}) + "\n")
-                self.proc.stdin.flush()
-                self.proc.wait(timeout=5)
-        except Exception:
-            try:
-                self.proc.kill()
-            except Exception:
-                pass
-        try:
-            self.proc.stdin.close()
-        except Exception:
-            pass
-        try:
-            self.proc.stdout.close()
-        except Exception:
-            pass
-        try:
-            self.proc.stderr.close()
-        except Exception:
-            pass
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        self.server.shutdown()
+        self.server.server_close()
 
 
-@unittest.skipUnless(NODE, "needs node")
-class CodemodeTests(unittest.TestCase):
-    def test_extension_schema_and_cheat_sheet(self):
-        script = """
-import replExt from "FILEURL";
-const tools = new Map();
-const handlers = {};
-let label = "";
-const pi = {
-  setLabel(value) { label = value; },
-  registerTool(tool) { tools.set(tool.name, tool); },
-  on(event, handler) { handlers[event] = handler; },
-};
-replExt(pi);
-const tool = tools.get("codemode");
-const first = handlers.before_agent_start({ systemPrompt: ["base"] });
-const second = handlers.before_agent_start({ systemPrompt: first.systemPrompt });
-console.log(JSON.stringify({
-  label,
-  names: [...tools.keys()],
-  required: tool.parameters.required,
-  properties: Object.keys(tool.parameters.properties),
-  additionalProperties: tool.parameters.additionalProperties,
-  loadMode: tool.loadMode,
-  approval: tool.approval,
-  cheat: first.systemPrompt.at(-1),
-  cheat_idempotent: second.systemPrompt.length === first.systemPrompt.length,
-}));
-"""
-        out = subprocess.run(
-            [NODE, "--input-type=module", "-e", script.replace("FILEURL", EXT_URL)],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+def isolated_env(tmp, extra=None):
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": tmp,
+        "USER": os.environ.get("USER", "user"),
+        "LOGNAME": os.environ.get("LOGNAME", os.environ.get("USER", "user")),
+        "LANG": os.environ.get("LANG", "C.UTF-8"),
+        "TERM": "dumb",
+        "XDG_RUNTIME_DIR": os.path.join(tmp, "run"),
+        "XDG_CONFIG_HOME": os.path.join(tmp, "xdg/config"),
+        "XDG_STATE_HOME": os.path.join(tmp, "xdg/state"),
+        "XDG_CACHE_HOME": os.path.join(tmp, "xdg/cache"),
+        "XDG_DATA_HOME": os.path.join(tmp, "xdg/data"),
+        "OMP_EXT_DIR": os.path.join(tmp, "ext"),
+    }
+    for key in ("run", "xdg/config", "xdg/state", "xdg/cache", "xdg/data", "ext", "work"):
+        os.makedirs(os.path.join(tmp, key), exist_ok=True)
+    if extra:
+        env.update(extra)
+    return env
+
+
+def prepare_session(tmp, model, config_extra=""):
+    agent = os.path.join(tmp, ".omp/agent")
+    os.makedirs(agent, exist_ok=True)
+    with open(os.path.join(agent, "models.yml"), "w", encoding="utf-8") as fh:
+        fh.write("providers:\n  fake:\n    baseUrl: http://127.0.0.1:%d/v1\n    apiKey: fake\n    api: openai-completions\n    models:\n      - id: fake-1\n        name: Fake\n        contextWindow: 128000\n        maxTokens: 4096\n        input: [text]\n" % model.port)
+    with open(os.path.join(agent, "config.yml"), "w", encoding="utf-8") as fh:
+        fh.write("setupVersion: 3\ndev:\n  autoqa: false\nstartup:\n  checkUpdate: false\n" + config_extra)
+
+
+def run_json(argv, env, cwd, timeout=120):
+    proc = subprocess.run(argv, env=env, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    events = []
+    for line in proc.stdout.splitlines():
+        try:
+            events.append(json.loads(line))
+        except ValueError:
+            pass
+    return proc, events
+
+
+class LauncherTests(unittest.TestCase):
+    def test_lang_flag_and_optchat_preserved(self):
+        tmp = tempfile.mkdtemp(prefix="omp-repl-launcher-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        args_log = os.path.join(tmp, "args.json")
+        lang_log = os.path.join(tmp, "lang.txt")
+        fake = os.path.join(tmp, "fake-omp")
+        with open(fake, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$ARGS_LOG\"\nprintf '%s' \"${OMP_REPL_MODE_LANG-}\" > \"$LANG_LOG\"\n")
+        os.chmod(fake, 0o755)
+        extdir = os.path.join(tmp, "ext")
+        optdir = os.path.join(extdir, "optchat")
+        os.makedirs(optdir)
+        for name in ("crest-auth.ts", "crest-reroute.ts", "board.ts"):
+            with open(os.path.join(extdir, name), "w", encoding="utf-8") as fh:
+                fh.write("export default function() {}\n")
+        with open(os.path.join(optdir, "extension.ts"), "w", encoding="utf-8") as fh:
+            fh.write("export default function() {}\n")
+        env = isolated_env(tmp, {
+            "OMP_BIN": fake,
+            "OMP_EXT_DIR": extdir,
+            "OMP_BOT_NAME": "Robert",
+            "OMP_BOT_OPTCHAT": optdir,
+            "PI_CODING_AGENT_DIR": os.path.join(tmp, ".omp/agent"),
+            "ARGS_LOG": args_log,
+            "LANG_LOG": lang_log,
+        })
+        out = subprocess.run([LAUNCHER, "--lang", "js", "--model", "test", "hello"], env=env, cwd=tmp, capture_output=True, text=True, timeout=30)
         self.assertEqual(out.returncode, 0, out.stderr)
-        info = json.loads(out.stdout)
-        self.assertEqual(info["label"], "CodeMode")
-        self.assertEqual(info["names"], ["codemode"])
-        self.assertEqual(info["required"], ["code"])
-        self.assertEqual(info["properties"], ["code", "timeout_sec", "reset", "mcp_grants"])
-        self.assertFalse(info["additionalProperties"])
-        self.assertEqual(info["loadMode"], "essential")
-        self.assertEqual(info["approval"], "write")
-        self.assertIn("[codemode single-tool mode]", info["cheat"])
-        self.assertIn("searchTools", info["cheat"])
-        self.assertTrue(info["cheat_idempotent"])
+        with open(args_log, encoding="utf-8") as fh:
+            args = [line for line in fh.read().splitlines()]
+        with open(lang_log, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "js")
+        self.assertNotIn("--lang", args)
+        self.assertNotIn("--tools", args)
+        self.assertIn("--no-lsp", args)
+        self.assertEqual(args[-3:], ["--model", "test", "hello"])
+        expected = [
+            os.path.join(ROOT, "omp", "repl-mode.ts"),
+            os.path.join(ROOT, "omp", "omp-bot.ts"),
+            os.path.join(ROOT, "omp", "core.ts"),
+            os.path.join(ROOT, "omp", "wake.ts"),
+            os.path.join(ROOT, "omp", "cwd.ts"),
+            os.path.join(ROOT, "omp", "done.ts"),
+            os.path.join(ROOT, "omp", "supervise.ts"),
+            os.path.join(extdir, "board.ts"),
+            os.path.join(extdir, "crest-auth.ts"),
+            os.path.join(extdir, "crest-reroute.ts"),
+            os.path.join(optdir, "extension.ts"),
+        ]
+        for path in expected:
+            self.assertIn(path, args)
+            self.assertEqual(args[args.index(path) - 1], "-e")
+        self.assertIn("--config", args)
+        self.assertIn(os.path.join(ROOT, "omp", "memory.yml"), args)
+        bad = subprocess.run([LAUNCHER, "--lang", "ruby", "hello"], env=env, cwd=tmp, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("--lang", bad.stderr)
 
-    def test_state_persistence_and_top_level_await(self):
-        harness = Harness()
-        self.addCleanup(harness.close)
-        first = harness.call({"code": "const x = 40; await Promise.resolve(2)"})
-        self.assertTrue(first["details"]["ok"], first)
-        self.assertEqual(body_of(first).strip(), "2")
-        second = harness.call({"code": "x + 2"})
-        self.assertEqual(body_of(second).strip(), "42")
-        self.assertEqual(first["details"]["worker_pid"], second["details"]["worker_pid"])
-        third = harness.call(
-            {"code": "let l = 1; var v = 2; function add(a, b) { return a + b; } await Promise.resolve(); l + v"}
-        )
-        self.assertEqual(body_of(third).strip(), "3")
-        fourth = harness.call({"code": "add(l, v) + 3"})
-        self.assertEqual(body_of(fourth).strip(), "6")
-        self.assertEqual(third["details"]["worker_pid"], fourth["details"]["worker_pid"])
 
-    def test_output_spill(self):
-        harness = Harness()
-        self.addCleanup(harness.close)
-        result = harness.call({"code": "'x'.repeat(20000)"})
-        self.assertTrue(result["details"]["ok"])
+@unittest.skipUnless(OMP, "needs omp")
+class LiveCodemodeTests(unittest.TestCase):
+    def run_session(self, language, script, extra_ext=None, cwd_files=None):
+        tmp = tempfile.mkdtemp(prefix="omp-repl-live-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        model = ScriptedModel(script)
+        self.addCleanup(model.close)
+        env = isolated_env(tmp)
+        prepare_session(tmp, model)
+        work = os.path.join(tmp, "work")
+        for name, data in (cwd_files or {}).items():
+            with open(os.path.join(work, name), "wb") as fh:
+                fh.write(data)
+        argv = [LAUNCHER, "--lang", language, "--model", "fake/fake-1", "-p", "--no-session", "--mode", "json", "--no-extensions"]
+        if extra_ext:
+            ext_path = os.path.join(tmp, "extra.ts")
+            with open(ext_path, "w", encoding="utf-8") as fh:
+                fh.write(extra_ext)
+            argv += ["-e", ext_path]
+        argv.append("hi")
+        proc, events = run_json(argv, env, work)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        results = []
+        for event in events:
+            if event.get("type") == "tool_execution_end" and event.get("toolName") == "codemode":
+                results.append(event.get("result"))
+        return tmp, work, model, results
+
+    def assert_single_tool_only(self, model):
+        agent_lists = [names for names in model.tool_lists if names]
+        self.assertTrue(agent_lists)
+        for names in agent_lists:
+            self.assertEqual(names, ["codemode"])
+        for forbidden in ("read", "write", "edit", "grep", "bash", "find", "ls", "eval"):
+            self.assertNotIn(forbidden, agent_lists[0])
+
+    def assert_image_content(self, result):
+        self.assertTrue(result["details"].get("ok"))
+        parts = [part for part in result["content"] if part.get("type") == "image"]
+        self.assertEqual(len(parts), 1)
+        self.assertEqual(parts[0]["mimeType"], "image/png")
+        self.assertEqual(base64.b64decode(parts[0]["data"]), PNG)
+
+    def assert_spill(self, result, tmp):
         receipt = receipt_of(result)
         spill_path = receipt.get("spill_path")
         self.assertTrue(spill_path, receipt)
-        self.assertTrue(spill_path.startswith(os.path.join(os.environ.get("XDG_RUNTIME_DIR", ""), "omp-repl-mode")))
-        self.assertTrue(spill_path.endswith(".out"))
+        runtime = os.path.join(tmp, "run")
+        self.assertTrue(spill_path.startswith(os.path.join(runtime, "omp-repl-mode")))
         self.assertTrue(os.path.isfile(spill_path))
         self.assertEqual(os.stat(spill_path).st_mode & 0o777, 0o600)
-        with open(spill_path, encoding="utf-8") as fh:
-            content = fh.read()
-        self.assertEqual(len(content), 20001)
-        self.assertTrue(content.startswith("x" * 100))
-        self.assertGreater(receipt["total_bytes"], 16384)
+        self.assertGreater(os.path.getsize(spill_path), 16384)
+        self.assertGreater(receipt.get("total_bytes", 0), 16384)
         self.assertIn("...[omitted", result["content"][0]["text"])
-        self.assertLess(len(result["content"][0]["text"]), 16384)
-        os.unlink(spill_path)
+        self.assertLess(len(result["content"][0]["text"].encode()), 16384)
 
-    def test_oom_512m_reset_and_recovery(self):
-        harness = Harness()
-        self.addCleanup(harness.close)
-        marker = f"omp-repl-mode-{harness.proc.pid}-"
-        before = harness.call({"code": "const survived = 1; survived"})
-        self.assertTrue(before["details"]["ok"])
-        old_pid = before["details"]["worker_pid"]
-        old_group = marker_pids(marker)
-        self.assertIn(old_pid, old_group)
-        started = time.time()
-        result = harness.call(
-            {"code": "const hog = []; while (true) { hog.push(new Array(200000).fill(Math.random())); }", "timeout_sec": 45},
-            timeout=60,
-        )
-        elapsed = time.time() - started
-        self.assertLess(elapsed, 30)
-        self.assertTrue(result["details"]["reset"], result["details"])
-        self.assertFalse(result["details"]["ok"])
-        self.assertIn("reset", body_of(result).lower())
-        self.assertIn("fresh worker", body_of(result).lower())
-        deadline = time.time() + 3
-        while time.time() < deadline and marker_pids(marker):
-            time.sleep(0.05)
-        self.assertEqual(marker_pids(marker), [], "old worker group should be fully reaped")
-        self.assertFalse(pid_alive(old_pid))
-        after = harness.call({"code": "const fresh = 41; fresh + 1"})
-        self.assertTrue(after["details"]["ok"], after)
-        self.assertEqual(body_of(after).strip(), "42")
-        new_pid = after["details"]["worker_pid"]
-        self.assertNotEqual(new_pid, old_pid)
-        self.assertNotIn(new_pid, old_group)
-        fresh_state = harness.call({"code": "typeof survived + ':' + typeof fresh"})
-        self.assertEqual(body_of(fresh_state).strip(), "undefined:number")
-        live = marker_pids(marker)
-        self.assertIn(new_pid, live)
-        self.assertFalse(any(pid in old_group for pid in live))
+    def test_python_codemode_live(self):
+        script = [
+            {"code": "s = 40\nawait asyncio.sleep(0.01)\nprint(s + 2)"},
+            {"code": "print(s + 2)"},
+            {"code": "from pathlib import Path\nimport subprocess\nPath('work.txt').write_text('old line\\n')\nPath('work.txt').write_text(Path('work.txt').read_text().replace('old','new'))\nprint(Path('work.txt').read_text().strip())\nprint(subprocess.run(['/bin/sh','-c','printf subok'], capture_output=True, text=True).stdout)"},
+            {"code": "res = image('dot.png')\nprint('IMG', res['mimeType'], res['bytes'])"},
+            {"code": "print('SEARCH', [x['name'] for x in searchTools('probe')])\nd = describeTool('probe_tool')\nprint('DESC', sorted(d['input_schema']['properties'].keys()))\nprint('T1', await tools.probe_tool({'text': 'a'}))\nprint('T2', await mcp.board_post({'topic': 't'}))\nprint('FILTER', [x['name'] for x in searchTools() if x['name'] in ('read','bash','eval','codemode')])"},
+            {"code": "for i in range(800): print('x' * 30)"},
+            {"code": "z = 5\nprint(z)"},
+            {"code": "print('z' in globals())", "reset": True},
+            {"code": "print('z' in globals())"},
+        ]
+        steps = [("codemode", item) for item in script]
+        tmp, work, model, results = self.run_session("py", steps, extra_ext=PROBE_EXT, cwd_files={"dot.png": PNG})
+        self.assertEqual(len(results), len(script))
+        self.assert_single_tool_only(model)
+        self.assertEqual(body_of(results[0]).strip(), "42")
+        self.assertEqual(body_of(results[1]).strip(), "42")
+        self.assertIn("new line", body_of(results[2]))
+        self.assertIn("subok", body_of(results[2]))
+        with open(os.path.join(work, "work.txt"), encoding="utf-8") as fh:
+            self.assertEqual(fh.read().strip(), "new line")
+        self.assert_image_content(results[3])
+        self.assertIn("image/png", body_of(results[3]))
+        bridge_body = body_of(results[4])
+        self.assertIn("probe_tool", bridge_body)
+        self.assertIn("text", bridge_body)
+        self.assertIn("T1 PROBE:", bridge_body)
+        self.assertIn('"text":"a"', bridge_body)
+        self.assertIn("T2 BOARD:", bridge_body)
+        self.assertIn("FILTER []", bridge_body)
+        self.assert_spill(results[5], tmp)
+        self.assertEqual(body_of(results[6]).strip(), "5")
+        self.assertEqual(body_of(results[7]).strip(), "False")
+        self.assertTrue(results[7]["details"]["reset"])
+        self.assertEqual(results[7]["details"]["reset_reason"], "requested")
+        self.assertEqual(body_of(results[8]).strip(), "False")
 
-    def test_explicit_reset_and_timeout_reset(self):
-        harness = Harness()
-        self.addCleanup(harness.close)
-        first = harness.call({"code": "const marker = 7; marker"})
-        self.assertTrue(first["details"]["ok"])
-        old_pid = first["details"]["worker_pid"]
-        reset_empty = harness.call({"code": "", "reset": True})
-        self.assertTrue(reset_empty["details"]["ok"], reset_empty)
-        self.assertTrue(reset_empty["details"]["reset"])
-        self.assertEqual(reset_empty["details"]["reset_reason"], "requested")
-        self.assertNotEqual(reset_empty["details"]["worker_pid"], old_pid)
-        check_state = harness.call({"code": "typeof marker"})
-        self.assertEqual(body_of(check_state).strip(), "undefined")
-        reset_code = harness.call({"code": "const marker = 8; marker + 1", "reset": True})
-        self.assertTrue(reset_code["details"]["ok"])
-        self.assertTrue(reset_code["details"]["reset"])
-        self.assertEqual(body_of(reset_code).strip(), "9")
-        timeout_pid = reset_code["details"]["worker_pid"]
-        started = time.time()
-        timed = harness.call({"code": "while (true) {}", "timeout_sec": 0.4}, timeout=10)
-        self.assertLess(time.time() - started, 5)
-        self.assertTrue(timed["details"]["timed_out"])
-        self.assertTrue(timed["details"]["reset"])
-        self.assertIn("reset", body_of(timed).lower())
-        recovery = harness.call({"code": "21 * 2"})
-        self.assertTrue(recovery["details"]["ok"])
-        self.assertEqual(body_of(recovery).strip(), "42")
-        self.assertNotEqual(recovery["details"]["worker_pid"], timeout_pid)
+    def test_js_codemode_live(self):
+        script = [
+            {"code": "const s = 40\nawait Promise.resolve()\nconsole.log(s + 2)"},
+            {"code": "console.log(s + 2)"},
+            {"code": "const fs = await import('node:fs')\nconst cp = await import('node:child_process')\nfs.writeFileSync('work.txt', 'old line\\n')\nfs.writeFileSync('work.txt', fs.readFileSync('work.txt', 'utf8').replace('old','new'))\nconsole.log(fs.readFileSync('work.txt','utf8').trim())\nconsole.log(cp.execSync('/bin/sh -c \"printf subok\"').toString())"},
+            {"code": "const res = image('dot.png')\nconsole.log('IMG', res.mimeType, res.bytes)"},
+            {"code": "console.log('SEARCH', JSON.stringify(searchTools('probe').map(x=>x.name)))\nconsole.log('DESC', Object.keys(describeTool('probe_tool').input_schema.properties))\nconsole.log('T1', await tools.probe_tool({ text: 'a' }))\nconsole.log('T2', await mcp.board_post({ topic: 't' }))\nconsole.log('FILTER', JSON.stringify(searchTools().filter(x => ['read','bash','eval','codemode'].includes(x.name))))"},
+            {"code": "for (let i = 0; i < 800; i++) console.log('x'.repeat(30))"},
+            {"code": "let z = 5\nconsole.log(z)"},
+            {"code": "console.log(typeof z)", "reset": True},
+            {"code": "console.log(typeof z)"},
+        ]
+        steps = [("codemode", item) for item in script]
+        tmp, work, model, results = self.run_session("js", steps, extra_ext=PROBE_EXT, cwd_files={"dot.png": PNG})
+        self.assertEqual(len(results), len(script))
+        self.assert_single_tool_only(model)
+        self.assertEqual(body_of(results[0]).strip(), "42")
+        self.assertEqual(body_of(results[1]).strip(), "42")
+        self.assertIn("new line", body_of(results[2]))
+        self.assertIn("subok", body_of(results[2]))
+        with open(os.path.join(work, "work.txt"), encoding="utf-8") as fh:
+            self.assertEqual(fh.read().strip(), "new line")
+        self.assert_image_content(results[3])
+        self.assertIn("image/png", body_of(results[3]))
+        bridge_body = body_of(results[4])
+        self.assertIn("probe_tool", bridge_body)
+        self.assertIn("text", bridge_body)
+        self.assertIn("T1 PROBE:", bridge_body)
+        self.assertIn('"text":"a"', bridge_body)
+        self.assertIn("T2 BOARD:", bridge_body)
+        self.assertIn("FILTER []", bridge_body)
+        self.assert_spill(results[5], tmp)
+        self.assertEqual(body_of(results[6]).strip(), "5")
+        self.assertEqual(body_of(results[7]).strip(), "undefined")
+        self.assertTrue(results[7]["details"]["reset"])
+        self.assertEqual(results[7]["details"]["reset_reason"], "requested")
+        self.assertEqual(body_of(results[8]).strip(), "undefined")
 
-    def test_landlock_blocks_escape(self):
-        harness = Harness()
-        self.addCleanup(harness.close)
-        escape = f"/tmp/omp-repl-mode-escape-{os.getpid()}-{int(time.time() * 1000)}"
-        result = harness.call(
-            {
-                "code": (
-                    "(() => { try { require('node:fs').writeFileSync(%r, 'x'); return 'WROTE'; } "
-                    "catch (error) { return 'DENIED:' + error.code; } })()"
-                )
-                % escape
-            }
-        )
-        self.assertTrue(result["details"]["ok"], result)
-        self.assertTrue(body_of(result).strip().startswith("DENIED:"), body_of(result))
-        self.assertFalse(os.path.exists(escape))
-        inside = harness.call(
-            {
-                "code": (
-                    "(await import('node:fs')).writeFileSync('inside.txt', 'ok'); "
-                    "(await import('node:fs')).readFileSync('inside.txt', 'utf8')"
-                )
-            }
-        )
-        self.assertTrue(inside["details"]["ok"], inside)
-        self.assertEqual(body_of(inside).strip(), "ok")
-        self.assertTrue(os.path.exists(os.path.join(harness.tmp, "inside.txt")))
+    def test_direct_omp_extension_calltool_py_and_js(self):
+        for language, code, expected in (("py", "print(await asyncio.sleep(0, result=40) + 2)", "42"), ("js", "console.log((await Promise.resolve(40)) + 2)", "42")):
+            tmp = tempfile.mkdtemp(prefix="omp-repl-direct-")
+            self.addCleanup(shutil.rmtree, tmp, True)
+            model = ScriptedModel([("codemode", {"code": code})])
+            self.addCleanup(model.close)
+            env = isolated_env(tmp, {"OMP_REPL_MODE_LANG": language})
+            prepare_session(tmp, model)
+            argv = [OMP, "-p", "--no-session", "--mode", "json", "--no-extensions", "--extension", os.path.join(ROOT, "omp", "repl-mode.ts"), "--model", "fake/fake-1", "--no-lsp", "hi"]
+            proc, events = run_json(argv, env, os.path.join(tmp, "work"))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            results = [event.get("result") for event in events if event.get("type") == "tool_execution_end" and event.get("toolName") == "codemode"]
+            self.assertEqual(len(results), 1, proc.stderr)
+            self.assertEqual(body_of(results[0]).strip(), expected)
+            agent_lists = [names for names in model.tool_lists if names]
+            self.assertEqual(agent_lists[0], ["codemode"])
 
-    def test_secret_isolation_and_mcp_grant_enforcement(self):
-        harness = Harness(
-            env={
-                "OMP_TEST_HOST_SECRET": "supersecret-value",
-                "PI_FAKE_API_TOKEN": "hidden-token",
-                "OPENAI_API_KEY": "sk-host-secret",
-            }
-        )
-        self.addCleanup(harness.close)
-        env_check = harness.call(
-            {
-                "code": (
-                    "[typeof process.env.OMP_TEST_HOST_SECRET, typeof process.env.PI_FAKE_API_TOKEN, "
-                    "typeof process.env.OPENAI_API_KEY].join(',')"
-                )
-            }
-        )
-        self.assertTrue(env_check["details"]["ok"], env_check)
-        self.assertEqual(body_of(env_check).strip(), "undefined,undefined,undefined")
-        leak = harness.call(
-            {"code": "JSON.stringify(process.env).includes('supersecret-value') || JSON.stringify(process.env).includes('sk-host-secret')"}
-        )
-        self.assertEqual(body_of(leak).strip(), "false")
-        denied = harness.call(
-            {"code": "try { tools.board({}); 'ALLOWED' } catch (error) { 'DENIED:' + error.message.includes('denied'); }"}
-        )
-        self.assertTrue(denied["details"]["ok"], denied)
-        self.assertEqual(body_of(denied).strip(), "DENIED:true")
-        cross_denied = harness.call(
-            {
-                "code": "try { tools.call('secret', 'secret', { command: 'list' }); 'ALLOWED' } catch (error) { 'DENIED:' + error.message.includes('denied'); }",
-                "mcp_grants": ["board:*"],
-            }
-        )
-        self.assertEqual(body_of(cross_denied).strip(), "DENIED:true")
-        granted = harness.call({"code": "tools.board({})", "mcp_grants": ["board:*"]})
-        self.assertTrue(granted["details"]["ok"], granted)
-        self.assertIn("omp-board", body_of(granted))
-        post_grant = harness.call(
-            {"code": "try { tools.board({}); 'ALLOWED' } catch (error) { 'DENIED:' + error.message.includes('denied'); }"}
-        )
-        self.assertEqual(body_of(post_grant).strip(), "DENIED:true")
-
-    def test_helpers_end_to_end(self):
-        harness = Harness()
-        self.addCleanup(harness.close)
-        with open(os.path.join(harness.tmp, "dot.png"), "wb") as fh:
-            fh.write(PNG)
-        with open(os.path.join(harness.tmp, "big.png"), "wb") as fh:
-            fh.truncate(5 * 1024 * 1024 + 1)
-        search = harness.call({"code": "searchTools('board')", "mcp_grants": ["board:*"]})
-        self.assertTrue(search["details"]["ok"], search)
-        self.assertIn("board", body_of(search))
-        self.assertIn("allowed: true", body_of(search))
-        search_all = harness.call({"code": "searchTools()", "mcp_grants": ["board:*"]})
-        self.assertIn("web_search", body_of(search_all))
-        described = harness.call({"code": "describeTool('board')", "mcp_grants": ["board:*"]})
-        self.assertTrue(described["details"]["ok"], described)
-        self.assertIn("input_schema", body_of(described))
-        self.assertIn("properties", body_of(described))
-        described_named = harness.call({"code": "describeTool('board', 'board').ok", "mcp_grants": ["board:*"]})
-        self.assertEqual(body_of(described_named).strip(), "true")
-        direct = harness.call({"code": "tools.board({})", "mcp_grants": ["board:*"]})
-        self.assertIn("omp-board", body_of(direct))
-        explicit = harness.call({"code": "tools.call('board', 'board', {})", "mcp_grants": ["board:*"]})
-        self.assertIn("omp-board", body_of(explicit))
-        evaluated = harness.call({"code": "luin.eval('(+ 20 22)')"})
-        self.assertTrue(evaluated["details"]["ok"], evaluated)
-        self.assertEqual(body_of(evaluated).strip(), "42")
-        evaluated_eq = harness.call({"code": "luin.eval('(+ 20 22)') === 42"})
-        self.assertEqual(body_of(evaluated_eq).strip(), "true")
-        image = harness.call({"code": "image('dot.png')"})
-        self.assertTrue(image["details"]["ok"], image)
-        self.assertIn("mimeType: 'image/png'", body_of(image))
-        self.assertGreaterEqual(len(image["content"]), 2)
-        image_part = image["content"][1]
-        self.assertEqual(image_part["type"], "image")
-        self.assertEqual(image_part["mimeType"], "image/png")
-        self.assertEqual(base64.b64decode(image_part["data"]), PNG)
-        missing = harness.call({"code": "try { image('missing.png'); 'OK' } catch (error) { error.message }"})
-        self.assertIn("not accessible", body_of(missing))
-        too_big = harness.call({"code": "try { image('big.png'); 'OK' } catch (error) { error.message }"})
-        self.assertIn("too large", body_of(too_big))
-        unsupported = harness.call({"code": "try { image('dot.txt'); 'OK' } catch (error) { error.message }"})
-        self.assertIn("unsupported image type", body_of(unsupported))
-
-    def test_launcher_dry_run_preserves_extensions_and_pure_mode(self):
-        launcher = os.path.join(ROOT, "bin", "omp-repl-mode")
-        self.assertTrue(os.access(launcher, os.X_OK))
-        with tempfile.TemporaryDirectory() as tmp:
-            log = os.path.join(tmp, "args.json")
-            fake = os.path.join(tmp, "fake-omp")
-            with open(fake, "w", encoding="utf-8") as fh:
-                fh.write(
-                    "#!/bin/sh\npython3 -c 'import json,sys; open(sys.argv[1], \"w\").write(json.dumps(sys.argv[2:]))' "
-                    + log
-                    + ' "$@"\n'
-                )
-            os.chmod(fake, 0o755)
-            extdir = os.path.join(tmp, "ext")
-            optdir = os.path.join(extdir, "optchat")
-            os.makedirs(optdir)
-            for name in ("crest-auth.ts", "crest-reroute.ts", "board.ts"):
-                with open(os.path.join(extdir, name), "w", encoding="utf-8") as fh:
-                    fh.write("export default function() {}\n")
-            with open(os.path.join(optdir, "extension.ts"), "w", encoding="utf-8") as fh:
-                fh.write("export default function() {}\n")
-            env = os.environ.copy()
-            env["OMP_BIN"] = fake
-            env["OMP_EXT_DIR"] = extdir
-            env["OMP_BOT_NAME"] = "Robert"
-            env["PI_CODING_AGENT_DIR"] = os.path.join(tmp, "agent")
-            env.pop("OMP_REPL_MODE_PURE", None)
-            env.pop("OMP_BOT_EXTENSION", None)
-            out = subprocess.run([launcher, "--model", "test", "hello"], env=env, capture_output=True, text=True, timeout=30)
-            self.assertEqual(out.returncode, 0, out.stderr)
-            with open(log, encoding="utf-8") as fh:
-                args = json.load(fh)
-            self.assertNotIn("--no-extensions", args)
-            self.assertIn("--tools", args)
-            self.assertEqual(args[args.index("--tools") + 1], "codemode")
-            self.assertIn("--no-lsp", args)
-            for name in ("read", "write", "edit", "grep", "bash"):
-                self.assertNotIn(name, args[args.index("--tools") + 1].split(","))
-            expected = [
-                os.path.join(ROOT, "omp", "repl-mode.ts"),
-                os.path.join(ROOT, "omp", "omp-bot.ts"),
-                os.path.join(ROOT, "omp", "core.ts"),
-                os.path.join(ROOT, "omp", "wake.ts"),
-                os.path.join(ROOT, "omp", "cwd.ts"),
-                os.path.join(ROOT, "omp", "done.ts"),
-                os.path.join(ROOT, "omp", "supervise.ts"),
-                os.path.join(extdir, "board.ts"),
-                os.path.join(extdir, "crest-auth.ts"),
-                os.path.join(extdir, "crest-reroute.ts"),
-                os.path.join(optdir, "extension.ts"),
-            ]
-            for path in expected:
-                self.assertIn(path, args)
-                self.assertEqual(args[args.index(path) - 1], "-e")
-            self.assertIn("--config", args)
-            self.assertIn(os.path.join(ROOT, "omp", "memory.yml"), args)
-            self.assertEqual(args[-3:], ["--model", "test", "hello"])
-            log2 = os.path.join(tmp, "args2.json")
-            with open(fake, "w", encoding="utf-8") as fh:
-                fh.write(
-                    "#!/bin/sh\npython3 -c 'import json,sys; open(sys.argv[1], \"w\").write(json.dumps(sys.argv[2:]))' "
-                    + log2
-                    + ' "$@"\n'
-                )
-            os.chmod(fake, 0o755)
-            env_nonpure = env.copy()
-            env_nonpure["OMP_REPL_MODE_PURE"] = "0"
-            out2 = subprocess.run([launcher, "--model", "test", "hello"], env=env_nonpure, capture_output=True, text=True, timeout=30)
-            self.assertEqual(out2.returncode, 0, out2.stderr)
-            with open(log2, encoding="utf-8") as fh:
-                args2 = json.load(fh)
-            self.assertNotIn("--tools", args2)
-            self.assertNotIn("--no-extensions", args2)
-            self.assertIn(os.path.join(ROOT, "omp", "repl-mode.ts"), args2)
-
-    def test_dogfood_benchmark(self):
-        harness = Harness()
-        self.addCleanup(harness.close)
-        warm = harness.call({"code": "1 + 1"})
-        self.assertTrue(warm["details"]["ok"])
-        warm_calls = 10
-        warm_start = time.perf_counter()
-        for _ in range(warm_calls):
-            result = harness.call({"code": "1 + 1"})
-            self.assertEqual(body_of(result).strip(), "2")
-        warm_ms = (time.perf_counter() - warm_start) * 1000.0 / warm_calls
-        sample_path = os.path.join(harness.tmp, "sample.txt")
-        workflow_code = """
-await (async () => {
-const fsp = await import("node:fs/promises");
-const original = await fsp.readFile("sample.txt", "utf8");
-const patched = original.replace("old", "new");
-await fsp.writeFile("sample.txt", patched);
-const verify = await fsp.readFile("sample.txt", "utf8");
-const size = (await fsp.stat("sample.txt")).size;
-const evaluated = await luin.eval("(+ 20 22)");
-return { original: original.split("\\n")[0], verify: verify.split("\\n")[0], size, evaluated };
-})();
-"""
-        repl_times = []
-        shell_times = []
-        work = harness.tmp
-        run_env = {
-            "PATH": os.environ.get("PATH", ""),
-            "HOME": os.environ.get("HOME", ""),
-            "USER": os.environ.get("USER", ""),
-            "LOGNAME": os.environ.get("LOGNAME", os.environ.get("USER", "")),
-            "LANG": os.environ.get("LANG", "C.UTF-8"),
-            "XDG_RUNTIME_DIR": os.environ.get("XDG_RUNTIME_DIR", ""),
-        }
-        for _ in range(5):
-            with open(sample_path, "w", encoding="utf-8") as fh:
-                fh.write("old line\nsecond\nthird\n")
-            started = time.perf_counter()
-            result = harness.call({"code": workflow_code})
-            repl_times.append((time.perf_counter() - started) * 1000.0)
-            self.assertTrue(result["details"]["ok"], result)
-            self.assertIn("original: 'old line'", body_of(result))
-            self.assertIn("verify: 'new line'", body_of(result))
-            self.assertIn("evaluated: 42", body_of(result))
-            with open(sample_path, "w", encoding="utf-8") as fh:
-                fh.write("old line\nsecond\nthird\n")
-            started = time.perf_counter()
-            steps = [
-                [LUIN, "shell", "--cwd", work, "--landlock-rw", work, "--", "cat", sample_path],
-                [
-                    LUIN,
-                    "shell",
-                    "--cwd",
-                    work,
-                    "--landlock-rw",
-                    work,
-                    "--",
-                    "sh",
-                    "-c",
-                    "sed -i 's/old/new/' sample.txt",
-                ],
-                [LUIN, "shell", "--cwd", work, "--landlock-rw", work, "--", "cat", sample_path],
-                [LUIN, "shell", "--cwd", work, "--landlock-rw", work, "--", "wc", "-c", sample_path],
-                [LUIN, "shell", "eval", "(+ 20 22)"],
-            ]
-            for step in steps:
-                run = subprocess.run(step, cwd=work, env=run_env, capture_output=True, text=True, timeout=30)
-                self.assertEqual(run.returncode, 0, run.stderr)
-            shell_times.append((time.perf_counter() - started) * 1000.0)
-        report = {
-            "warm_repl_turn_ms": round(warm_ms, 2),
-            "warm_repl_calls": warm_calls,
-            "repl_workflow_ms_avg": round(sum(repl_times) / len(repl_times), 2),
-            "repl_workflow_ms_runs": [round(value, 2) for value in repl_times],
-            "shell_workflow_ms_avg": round(sum(shell_times) / len(shell_times), 2),
-            "shell_workflow_ms_runs": [round(value, 2) for value in shell_times],
-            "shell_spawns": 5,
-            "speedup": round((sum(shell_times) / len(shell_times)) / (sum(repl_times) / len(repl_times)), 2),
-        }
-        print("BENCHMARK", json.dumps(report, sort_keys=True))
-        self.assertLess(report["repl_workflow_ms_avg"], report["shell_workflow_ms_avg"])
+    def test_default_omp_untouched(self):
+        tmp = tempfile.mkdtemp(prefix="omp-plain-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        model = ScriptedModel([])
+        self.addCleanup(model.close)
+        prepare_session(tmp, model)
+        argv = [OMP, "-p", "--no-session", "--mode", "json", "--no-extensions", "--model", "fake/fake-1", "--no-lsp", "hi"]
+        proc, _ = run_json(argv, isolated_env(tmp), os.path.join(tmp, "work"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        agent_lists = [names for names in model.tool_lists if names]
+        self.assertTrue(agent_lists)
+        self.assertIn("read", agent_lists[0])
+        self.assertIn("bash", agent_lists[0])
+        self.assertIn("edit", agent_lists[0])
+        self.assertIn("eval", agent_lists[0])
+        self.assertNotEqual(agent_lists[0], ["codemode"])
 
 
 if __name__ == "__main__":

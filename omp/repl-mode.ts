@@ -1,784 +1,211 @@
-import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import {
-	chmodSync,
-	closeSync,
-	mkdirSync,
-	openSync,
-	readFileSync,
-	renameSync,
-	statSync,
-	unlinkSync,
-	writeSync,
-} from "node:fs";
-import { createServer } from "node:net";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
-
+import { chmodSync, closeSync, mkdirSync, openSync, writeSync } from "node:fs";
+import { join } from "node:path";
 const INLINE_LIMIT = 16384;
 const HEAD_BYTES = Math.floor(INLINE_LIMIT * 0.6);
 const TAIL_BYTES = Math.floor(INLINE_LIMIT * 0.3);
-const DEFAULT_TIMEOUT_SEC = 120;
-const MAX_TIMEOUT_SEC = 3600;
-const MIN_TIMEOUT_SEC = 0.05;
-const MEMORY_MB = 512;
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
-const WORKER_FILE = fileURLToPath(new URL("./repl-mode-worker.mjs", import.meta.url));
-
-const SCHEMA = {
-	type: "object",
-	additionalProperties: false,
-	required: ["code"],
-	properties: {
-		code: { type: "string", description: "Node.js code. Top-level await and declarations persist across calls." },
-		timeout_sec: { type: "number", description: "Timeout seconds." },
-		reset: { type: "boolean", description: "Reset the worker before running." },
-		mcp_grants: { type: "array", items: { type: "string" }, description: "SERVER:TOOLGLOB[:call] rules." },
-	},
+const RUNNER = Symbol.for("omp.codemode.runner");
+const PATCHED = Symbol.for("omp.codemode.patch");
+const BRIDGE_SKIP = new Set(["read","write","edit","ast_grep","ast_edit","bash","grep","glob","find","ls","lsp","eval","codemode","debug","security_scan","checkpoint","rewind","ask","context_notes","new_context","resolve","reject","propose","report_issue"]);
+type ContentPart = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
+type EvalResult = { content?: ContentPart[]; details?: Record<string, unknown>; isError?: boolean };
+type CallTool = (name: string, params: Record<string, unknown>, options?: { signal?: AbortSignal }) => Promise<EvalResult>;
+const normalizeLang = (value: unknown): "py" | "js" | undefined => {
+	const text = String(value ?? "").trim().toLowerCase();
+	return text === "py" || text === "python" ? "py" : text === "js" || text === "node" || text === "javascript" ? "js" : undefined;
 };
-
-const CHEAT_SHEET = `[codemode single-tool mode] Only codemode exists. Persistent Node.js v24 REPL inside luin shell (Landlock, 512 MiB cap). Top-level await and const/let/var/function persist across calls.
-files: node:fs (fs/promises), child_process, path, etc. run via await import("node:fs")
-helpers: searchTools(query?), describeTool(server, tool?), tools.<server>(args), tools.call(server, tool, args), luin.eval("(luin-expr)"), image(path)
-reset: pass reset:true (or OOM/crash/timeout auto-resets) to start a fresh worker.
-mcp: pass mcp_grants: ["SERVER:TOOLGLOB[:call]"]; calls route through mcpd.
-Output >16KiB spills to spill_path.`;
-
-function luinPath(current) {
-	const dirs = String(current || "").split(":").filter(Boolean);
-	if (!dirs.includes("/run/luin/booted/bin")) {
-		try {
-			if (statSync("/run/luin/booted/bin").isDirectory()) dirs.push("/run/luin/booted/bin");
-		} catch {}
-	}
-	return dirs.join(":");
+const LANGUAGE = normalizeLang(process.env.OMP_REPL_MODE_LANG) ?? "py";
+const clampTimeout = (value: unknown): number => { const n = typeof value === "number" ? value : Number(value); return Number.isFinite(n) ? Math.min(3600, Math.max(0.05, n)) : 120; };
+function spill(bytes: Buffer): string {
+	const dir = join(process.env.XDG_RUNTIME_DIR || `/run/user/${process.getuid?.() ?? 0}`, "omp-repl-mode");
+	mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700);
+	const path = join(dir, `${Date.now()}-${process.pid}-${Math.random().toString(16).slice(2, 10)}.out`);
+	const fd = openSync(path, "wx", 0o600);
+	try { for (let offset = 0; offset < bytes.length; ) offset += writeSync(fd, bytes, offset, bytes.length - offset); } finally { closeSync(fd); }
+	return path;
 }
-
-function findBin(name) {
-	for (const dir of luinPath(process.env.PATH || "").split(":")) {
-		if (!dir) continue;
-		const candidate = join(dir, name);
-		try {
-			const info = statSync(candidate);
-			if (info.isFile() && (info.mode & 0o111) !== 0) return candidate;
-		} catch {}
-	}
-	return undefined;
+function clipped(body: string): { text: string; spillPath?: string; totalBytes?: number } {
+	const bytes = Buffer.from(body, "utf8");
+	if (bytes.length <= INLINE_LIMIT) return { text: body };
+	let headEnd = Math.min(bytes.length, HEAD_BYTES);
+	while (headEnd > 0 && (bytes[headEnd] & 0xc0) === 0x80) headEnd--;
+	let tailStart = Math.max(0, bytes.length - TAIL_BYTES);
+	while (tailStart < bytes.length && (bytes[tailStart] & 0xc0) === 0x80) tailStart++;
+	const text = `${bytes.subarray(0, headEnd).toString("utf8")}\n...[omitted ${Math.max(0, tailStart - headEnd)} bytes]...\n${bytes.subarray(tailStart).toString("utf8")}`;
+	return { text, spillPath: spill(bytes), totalBytes: bytes.length };
 }
-
-function cleanEnv(basePath) {
-	const env = {
-		PATH: luinPath(basePath),
-		HOME: process.env.HOME || "",
-		USER: process.env.USER || "",
-		LOGNAME: process.env.LOGNAME || process.env.USER || "",
-		LANG: process.env.LANG || "C.UTF-8",
-		XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR || `/run/user/${process.getuid()}`,
-	};
-	if (process.env.XDG_CONFIG_HOME) env.XDG_CONFIG_HOME = process.env.XDG_CONFIG_HOME;
-	return env;
+function schemaOf(runner: any, name: string): Record<string, unknown> | undefined {
+	const params = runner?.getRegisteredTool?.(name)?.definition?.parameters;
+	if (!params) return undefined;
+	try { return JSON.parse(JSON.stringify(typeof params.toJsonSchema === "function" ? params.toJsonSchema() : params)); } catch { return undefined; }
 }
-
-function clampNumber(value, min, max, fallback) {
-	const n = typeof value === "number" ? value : Number(value);
-	if (!Number.isFinite(n)) return fallback;
-	return Math.min(max, Math.max(min, n));
-}
-
-function registryDir() {
-	const runtime = process.env.XDG_RUNTIME_DIR || `/run/user/${process.getuid()}`;
-	return join(runtime, "omp-repl-mode");
-}
-
-function spill(bytes) {
-	const dir = registryDir();
-	mkdirSync(dir, { recursive: true, mode: 0o700 });
-	chmodSync(dir, 0o700);
-	const leaf = `${Date.now()}-${process.pid}-${Math.random().toString(16).slice(2, 10)}.out`;
-	const finalPath = join(dir, leaf);
-	const tmpPath = join(dir, `.${leaf}.tmp`);
-	const fd = openSync(tmpPath, "wx", 0o600);
-	try {
-		let offset = 0;
-		while (offset < bytes.length) offset += writeSync(fd, bytes, offset, bytes.length - offset);
-	} finally {
-		closeSync(fd);
-	}
-	chmodSync(tmpPath, 0o600);
-	renameSync(tmpPath, finalPath);
-	return finalPath;
-}
-
-function headSlice(bytes, max) {
-	let end = Math.min(bytes.length, max);
-	while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
-	return { end, text: bytes.subarray(0, end).toString("utf8") };
-}
-
-function tailSlice(bytes, max) {
-	let start = Math.max(0, bytes.length - max);
-	while (start < bytes.length && (bytes[start] & 0xc0) === 0x80) start++;
-	return { start, text: bytes.subarray(start).toString("utf8") };
-}
-
-function receiptText(receipt, body) {
-	const footer = `[codemode ${JSON.stringify(receipt)}]`;
-	return body ? `${body}\n${footer}` : footer;
-}
-
-function runCommand(argv, options = {}) {
-	return new Promise(resolvePromise => {
-		let child;
-		try {
-			child = spawn(argv[0], argv.slice(1), {
-				cwd: options.cwd,
-				env: options.env,
-				stdio: ["ignore", "pipe", "pipe"],
-				detached: true,
-			});
-		} catch (error) {
-			resolvePromise({
-				exitCode: 127,
-				stdout: "",
-				stderr: String(error?.message || error),
-				timedOut: false,
-			});
-			return;
-		}
-		const out = [];
-		const err = [];
-		let done = false;
-		let timedOut = false;
-		const kill = () => {
-			try {
-				process.kill(-child.pid, "SIGKILL");
-			} catch {}
-			try {
-				child.kill("SIGKILL");
-			} catch {}
-		};
-		const finish = code => {
-			if (done) return;
-			done = true;
-			clearTimeout(timer);
-			resolvePromise({
-				exitCode: timedOut ? 124 : typeof code === "number" ? code : 1,
-				stdout: Buffer.concat(out).toString("utf8"),
-				stderr: Buffer.concat(err).toString("utf8"),
-				timedOut,
-			});
-		};
-		const timer = setTimeout(() => {
-			timedOut = true;
-			kill();
-			finish(124);
-		}, options.timeoutMs || 5000);
-		child.stdout.on("data", chunk => out.push(Buffer.from(chunk)));
-		child.stderr.on("data", chunk => err.push(Buffer.from(chunk)));
-		child.on("error", error => {
-			err.push(Buffer.from(String(error?.message || error)));
-			finish(127);
+function catalogOf(pi: any): Record<string, unknown>[] {
+	const runner = (globalThis as any)[RUNNER];
+	return pi.getAllTools().filter((tool: any) => tool?.name && !BRIDGE_SKIP.has(tool.name))
+		.sort((a: any, b: any) => String(a.name).localeCompare(String(b.name)))
+		.map((tool: any) => {
+			const schema = schemaOf(runner, tool.name);
+			return { name: tool.name, description: tool.description || "", source: tool.sourceInfo?.source || "", ...(schema ? { parameters: schema, input_schema: schema } : {}) };
 		});
-		child.on("exit", code => finish(code));
-	});
 }
-
-async function makeGrant(grants, timeoutMs, cwd) {
-	const luinBin = findBin("luin");
-	if (!luinBin) throw new Error("codemode: luin mcp unavailable for mcp_grants");
-	const env = cleanEnv(process.env.PATH || "");
-	const result = await runCommand(
-		[luinBin, "mcp", "_grant", "--ttl-ms", String(timeoutMs + 5000), "--rule", ...grants],
-		{ cwd, env, timeoutMs: 5000 },
-	);
-	const grantId = result.stdout.trim();
-	if (result.exitCode !== 0 || result.timedOut || !grantId) {
-		const detail = result.stderr.trim() || result.stdout.trim() || "grant failed";
-		throw new Error(`codemode: mcp grant failed: ${detail}`);
-	}
-	return grantId;
+function pyBootstrap(catalog: Record<string, unknown>[]): string {
+	return `import base64 as _cm64, json as _cmjson, os as _cmos
+_CMC = _cmjson.loads(${JSON.stringify(JSON.stringify(catalog))})
+def _cm_find(name, tool=None):
+    if name is None: return None
+    keys = [f"{name}_{tool}", str(tool), str(name)] if tool is not None else [str(name)]
+    hit = next((e for e in _CMC if e.get("name") in keys), None)
+    if hit is None and tool is not None: hit = next((e for e in _CMC if e.get("name", "").startswith(str(name)) and str(tool) in e.get("name", "")), None)
+    return hit or next((e for e in _CMC if e.get("name") == str(name) or e.get("name", "").endswith("__" + str(name))), None)
+def searchTools(query=None):
+    q = "" if query is None else str(query).lower(); return [{**{k: e.get(k, "") for k in ("name", "description", "source")}, "allowed": True} for e in _CMC if not q or q in (e.get("name", "") + " " + e.get("description", "")).lower()]
+def describeTool(name=None, tool=None):
+    if name is None: return _CMC
+    e = _cm_find(name, tool)
+    return e if e is not None else (_ for _ in ()).throw(KeyError(f"describeTool: unknown tool {name}"))
+def _cm_call(name, args=None, **kw):
+    if _cm_find(name) is None: raise KeyError(f"tool {name} is not bridged")
+    payload = dict(args) if isinstance(args, dict) else ({} if args is None else {"args": args}); payload.update(kw)
+    async def go(): return await tool[name](payload)
+    return go()
+class _CMTools:
+    def __getattr__(self, name):
+        if name == "call":
+            def call(t, args=None, extra=None):
+                if isinstance(args, str) and extra is not None: return _cm_call(f"{t}_{args}", extra)
+                if isinstance(args, dict) and extra is not None: return _cm_call(t, extra)
+                return _cm_call(t, args)
+            return call
+        return lambda args=None, **kw: _cm_call(name, args, **kw)
+    __getitem__ = __getattr__
+tools = _CMTools(); mcp = tools
+_cm_mime = lambda raw: "image/png" if raw[:8] == b"\\x89PNG\\r\\n\\x1a\\n" else "image/jpeg" if raw[:3] == b"\\xff\\xd8\\xff" else "image/gif" if raw[:6] in (b"GIF87a", b"GIF89a") else "image/webp" if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP" else None
+def image(path):
+    p = _cmos.path.abspath(_cmos.path.expanduser(str(path)))
+    try: raw = open(p, "rb").read()
+    except OSError as exc: raise RuntimeError(f"image: {path} not accessible: {exc}")
+    if len(raw) > ${MAX_IMAGE_BYTES}: raise ValueError(f"image: {path} too large ({len(raw)} bytes)")
+    mime = _cm_mime(raw)
+    if mime is None: raise ValueError(f"image: unsupported image type: {path}")
+    __omp_emit_image({"mimeType": mime, "data": _cm64.b64encode(raw).decode(), "detail": "original"}); return {"path": p, "mimeType": mime, "bytes": len(raw)}
+`;
 }
-
-async function endGrant(grantId, cwd) {
-	if (!grantId) return;
-	const luinBin = findBin("luin");
-	if (!luinBin) return;
-	const env = cleanEnv(process.env.PATH || "");
-	await runCommand([luinBin, "mcp", "_grant-end", grantId], { cwd, env, timeoutMs: 2000 }).catch(() => {});
+function jsBootstrap(catalog: Record<string, unknown>[]): string {
+	return `globalThis.__cmfs = await import("node:fs"); globalThis.__cmpath = await import("node:path");
+globalThis.__cm_catalog = JSON.parse(${JSON.stringify(JSON.stringify(catalog))});
+globalThis.__cm_find = (name, tool) => {
+  if (name == null) return null;
+  const keys = tool == null ? [String(name)] : [String(name) + "_" + String(tool), String(tool), String(name)];
+  return globalThis.__cm_catalog.find((e) => keys.includes(e.name)) || (tool != null ? globalThis.__cm_catalog.find((e) => e.name.startsWith(String(name)) && e.name.includes(String(tool))) : null) || globalThis.__cm_catalog.find((e) => e.name === String(name) || e.name.endsWith("__" + String(name))) || null;
+};
+globalThis.__cm_call = async (name, args) => { if (!globalThis.__cm_find(name)) throw new Error("tool " + name + " is not bridged"); return await globalThis.__omp_call_tool__(name, args ?? {}); };
+globalThis.tools = new Proxy({}, { get(_t, prop) { if (prop === "call") return async (name, args) => await globalThis.__cm_call(name, args ?? {}); return typeof prop === "string" ? async (args) => await globalThis.__cm_call(prop, args ?? {}) : undefined; } });
+globalThis.mcp = globalThis.tools;
+globalThis.searchTools = (query) => { const q = query == null ? "" : String(query).toLowerCase(); return globalThis.__cm_catalog.filter((e) => !q || (e.name + " " + (e.description || "")).toLowerCase().includes(q)).map((e) => ({ name: e.name, description: e.description || "", source: e.source || "", allowed: true })); };
+globalThis.describeTool = (name, tool) => { if (name == null) return globalThis.__cm_catalog; const entry = globalThis.__cm_find(name, tool); if (!entry) throw new Error("describeTool: unknown tool " + name); return entry; };
+globalThis.image = (file) => {
+  const p = globalThis.__cmpath.resolve(String(file));
+  let raw;
+  try { raw = globalThis.__cmfs.readFileSync(p); } catch (e) { throw new Error("image: " + file + " not accessible: " + e.message); }
+  if (raw.length > ${MAX_IMAGE_BYTES}) throw new Error("image: " + file + " too large (" + raw.length + " bytes)");
+  const head = raw.subarray(0, 12).toString("latin1");
+  const mime = head.startsWith("\\x89PNG\\r\\n\\x1a\\n") ? "image/png" : head.startsWith("\\xff\\xd8\\xff") ? "image/jpeg" : ["GIF87a", "GIF89a"].includes(head.slice(0, 6)) ? "image/gif" : head.slice(0, 4) === "RIFF" && head.slice(8, 12) === "WEBP" ? "image/webp" : null;
+  if (!mime) throw new Error("image: unsupported image type: " + file);
+  console.log({ type: "image", mimeType: mime, data: raw.toString("base64"), detail: "original" });
+  return { path: p, mimeType: mime, bytes: raw.length };
+};
+`;
 }
-
-export default function codemode(pi) {
-	pi.setLabel?.("CodeMode");
-	let worker = null;
-	let nextId = 1;
-
-	const killGroup = target => {
-		if (!target) return;
-		try {
-			if (target.pid) process.kill(-target.pid, "SIGKILL");
-		} catch {}
-		try {
-			target.child?.kill("SIGKILL");
-		} catch {}
-	};
-
-	const failPending = (target, error) => {
-		for (const entry of target.pending.values()) {
-			try {
-				entry.reject(error);
-			} catch {}
+async function installCallTool(): Promise<void> {
+	const api = (await import("@oh-my-pi/pi-coding-agent")) as any;
+	const proto = api.ExtensionRunner?.prototype;
+	if (!proto || proto[PATCHED]) return;
+	proto[PATCHED] = true;
+	const original = proto.createContext;
+	proto.createContext = function (this: any, ...args: any[]) {
+		(globalThis as any)[RUNNER] = this;
+		const ctx = original.apply(this, args);
+		if (typeof ctx.callTool !== "function") {
+			const delegation = args[1];
+			Object.defineProperty(ctx, "callTool", { enumerable: true, configurable: true, value: async (name: string, params: Record<string, unknown>, options?: any) => await this.invokeNativeTool(name, params, { signal: options?.signal ?? delegation?.signal, onUpdate: options?.onUpdate ?? delegation?.onUpdate, callerContext: options?.callerContext ?? delegation?.context ?? ctx.toolContext }) });
 		}
-		target.pending.clear();
+		return ctx;
 	};
-
-	const detachWorker = (target, reason, error) => {
-		if (!target || target.stopped) return;
-		target.stopped = true;
-		target.stopReason = reason;
-		if (worker === target) worker = null;
-		try {
-			target.socket?.destroy();
-		} catch {}
-		try {
-			target.server?.close();
-		} catch {}
-		try {
-			if (target.socketPath) unlinkSync(target.socketPath);
-		} catch {}
-		if (error) failPending(target, error);
+}
+export default async function codemode(pi: any): Promise<void> {
+	await installCallTool();
+	let bootstrapped = false;
+	let catalogKey = "";
+	const pure = process.env.OMP_REPL_MODE_PURE !== "0";
+	const syncActive = async () => {
+		if (!pure) return;
+		const active = pi.getActiveTools();
+		if (active.length !== 1 || active[0] !== "codemode") await pi.setActiveTools(["codemode"]);
 	};
-
-	const stopWorker = async target => {
-		if (!target) return;
-		const tailErr = target.turnRaw ? target.turnRaw.err.join("") : target.bootErr.join("");
-		const tailOut = target.turnRaw ? target.turnRaw.out.join("") : target.bootOut.join("");
-		const error = new Error("codemode worker reset");
-		error.reset = true;
-		error.reason = "reset";
-		error.worker_pid = target.pid;
-		error.stderr = tailErr.slice(-4096);
-		error.raw_stdout = tailOut;
-		error.raw_stderr = tailErr;
-		detachWorker(target, "reset", error);
-		killGroup(target);
-		if (target.exitPromise) {
-			await Promise.race([
-				target.exitPromise.then(() => true),
-				new Promise(resolveTimeout => setTimeout(() => resolveTimeout(false), 2000)),
-			]);
-		}
+	const runEval = async (ctx: any, code: string, timeoutSec: number, reset: boolean, signal?: AbortSignal): Promise<EvalResult> => {
+		const callTool = ctx?.callTool as CallTool | undefined;
+		if (typeof callTool !== "function") throw new Error("codemode: ctx.callTool unavailable");
+		const params: Record<string, unknown> = { language: LANGUAGE, code, timeout: timeoutSec };
+		if (reset) params.reset = true;
+		return await callTool("eval", params, { signal });
 	};
-
-	const startWorker = async ({ grantId, cwd }) => {
-		const dir = registryDir();
-		mkdirSync(dir, { recursive: true, mode: 0o700 });
-		chmodSync(dir, 0o700);
-		const id = `${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}`;
-		const socketPath = join(dir, `${id}.sock`);
-		try {
-			unlinkSync(socketPath);
-		} catch {}
-		let resolveConnect;
-		let rejectConnect;
-		const connected = new Promise((resolvePromise, rejectPromise) => {
-			resolveConnect = resolvePromise;
-			rejectConnect = rejectPromise;
-		});
-		const target = {
-			id,
-			pid: 0,
-			child: null,
-			server: null,
-			socket: null,
-			socketPath,
-			session: `omp-repl-mode-${id}`,
-			pending: new Map(),
-			stopped: false,
-			exited: false,
-			ready: false,
-			turnRaw: null,
-			bootOut: [],
-			bootErr: [],
-			exitPromise: null,
-		};
-		const server = createServer(socket => {
-			if (target.socket) {
-				try {
-					socket.destroy();
-				} catch {}
-				return;
-			}
-			target.socket = socket;
-			socket.setEncoding?.("utf8");
-			let buffer = "";
-			socket.on("data", chunk => {
-				buffer += chunk;
-				let index;
-				while ((index = buffer.indexOf("\n")) >= 0) {
-					const line = buffer.slice(0, index);
-					buffer = buffer.slice(index + 1);
-					if (!line.trim()) continue;
-					let message;
-					try {
-						message = JSON.parse(line);
-					} catch {
-						continue;
-					}
-					const entry = target.pending.get(message?.id);
-					if (!entry) continue;
-					entry.resolve(message);
-				}
-			});
-			socket.on("error", () => {});
-			socket.on("close", () => {
-				if (target.stopped) return;
-				setTimeout(() => {
-					if (target.stopped || target.exited) return;
-					const tail = (target.turnRaw ? target.turnRaw.err.join("") : "") || target.bootErr.join("");
-					const oom = /heap out of memory|Allocation failed|Reached heap limit/i.test(tail);
-					const reason = oom ? "oom" : "worker_connection_lost";
-					const error = new Error(
-						oom
-							? "codemode worker ran out of memory (512 MiB heap limit)"
-							: "codemode worker connection lost",
-					);
-					error.reset = true;
-					error.reason = reason;
-					error.worker_pid = target.pid;
-					error.stderr = tail.slice(-4096);
-					error.raw_stdout = target.turnRaw ? target.turnRaw.out.join("") : "";
-					error.raw_stderr = tail;
-					detachWorker(target, reason, error);
-					killGroup(target);
-				}, 25);
-			});
-			target.ready = true;
-			resolveConnect();
-		});
-		server.on("error", error => {
-			if (!target.ready) {
-				try {
-					rejectConnect(error);
-				} catch {}
-			}
-		});
-		target.server = server;
-		try {
-			await new Promise((resolvePromise, rejectPromise) => {
-				server.once("error", rejectPromise);
-				server.listen(socketPath, resolvePromise);
-			});
-		} catch (error) {
-			try {
-				server.close();
-			} catch {}
-			try {
-				unlinkSync(socketPath);
-			} catch {}
-			throw error;
-		}
-		try {
-			chmodSync(socketPath, 0o600);
-		} catch {}
-		const luinBin = findBin("luin") || "luin";
-		const env = cleanEnv(process.env.PATH || "");
-		if (grantId) env.LUIN_MCP_SESSION = grantId;
-		const args = ["shell", "--session", target.session];
-		if (grantId) args.push("--env", `LUIN_MCP_SESSION=${grantId}`);
-		if (cwd) args.push("--cwd", cwd);
-		args.push("--landlock-ro", dirname(WORKER_FILE));
-		const rwPaths = new Set([dir]);
-		if (cwd) rwPaths.add(cwd);
-		for (const path of rwPaths) {
-			try {
-				if (statSync(path).isDirectory()) args.push("--landlock-rw", path);
-			} catch {}
-		}
-		args.push("--", "node", `--max-old-space-size=${MEMORY_MB}`, WORKER_FILE, socketPath);
-		let child;
-		try {
-			child = spawn(luinBin, args, {
-				cwd,
-				env,
-				stdio: ["ignore", "pipe", "pipe"],
-				detached: true,
-			});
-		} catch (error) {
-			detachWorker(target, "spawn_failed", error);
-			try {
-				server.close();
-			} catch {}
-			try {
-				unlinkSync(socketPath);
-			} catch {}
-			throw error;
-		}
-		target.child = child;
-		target.pid = child.pid || 0;
-		child.stdout.on("data", chunk => {
-			const text = Buffer.from(chunk).toString("utf8");
-			if (target.turnRaw) target.turnRaw.out.push(text);
-			else target.bootOut.push(text);
-		});
-		child.stderr.on("data", chunk => {
-			const text = Buffer.from(chunk).toString("utf8");
-			if (target.turnRaw) target.turnRaw.err.push(text);
-			else target.bootErr.push(text);
-		});
-		let resolveExit;
-		target.exitPromise = new Promise(resolvePromise => {
-			resolveExit = resolvePromise;
-		});
-		const handleExit = (code, signal, spawnError) => {
-			if (target.exited) return;
-			target.exited = true;
-			resolveExit({ code, signal, error: spawnError });
-			if (target.stopped) return;
-			const tail = (target.turnRaw ? target.turnRaw.err.join("") : "") || target.bootErr.join("");
-			const oom = /heap out of memory|Allocation failed|Reached heap limit/i.test(tail);
-			const reason = oom
-				? "oom"
-				: spawnError
-					? "spawn_failed"
-					: signal
-						? `signal_${signal}`
-						: `exit_${code}`;
-			const error = new Error(
-				oom
-					? "codemode worker ran out of memory (512 MiB heap limit)"
-					: `codemode worker exited (${signal ? `signal ${signal}` : `code ${code}`})`,
-			);
-			error.reset = true;
-			error.reason = reason;
-			error.worker_pid = target.pid;
-			error.exit_code = code;
-			error.signal = signal;
-			error.stderr = tail.slice(-4096);
-			error.raw_stdout = target.turnRaw ? target.turnRaw.out.join("") : "";
-			error.raw_stderr = tail;
-			if (!target.ready) {
-				try {
-					rejectConnect(error);
-				} catch {}
-			}
-			detachWorker(target, reason, error);
-			killGroup(target);
-		};
-		child.once("exit", (code, signal) => handleExit(code, signal, null));
-		child.once("error", error => handleExit(127, null, error));
-		const connectTimer = setTimeout(() => {
-			const error = new Error("codemode worker failed to start");
-			error.reset = true;
-			error.reason = "connect_timeout";
-			error.worker_pid = target.pid;
-			try {
-				rejectConnect(error);
-			} catch {}
-			detachWorker(target, "connect_timeout", error);
-			killGroup(target);
-		}, 10000);
-		try {
-			await connected;
-		} catch (error) {
-			clearTimeout(connectTimer);
-			detachWorker(target, error?.reason || "start_failed", error);
-			killGroup(target);
-			throw error;
-		}
-		clearTimeout(connectTimer);
-		if (target.stopped) {
-			const error = new Error("codemode worker stopped during startup");
-			error.reset = true;
-			error.reason = target.stopReason || "start_failed";
-			throw error;
-		}
-		return target;
+	const textOf = (result: EvalResult): string =>
+		(result.content ?? []).filter((part): part is { type: "text"; text: string } => part.type === "text").map((part) => part.text).join("\n");
+	const finish = (options: { ok: boolean; body: string; reset: boolean; started: number; images?: ContentPart[]; details?: Record<string, unknown> }) => {
+		const clippedBody = clipped(options.body.replace(/\n$/, ""));
+		const receipt: Record<string, unknown> = { ok: options.ok, exit_code: options.ok ? 0 : 1, duration_ms: Math.max(0, Math.round(performance.now() - options.started)), language: LANGUAGE, reset: options.reset };
+		if (options.reset) receipt.reset_reason = "requested";
+		if (clippedBody.spillPath) { receipt.spill_path = clippedBody.spillPath; receipt.total_bytes = clippedBody.totalBytes; }
+		const footer = `[codemode ${JSON.stringify(receipt)}]`;
+		const content: any[] = [{ type: "text", text: clippedBody.text ? `${clippedBody.text}\n${footer}` : footer }];
+		if (options.images) content.push(...options.images);
+		return { content, details: { ...(options.details || {}), ...receipt }, ...(options.ok ? {} : { isError: true }) };
 	};
-
-	const sendRequest = (target, code, grantId, timeoutMs, signal) => {
-		const id = nextId++;
-		const request = { id, code, mcp_session: grantId || "" };
-		return new Promise((resolvePromise, rejectPromise) => {
-			let timer;
-			let abortHandler;
-			let settled = false;
-			const cleanup = () => {
-				if (timer) clearTimeout(timer);
-				if (signal && abortHandler) signal.removeEventListener("abort", abortHandler);
-			};
-			const settle = (fn, value) => {
-				if (settled) return;
-				settled = true;
-				target.pending.delete(id);
-				cleanup();
-				fn(value);
-			};
-			const fail = (error, reason) => {
-				settle(rejectPromise, error);
-				stopWorker(target).catch(() => {});
-				target.stopReason = reason;
-			};
-			timer = setTimeout(() => {
-				if (settled) return;
-				const error = new Error(`codemode timed out after ${timeoutMs} ms`);
-				error.reset = true;
-				error.reason = "timeout";
-				error.timed_out = true;
-				error.worker_pid = target.pid;
-				fail(error, "timeout");
-			}, timeoutMs);
-			abortHandler = () => {
-				if (settled) return;
-				const error = new Error("codemode aborted");
-				error.reset = true;
-				error.reason = "aborted";
-				error.worker_pid = target.pid;
-				fail(error, "aborted");
-			};
-			target.pending.set(id, {
-				resolve: message => settle(resolvePromise, message),
-				reject: error => settle(rejectPromise, error),
-				timer,
-			});
-			if (signal) {
-				if (signal.aborted) {
-					abortHandler();
-					return;
-				}
-				signal.addEventListener("abort", abortHandler, { once: true });
-			}
-			target.turnRaw = { out: [], err: [] };
-			try {
-				target.socket.write(`${JSON.stringify(request)}\n`);
-			} catch (error) {
-				const wrapped = new Error(`codemode worker write failed: ${error?.message || error}`);
-				wrapped.reset = true;
-				wrapped.reason = "write_failed";
-				fail(wrapped, "write_failed");
-			}
-		}).then(
-			message => {
-				const rawOut = target.turnRaw ? target.turnRaw.out.join("") : "";
-				const rawErr = target.turnRaw ? target.turnRaw.err.join("") : "";
-				target.turnRaw = null;
-				return { ...message, raw_stdout: rawOut, raw_stderr: rawErr };
-			},
-			error => {
-				if (target.turnRaw) {
-					error.raw_stdout = target.turnRaw.out.join("");
-					error.raw_stderr = target.turnRaw.err.join("");
-					target.turnRaw = null;
-				}
-				throw error;
-			},
-		);
-	};
-
-	const cleanupSync = () => {
-		const target = worker;
-		worker = null;
-		if (!target) return;
-		target.stopped = true;
-		try {
-			target.socket?.destroy();
-		} catch {}
-		try {
-			target.server?.close();
-		} catch {}
-		try {
-			if (target.socketPath) unlinkSync(target.socketPath);
-		} catch {}
-		killGroup(target);
-	};
-
-	process.once("exit", cleanupSync);
-	pi.on?.("session_shutdown", cleanupSync);
-
 	pi.registerTool({
-		name: "codemode",
-		label: "CodeMode",
-		description:
-			"Run persistent Node.js v24 REPL code inside luin shell with top-level await, 512 MiB cap, spill, and mcpd/Luin helpers.",
-		parameters: SCHEMA,
-		loadMode: "essential",
-		approval: "write",
-		async execute(_callId, params, signal) {
+		name: "codemode", label: "CodeMode",
+		description: `Persistent ${LANGUAGE === "py" ? "Python" : "JavaScript"} REPL via omp eval; top-level await and declarations persist. Use stdlib for files/shell (${LANGUAGE === "py" ? "pathlib, os, subprocess, re, json" : "node:fs, node:child_process"}). Bridge live tools with await tools.<name>(args) / await mcp.<name>(args), searchTools(query?), describeTool(name). image(path) attaches an image. Pass reset:true to restart the kernel.`,
+		parameters: pi.typebox.Type.Object({
+			code: pi.typebox.Type.String({ description: "Source code to execute." }),
+			timeout_sec: pi.typebox.Type.Optional(pi.typebox.Type.Number({ description: "Timeout seconds." })),
+			reset: pi.typebox.Type.Optional(pi.typebox.Type.Boolean({ description: "Reset the kernel before running." })),
+		}),
+		loadMode: "essential", approval: "write",
+		async execute(_callId: string, params: any, signal?: AbortSignal, _onUpdate?: any, ctx?: any) {
 			const started = performance.now();
 			const code = typeof params?.code === "string" ? params.code : "";
 			const resetRequested = params?.reset === true;
-			const timeoutSec = clampNumber(params?.timeout_sec, MIN_TIMEOUT_SEC, MAX_TIMEOUT_SEC, DEFAULT_TIMEOUT_SEC);
-			const timeoutMs = Math.max(50, Math.round(timeoutSec * 1000));
-			const grants = Array.isArray(params?.mcp_grants) ? params.mcp_grants.map(String).filter(Boolean) : [];
-			const cwd = process.cwd();
-
-			const finish = ({
-				ok,
-				body,
-				reset,
-				resetReason,
-				timedOut,
-				workerPid,
-				errorObj,
-				images,
-				extraReceipt,
-			}) => {
-				const bytes = Buffer.from(body || "", "utf8");
-				const totalBytes = bytes.length;
-				let spillPath;
-				let inline = body || "";
-				if (totalBytes > INLINE_LIMIT) {
-					try {
-						spillPath = spill(bytes);
-					} catch (error) {
-						inline = `${inline}\ncodemode: spill failed: ${String(error?.message || error)}`;
-					}
-					if (spillPath) {
-						const head = headSlice(bytes, HEAD_BYTES);
-						const tail = tailSlice(bytes, TAIL_BYTES);
-						const omitted = Math.max(0, tail.start - head.end);
-						inline = `${head.text}\n...[omitted ${omitted} bytes]...\n${tail.text}`;
-					}
-				}
-				const duration_ms = Math.max(0, Math.round(performance.now() - started));
-				const receipt = {
-					ok: !!ok,
-					exit_code: ok ? 0 : 1,
-					duration_ms,
-					timed_out: !!timedOut,
-					reset: !!reset,
-				};
-				if (resetReason) receipt.reset_reason = resetReason;
-				if (workerPid) receipt.worker_pid = workerPid;
-				if (spillPath) {
-					receipt.spill_path = spillPath;
-					receipt.total_bytes = totalBytes;
-				}
-				if (extraReceipt) Object.assign(receipt, extraReceipt);
-				const content = [{ type: "text", text: receiptText(receipt, inline.replace(/\n$/, "")) }];
-				if (Array.isArray(images)) {
-					for (const descriptor of images) {
-						try {
-							const info = statSync(descriptor.path);
-							if (info.isFile() && info.size > 0 && info.size <= MAX_IMAGE_BYTES) {
-								const data = readFileSync(descriptor.path).toString("base64");
-								content.push({ type: "image", data, mimeType: descriptor.mimeType });
-							}
-						} catch {}
-					}
-				}
-				const details = { ...receipt };
-				if (errorObj) details.error = errorObj;
-				return { content, details };
-			};
-
-			const failure = (message, codeValue = 2) =>
-				finish({
-					ok: false,
-					body: message,
-					reset: false,
-					extraReceipt: { exit_code: codeValue },
-				});
-
-			if (!code.trim() && !resetRequested) return failure("codemode needs code");
-
-			let grantId = "";
+			const timeoutSec = clampTimeout(params?.timeout_sec);
+			const catalog = catalogOf(pi);
+			const allowed = catalog.map((entry) => String(entry.name)).filter((name) => name && name !== "codemode");
+			const previousActive = pi.getActiveTools();
 			try {
+				if (pure) await pi.setActiveTools(["codemode", ...allowed]);
 				if (resetRequested) {
-					await stopWorker(worker);
-					worker = null;
+					const resetResult = await runEval(ctx, LANGUAGE === "py" ? "pass" : "0", timeoutSec, true, signal);
+					bootstrapped = false; catalogKey = "";
+					if (resetResult.isError) return finish({ ok: false, body: textOf(resetResult), reset: true, started, details: resetResult.details });
+					if (!code.trim()) return finish({ ok: true, body: "codemode: reset", reset: true, started, details: resetResult.details });
 				}
-				if (grants.length) grantId = await makeGrant(grants, timeoutMs, cwd);
-				let target = worker;
-				if (!target) {
-					target = await startWorker({ grantId, cwd });
-					worker = target;
+				if (!code.trim()) return finish({ ok: false, body: "codemode needs code", reset: false, started });
+				const key = JSON.stringify(catalog);
+				if (!bootstrapped || key !== catalogKey) {
+					const bootstrapResult = await runEval(ctx, LANGUAGE === "py" ? pyBootstrap(catalog) : jsBootstrap(catalog), Math.max(30, timeoutSec), false, signal);
+					if (bootstrapResult.isError) return finish({ ok: false, body: textOf(bootstrapResult), reset: resetRequested, started, details: bootstrapResult.details });
+					bootstrapped = true; catalogKey = key;
 				}
-				if (resetRequested && !code.trim()) {
-					return finish({
-						ok: true,
-						body: "codemode: worker reset",
-						reset: true,
-						resetReason: "requested",
-						workerPid: target.pid,
-					});
-				}
-				let message;
-				try {
-					message = await sendRequest(target, code, grantId, timeoutMs, signal);
-				} catch (error) {
-					const reason = error?.reason || "worker_reset";
-					const oom = reason === "oom" || /out of memory|heap limit/i.test(String(error?.stderr || error?.message || ""));
-					let body;
-					if (oom) body = "codemode: worker reset after 512 MiB out of memory; next call starts a fresh worker";
-					else if (error?.timed_out) body = `codemode: worker timed out after ${timeoutMs} ms and was reset; next call starts a fresh worker`;
-					else body = `codemode: worker reset (${reason}); next call starts a fresh worker`;
-					return finish({
-						ok: false,
-						body,
-						reset: true,
-						resetReason: oom ? "oom" : reason,
-						timedOut: !!error?.timed_out,
-						workerPid: error?.worker_pid || target.pid,
-						errorObj: { name: "WorkerReset", message: body },
-						extraReceipt: { exit_code: 1 },
-					});
-				}
-				const stdout = `${message.stdout || ""}${message.raw_stdout || ""}`;
-				const stderr = `${message.stderr || ""}${message.raw_stderr || ""}`;
-				const parts = [];
-				if (stdout) parts.push(stdout.endsWith("\n") ? stdout : `${stdout}\n`);
-				if (stderr) parts.push(stderr.endsWith("\n") ? stderr : `${stderr}\n`);
-				if (message.ok) {
-					const result = message.result == null ? "" : String(message.result);
-					if (result !== "") parts.push(result.endsWith("\n") ? result : `${result}\n`);
-					return finish({
-						ok: true,
-						body: parts.join(""),
-						reset: resetRequested,
-						resetReason: resetRequested ? "requested" : undefined,
-						timedOut: false,
-						workerPid: target.pid,
-						images: message.images,
-					});
-				}
-				const errorObj = message.error || { name: "Error", message: "error" };
-				parts.push(`${errorObj.name || "Error"}: ${errorObj.message || "error"}\n`);
-				return finish({
-					ok: false,
-					body: parts.join(""),
-					reset: resetRequested,
-					resetReason: resetRequested ? "requested" : undefined,
-					timedOut: false,
-					workerPid: target.pid,
-					errorObj: { name: errorObj.name || "Error", message: errorObj.message || "error" },
-				});
+				const result = await runEval(ctx, code, timeoutSec, false, signal);
+				const images = (result.content ?? []).filter((part): part is ContentPart => part.type === "image");
+				return finish({ ok: result.isError !== true, body: textOf(result), reset: resetRequested, started, images, details: result.details });
 			} catch (error) {
-				const reason = error?.reason || "worker_reset";
-				const body = `codemode: worker reset (${reason}); next call starts a fresh worker`;
-				return finish({
-					ok: false,
-					body,
-					reset: true,
-					resetReason: reason,
-					timedOut: !!error?.timed_out,
-					workerPid: error?.worker_pid,
-					errorObj: { name: error?.name || "WorkerReset", message: body },
-				});
+				return finish({ ok: false, body: `codemode: ${error instanceof Error ? error.message : String(error)}`, reset: resetRequested, started, details: { error: String(error) } });
 			} finally {
-				if (grantId) await endGrant(grantId, cwd);
+				if (pure) {
+					const still = pi.getActiveTools();
+					if (still.length !== previousActive.length || still.some((name: string, index: number) => name !== previousActive[index])) await pi.setActiveTools(previousActive);
+				}
 			}
 		},
 	});
-
-	pi.on("before_agent_start", event => {
-		const current = Array.isArray(event?.systemPrompt)
-			? event.systemPrompt
-			: typeof event?.systemPrompt === "string"
-				? [event.systemPrompt]
-				: [];
-		if (current.some(part => typeof part === "string" && part.includes("[codemode single-tool mode]"))) {
-			return { systemPrompt: current };
-		}
-		return { systemPrompt: [...current, CHEAT_SHEET] };
-	});
+	pi.on("session_start", async () => { await syncActive(); });
+	pi.on("before_agent_start", async () => { await syncActive(); return undefined; });
 }
