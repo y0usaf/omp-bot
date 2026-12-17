@@ -191,6 +191,11 @@ export default function wake(pi) {
 			ended = true;
 			fails = 0;
 			retryAt = 0;
+			if (current) {
+				current = undefined;
+				ended = false;
+				rmSync(held, { force: true });
+			}
 		}
 	});
 }
