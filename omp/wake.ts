@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, w
 import { join } from "node:path";
 import { jsx, type UiNode } from "@oh-my-pi/pi-tui";
 import { BOARD_HALT, ROOT, ROSTER, STATE } from "./paths";
+export { note } from "./wake-note";
 
 const HOPS = 16;
 const TRIES = 3;
@@ -34,15 +35,6 @@ function ownPrompt(dir: string) {
 	} catch {
 		return [];
 	}
-}
-
-export function note(dir: string, text: string, hop = 1, user = false) {
-	const id = `${String(Date.now()).padStart(13, "0")}-${randomBytes(4).toString("hex")}`;
-	const queue = join(dir, "wake");
-	mkdirSync(queue, { recursive: true });
-	const payload = user ? { id, text, hop, user: true } : { id, text, hop };
-	writeFileSync(join(queue, `.${id}`), JSON.stringify(payload));
-	renameSync(join(queue, `.${id}`), join(queue, `${id}.json`));
 }
 
 export default function wake(pi) {

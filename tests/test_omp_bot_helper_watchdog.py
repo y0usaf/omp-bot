@@ -9,7 +9,7 @@ import unittest
 import live_guard
 
 HELPER = os.path.join(live_guard.ROOT, "bin", "omp-bot-helper")
-BUN = shutil.which("bun")
+BUN = shutil.which("node")
 
 
 def proc_started(pid):
@@ -180,6 +180,32 @@ class HelperWatchdogTest(unittest.TestCase):
         self.assertIn(os.path.join(job_dir, "receipt.json"), texts[0])
 
         second = self.run_watchdog("--orphan-grace", "1", "--json")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(len(self.wake_texts()), 1)
+
+    def test_dead_wrapper_with_empty_rc_is_reaped_lost(self):
+        proc = self.spawn_wrapper()
+        job_dir = self.make_job("deadwrap", proc, max_time=900, started_ago=5)
+        with open(os.path.join(job_dir, "rc"), "w", encoding="utf-8") as fh:
+            fh.write("")
+        proc.kill()
+        proc.wait(timeout=5)
+        first = self.run_watchdog("--json")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        with open(os.path.join(job_dir, "status.json"), encoding="utf-8") as fh:
+            status = json.load(fh)
+        self.assertEqual(status["state"], "lost")
+        with open(os.path.join(job_dir, "rc"), encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "lost")
+        with open(os.path.join(job_dir, "receipt.json"), encoding="utf-8") as fh:
+            receipt = json.load(fh)
+        self.assertEqual(receipt["state"], "lost")
+        self.assertIn("watchdog_reaped:wrapper_dead", receipt["block_reasons"])
+        texts = self.wake_texts()
+        self.assertEqual(len(texts), 1)
+        self.assertEqual(texts[0].splitlines()[0], "broken")
+        self.assertIn("wrapper_dead", texts[0])
+        second = self.run_watchdog("--json")
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertEqual(len(self.wake_texts()), 1)
 

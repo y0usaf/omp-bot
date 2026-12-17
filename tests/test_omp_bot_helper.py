@@ -9,7 +9,7 @@ import unittest
 import live_guard
 
 HELPER = os.path.join(live_guard.ROOT, "bin", "omp-bot-helper")
-BUN = shutil.which("bun")
+BUN = shutil.which("node")
 FAKE_OMP = """#!/bin/sh
 { cut -d' ' -f19 /proc/$$/stat; ionice -p $$; } > "$FAKE_OMP_OUT"
 echo '{"type":"agent_end","messages":[]}'
