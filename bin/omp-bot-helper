@@ -112,6 +112,7 @@ interface JobStatus extends JobBase {
 	last_event_at?: string;
 	last_event?: string;
 	legacy?: boolean;
+	pid?: string;
 }
 
 const fail = (text: string): never => {
@@ -120,7 +121,7 @@ const fail = (text: string): never => {
 };
 
 const usage =
-	"usage: omp-bot-helper [--bot NAME] start [FLAGS] NAME [TASK] | list [--json] | tail NAME | kill NAME | clean (NAME|--swarm ID) [--force] | prune | reap";
+	"usage: omp-bot-helper [--bot NAME] start [FLAGS] NAME [TASK] | list [--json] | tail NAME | kill NAME | clean (NAME|--swarm ID) [--force] | prune | reap | watchdog [--all-bots] [--grace SEC] [--orphan-grace SEC] [--json]";
 
 const rawArgs = process.argv.slice(2);
 let cliBot = "";
@@ -139,11 +140,12 @@ for (let i = 0; i < rawArgs.length; i++) {
 	restArgs.push(a);
 }
 
-const bot = cliBot || process.env.OMP_BOT_NAME || fail("only a bot can run helpers (OMP_BOT_NAME is unset and --bot not provided)");
-if (!/^[A-Za-z0-9._-]+$/.test(bot) || bot.startsWith(".")) fail(`bad bot name "${bot}"`);
+const watchdogAll = restArgs[0] === "watchdog" && restArgs.includes("--all-bots");
+const bot = cliBot || process.env.OMP_BOT_NAME || (watchdogAll ? "" : fail("only a bot can run helpers (OMP_BOT_NAME is unset and --bot not provided)"));
+if (bot && (!/^[A-Za-z0-9._-]+$/.test(bot) || bot.startsWith("."))) fail(`bad bot name "${bot}"`);
 
 const STATE = resolve(RAW_STATE);
-const dir = join(STATE, "bots", bot);
+const dir = bot ? join(STATE, "bots", bot) : join(STATE, "bots");
 const home = join(dir, "helper-jobs");
 const swarmsDir = join(dir, "swarms");
 const boardHaltPath = join(dir, "board-halt.json");
@@ -299,13 +301,16 @@ const sigkill = (pgid: number) => {
 	return timer;
 };
 
-const jobs = () =>
-	existsSync(home)
-		? readdirSync(home, { withFileTypes: true })
+const jobsIn = (botDir: string) => {
+	const hd = join(botDir, "helper-jobs");
+	return existsSync(hd)
+		? readdirSync(hd, { withFileTypes: true })
 				.filter(e => e.isDirectory())
 				.map(e => e.name)
 				.sort()
 		: [];
+};
+const jobs = () => jobsIn(dir);
 
 const rcState = (rc: string): JobState =>
 	rc === "0" ? "done" : rc === "killed" ? "killed" : rc === "lost" ? "lost" : "failed";
@@ -358,7 +363,7 @@ const stateLabel = (h: string) => {
 
 const tailText = (text: string, max: number) => (text.length > max ? `…${text.slice(-max)}` : text);
 
-const writeReceipt = (h: string, st: JobStatus, checkInfo?: CheckReceipt): WorkerReceipt => {
+const writeReceipt = (h: string, st: JobStatus, checkInfo?: CheckReceipt, extraReasons?: string[]): WorkerReceipt => {
 	const receiptPath = join(h, "receipt.json");
 	const job = readJson<JobSpec>(join(h, "job.json"));
 	const baseSha = st.base_sha || job?.base_sha || "";
@@ -398,6 +403,7 @@ const writeReceipt = (h: string, st: JobStatus, checkInfo?: CheckReceipt): Worke
 	if (String(st.rc) !== "0") blockReasons.push(`rc=${st.rc}`);
 	if (dirty) blockReasons.push("dirty");
 	if (st.worktree && baseSha && headSha && headSha === baseSha) blockReasons.push("head==base");
+	if (extraReasons?.length) blockReasons.push(...extraReasons);
 	const receipt: WorkerReceipt = {
 		name: st.name,
 		...(st.swarm ? { swarm: st.swarm } : {}),
@@ -426,10 +432,12 @@ const writeReceipt = (h: string, st: JobStatus, checkInfo?: CheckReceipt): Worke
 	return receipt;
 };
 
-const emitSwarmWake = (swarm: string) => {
+const emitSwarmWake = (swarm: string, botDir = dir) => {
+	const homeDir = join(botDir, "helper-jobs");
+	const swarms = join(botDir, "swarms");
 	const members: { name: string; h: string; st: JobStatus }[] = [];
-	for (const n of jobs()) {
-		const h = join(home, n);
+	for (const n of jobsIn(botDir)) {
+		const h = join(homeDir, n);
 		const st = readStatus(h);
 		if (st?.swarm === swarm) members.push({ name: n, h, st });
 	}
@@ -439,8 +447,8 @@ const emitSwarmWake = (swarm: string) => {
 	for (const m of members) {
 		if (!isTerminal(m.st.state)) return;
 	}
-	mkdirSync(swarmsDir, { recursive: true });
-	const wokenPath = join(swarmsDir, `${swarm}.woken`);
+	mkdirSync(swarms, { recursive: true });
+	const wokenPath = join(swarms, `${swarm}.woken`);
 	try {
 		writeFileSync(wokenPath, `${new Date().toISOString()}\n`, { flag: "wx" });
 	} catch (err) {
@@ -479,7 +487,7 @@ const emitSwarmWake = (swarm: string) => {
 			worktree: r.worktree || "",
 		});
 	}
-	const rollupPath = join(swarmsDir, `${swarm}.json`);
+	const rollupPath = join(swarms, `${swarm}.json`);
 	writeAtomic(
 		rollupPath,
 		`${JSON.stringify(
@@ -505,7 +513,7 @@ const emitSwarmWake = (swarm: string) => {
 		"",
 		...lines,
 	].join("\n");
-	note(dir, body, 1, true);
+	note(botDir, body, 1, true);
 };
 
 function report(h: string) {
@@ -591,9 +599,120 @@ const childCleanEnv = (): Record<string, string | undefined> => {
 	return env;
 };
 
+const pidAlive = (pid: number) => {
+	if (!Number.isInteger(pid) || pid <= 0) return false;
+	try {
+		process.kill(pid, 0);
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException)?.code === "ESRCH") return false;
+	}
+	const stat = read(`/proc/${pid}/stat`);
+	if (!stat) return false;
+	const idx = stat.lastIndexOf(")");
+	const state = idx >= 0 ? (stat.slice(idx + 2).split(" ")[0] ?? "") : "";
+	return state !== "Z" && state !== "X";
+};
+
+const procDescendants = (rootPid: number) => {
+	const children = new Map<number, number[]>();
+	const states = new Map<number, string>();
+	let entries: string[] = [];
+	try {
+		entries = readdirSync("/proc");
+	} catch {
+		return [] as number[];
+	}
+	for (const e of entries) {
+		if (!/^\d+$/.test(e)) continue;
+		const pid = Number(e);
+		const raw = read(`/proc/${e}/stat`);
+		if (!raw) continue;
+		const idx = raw.lastIndexOf(")");
+		if (idx < 0) continue;
+		const parts = raw.slice(idx + 2).split(" ");
+		const state = parts[0] ?? "";
+		const ppid = Number(parts[1]);
+		states.set(pid, state);
+		const list = children.get(ppid);
+		if (list) list.push(pid);
+		else children.set(ppid, [pid]);
+	}
+	const out: number[] = [];
+	const seen = new Set<number>();
+	const stack = [...(children.get(rootPid) || [])];
+	while (stack.length) {
+		const pid = stack.pop() as number;
+		if (seen.has(pid)) continue;
+		seen.add(pid);
+		if (states.get(pid) !== "Z" && states.get(pid) !== "X") out.push(pid);
+		for (const child of children.get(pid) || []) stack.push(child);
+	}
+	return out;
+};
+
+const killPids = async (pids: number[]) => {
+	const uniq = [...new Set(pids.filter(p => Number.isInteger(p) && p > 0))];
+	if (!uniq.length) return;
+	for (const pid of uniq) {
+		killGroupSafe(pid, "SIGTERM");
+		killSafe(pid, "SIGTERM");
+	}
+	const termUntil = Date.now() + 2000;
+	while (Date.now() < termUntil && uniq.some(pidAlive)) await Bun.sleep(50);
+	for (const pid of uniq) {
+		if (!pidAlive(pid)) continue;
+		killGroupSafe(pid, "SIGKILL");
+		killSafe(pid, "SIGKILL");
+	}
+	const killUntil = Date.now() + 500;
+	while (Date.now() < killUntil && uniq.some(pidAlive)) await Bun.sleep(25);
+};
+
+const notifyBroken = (botDir: string, h: string, name: string, reason: string) => {
+	const marker = join(h, "notified");
+	if (pathExists(marker)) return;
+	const receiptPath = join(h, "receipt.json");
+	note(botDir, `broken\njob: ${name}\nreason: ${reason}\nreceipt: ${receiptPath}`, 1, true);
+	writeFileSync(marker, `${new Date().toISOString()}\n`);
+};
+
+const markReaped = (
+	botDir: string,
+	h: string,
+	name: string,
+	st: JobStatus,
+	state: JobState,
+	rc: string,
+	reason: string,
+) => {
+	const finished = new Date().toISOString();
+	const next: JobStatus = {
+		...st,
+		state,
+		rc,
+		finished_at: finished,
+		child_pid: "",
+		pid: "",
+	};
+	writeStatus(h, next);
+	writeFileSync(join(h, "rc"), rc);
+	const extra = `watchdog_reaped:${reason}`;
+	writeReceipt(h, next, undefined, [extra]);
+	if (next.swarm) emitSwarmWake(next.swarm, botDir);
+	notifyBroken(botDir, h, name, reason);
+	return {
+		bot: botDir.slice(join(STATE, "bots").length + 1),
+		job: name,
+		reason,
+		state,
+		rc,
+		receipt: join(h, "receipt.json"),
+	};
+};
+
 if (cmd === "start") {
 	if (existsSync(boardHaltPath)) {
-		fail("board-halt.json is active; refusing to start new helper (list/tail/kill/clean/prune/reap remain available)");
+		fail("board-halt.json is active; refusing to start new helper (list/tail/kill/clean/prune/reap/watchdog remain available)");
 	}
 	let name = "";
 	let cwdArg = "";
@@ -1493,6 +1612,100 @@ if (cmd === "start") {
 			report(h);
 		}
 	}
+} else if (cmd === "watchdog") {
+	let allBots = false;
+	let grace = 60;
+	let orphanGrace = 45;
+	let jsonOut = false;
+	for (let i = 0; i < cmdArgs.length; i++) {
+		const a = cmdArgs[i];
+		if (a === "--all-bots") allBots = true;
+		else if (a === "--json") jsonOut = true;
+		else if (a === "--grace" || a.startsWith("--grace=")) {
+			let v = "";
+			if (a === "--grace") {
+				if (i + 1 >= cmdArgs.length) fail("--grace requires a value");
+				v = cmdArgs[++i];
+			} else v = a.slice(8);
+			grace = parseIntClamped(v, "--grace", 0, 86400);
+		} else if (a === "--orphan-grace" || a.startsWith("--orphan-grace=")) {
+			let v = "";
+			if (a === "--orphan-grace") {
+				if (i + 1 >= cmdArgs.length) fail("--orphan-grace requires a value");
+				v = cmdArgs[++i];
+			} else v = a.slice(15);
+			orphanGrace = parseIntClamped(v, "--orphan-grace", 0, 86400);
+		} else fail(`unknown option "${a}"`);
+	}
+	const botsRoot = join(STATE, "bots");
+	const botDirs = allBots
+		? existsSync(botsRoot)
+			? readdirSync(botsRoot, { withFileTypes: true })
+					.filter(e => e.isDirectory())
+					.map(e => e.name)
+					.sort()
+					.map(n => join(botsRoot, n))
+					.filter(d => existsSync(join(d, "helper-jobs")))
+			: []
+		: [dir];
+	const results: Record<string, unknown>[] = [];
+	for (const botDir of botDirs) {
+		for (const name of jobsIn(botDir)) {
+			const h = join(botDir, "helper-jobs", name);
+			const st = readStatus(h);
+			if (!st) continue;
+			const hasRc = pathExists(join(h, "rc"));
+			if (isTerminal(st.state) && hasRc) continue;
+			const nowMs = Date.now();
+			const spec = readJson<JobSpec>(join(h, "job.json"));
+			const startedMs = Date.parse(st.started_at || "");
+			const wrapperPid = live(h);
+			const childPid = liveChild(h);
+			const maxTime = spec?.max_time || 900;
+			if (!isTerminal(st.state) && Number.isFinite(startedMs) && startedMs + (maxTime + grace) * 1000 < nowMs) {
+				await killPids([wrapperPid, childPid]);
+				results.push(markReaped(botDir, h, name, st, "timeout", "124", "deadline_exceeded"));
+				continue;
+			}
+			if (!wrapperPid && !hasRc) {
+				if (childPid > 0) await killPids([childPid]);
+				results.push(markReaped(botDir, h, name, st, "lost", "lost", "wrapper_dead"));
+				continue;
+			}
+			if (!isTerminal(st.state) && wrapperPid > 0) {
+				const ageMs = Number.isFinite(startedMs)
+					? nowMs - startedMs
+					: (() => {
+							try {
+								return nowMs - statSync(join(h, "status.json")).mtimeMs;
+							} catch {
+								return Number.POSITIVE_INFINITY;
+							}
+						})();
+				const outMtime = (() => {
+					try {
+						return statSync(join(h, "out")).mtimeMs;
+					} catch {
+						return 0;
+					}
+				})();
+				const idleMs = nowMs - outMtime;
+				const descendants = procDescendants(wrapperPid);
+				if (
+					ageMs >= orphanGrace * 1000 &&
+					childPid === 0 &&
+					descendants.length === 0 &&
+					idleMs >= orphanGrace * 1000
+				) {
+					await killPids([wrapperPid]);
+					results.push(markReaped(botDir, h, name, st, "lost", "lost", "orphan_wrapper"));
+				}
+			}
+		}
+	}
+	if (jsonOut) console.log(JSON.stringify(results, null, 2));
+	else if (!results.length) console.log("no helpers reaped");
+	else for (const r of results) console.log(`reaped ${r.bot}/${r.job}: ${r.reason} -> ${r.state} (rc ${r.rc})`);
 } else if (cmd === "list") {
 	let jsonMode = false;
 	for (const a of cmdArgs) {
