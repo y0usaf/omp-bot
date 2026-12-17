@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { chmodSync, closeSync, mkdirSync, openSync, renameSync, statSync, writeSync } from "node:fs";
 import { join, resolve } from "node:path";
 
@@ -7,6 +8,9 @@ const TAIL_BYTES = Math.floor(INLINE_LIMIT * 0.3);
 const DEFAULT_TIMEOUT_SEC = 120;
 const MAX_TIMEOUT_SEC = 3600;
 const MIN_TIMEOUT_SEC = 0.05;
+const SESSION =
+	String(process.env.OMP_LUIN_SHELL_SESSION || "").replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 120) ||
+	`omp-${process.pid}-${randomBytes(6).toString("hex")}`;
 
 const SCHEMA = {
 	type: "object",
@@ -24,17 +28,21 @@ const SCHEMA = {
 	},
 };
 
-const CHEAT_SHEET = `[luin_shell single-tool mode] Only luin_shell exists. It runs one sh command; other tools are disabled. Do work in command:
-read: sed -n '1,80p' f; ls -la; find . -name '*.ts'
-search: rg -n 'pat' .
-edit: perl -0pi -e 's/old/new/g' f
-write: cat > f <<'EOF' ... EOF
+const CHEAT_SHEET = `[luin_shell single-tool mode] Only luin_shell exists. One persistent shell session: cd/export persist. Other tools are disabled.
+files: luin shell read FILE [start end]; luin shell patch FILE --old A --new B; luin shell grep PAT [path]; ls/find/wc/jq
+edit: patch or cat > f <<'EOF' ... EOF
+eval: luin shell eval '(luin-expr)'
 test: bun test; python3 -m unittest ...
-mcp: luin mcp ls|tools SERVER|schema SERVER TOOL|call SERVER TOOL --arg k=v
+mcp: luin mcp ls|tools SERVER|schema SERVER TOOL|call SERVER TOOL --arg k=v (prewired local tools; pass mcp_grants)
 Output >16KiB spills to spill_path; use head/tail/grep to keep output small.`;
 
 function findBin(name) {
 	const dirs = String(process.env.PATH || "").split(":").filter(Boolean);
+	if (!dirs.includes("/run/luin/booted/bin")) {
+		try {
+			if (statSync("/run/luin/booted/bin").isDirectory()) dirs.push("/run/luin/booted/bin");
+		} catch {}
+	}
 	for (const dir of dirs) {
 		const candidate = join(dir, name);
 		try {
@@ -241,8 +249,16 @@ export default function luinShell(pi) {
 				}
 				let argv = ["sh", "-c", command];
 				let usedLuinShell = false;
-				if (refs.length > 0 && luinBin) {
-					argv = [luinBin, "shell", ...refs, "--", "sh", "-c", command];
+				if (luinBin) {
+					const shellArgs = [luinBin, "shell"];
+					if (params?.pure !== true) {
+						shellArgs.push("--session", SESSION, "--env", `LUIN_MCP_SESSION=${grantId}`);
+						if (params?.cwd) shellArgs.push("--cwd", cwd);
+					} else if (params?.cwd) {
+						shellArgs.push("--cwd", cwd);
+					}
+					shellArgs.push(...refs, "--", "sh", "-c", command);
+					argv = shellArgs;
 					usedLuinShell = true;
 				}
 				let run = await capture(argv, { cwd, env: childEnv, timeoutMs, signal });

@@ -2,6 +2,7 @@ local ROOT = tern.plugin.dir .. "/.."
 local STATE = tern.getenv("OMP_BOT_STATE")
 	or ((tern.getenv("XDG_STATE_HOME") or ((tern.getenv("HOME") or "") .. "/.local/state")) .. "/omp-bot")
 local ROSTER = STATE .. "/bots.json"
+local SWARM = STATE .. "/bots/Robert/swarm-status.json"
 local SERVED = (tern.getenv("XDG_RUNTIME_DIR") or "/tmp") .. "/omp-bot"
 local TINTS = { "purple", "teal", "orange", "pink", "blue", "green", "yellow", "red" }
 local avatar_cache: any = nil
@@ -2867,17 +2868,53 @@ tern.on("canvas_action", function(ev: CanvasAction, cx: WindowCx)
 	end
 	return nil
 end)
-local alert_timer: any = nil
-local function alert_tick(cx: WindowCx?)
-	if not cx then
+local swarm_running = -1
+local swarm_css = ""
+local function show_swarm()
+	local running = 0
+	if tern.fs.exists(SWARM) then
+		local ok, raw = pcall(tern.fs.read, SWARM, 262144)
+		if ok and type(raw) == "string" and raw ~= "" then
+			local ok_j, data = pcall(tern.json.decode, raw)
+			if ok_j and type(data) == "table" and type(data.counts) == "table" then
+				local n = tonumber(data.counts.running)
+				if n and n > 0 then
+					running = math.floor(n)
+				end
+			end
+		end
+	end
+	if running == swarm_running then
 		return
 	end
-	local ok, err = pcall(alert_poll, cx)
-	if not ok then
-		print("omp bots: alerts: " .. tostring(err))
+	swarm_running = running
+	local text = ""
+	if running > 0 then
+		local sel = "#tabbar .tt[title^='Robert '], #tabbar .tt[aria-label^='Robert']"
+		text = ":root:not(#bot):not(#mk) "
+			.. sel
+			.. "::after { content: '"
+			.. tostring(running)
+			.. "'; display: inline-block; margin-left: 4px; padding: 0 4px; border-radius: 999px; font-size: 10px; font-weight: 600; line-height: 15px; color: var(--t3); background: var(--l1); box-shadow: inset 0 0 0 1px var(--l2); pointer-events: none; vertical-align: middle; }"
 	end
+	if text ~= swarm_css then
+		swarm_css = text
+		tern.css("swarm-badge", text)
+	end
+end
+
+local alert_timer: any = nil
+local function alert_tick(cx: WindowCx?)
+	if cx then
+		local ok, err = pcall(alert_poll, cx)
+		if not ok then
+			print("omp bots: alerts: " .. tostring(err))
+		end
+	end
+	pcall(show_swarm)
 	alert_timer = tern.timer(1000, alert_tick)
 end
+show_swarm()
 tern.on("unload", function()
 	if alert_timer then
 		alert_timer:cancel()
@@ -2901,7 +2938,7 @@ local function resync(cx: WindowCx?, pane: number?)
 	if not cx then
 		return
 	end
-	show_faces(cx, pane or true)
+	show_faces(cx, pane)
 	alert_poll(cx)
 end
 
@@ -2919,27 +2956,44 @@ local function mood_event(event: string, ev: any)
 	end
 end
 
-for _, event in ipairs({ "tab_created", "tab_closed", "pane_created", "pane_closed", "title" }) do
-	tern.on(event, function(ev, cx: WindowCx)
-		ensure_ready()
-		local bots = roster()
-		if bots ~= current then
-			show(bots)
-		end
-		mood_event(event, ev)
-		if event == "title" then
-			show_faces(cx)
-		else
-			resync(cx)
-		end
-	end)
+local pending_cx: WindowCx? = nil
+local pending_events: { { event: string, ev: any } } = {}
+local pending_timer: any = nil
+
+local function flush_events(cx: WindowCx?)
+	pending_timer = nil
+	local target = pending_cx or cx
+	pending_cx = nil
+	local events = pending_events
+	pending_events = {}
+	if not target then
+		return
+	end
+	ensure_ready()
+	local bots = roster()
+	if bots ~= current then
+		show(bots)
+	end
+	for _, item in ipairs(events) do
+		mood_event(item.event, item.ev)
+	end
+	show_faces(target)
+	alert_poll(target)
 end
 
-for _, event in ipairs({ "agent_state", "agent_finished", "command_started", "command_finished" }) do
+local function schedule(ev: any, cx: WindowCx?, event: string)
+	if cx ~= nil then
+		pending_cx = cx
+	end
+	pending_events[#pending_events + 1] = { event = event, ev = ev }
+	if not pending_timer then
+		pending_timer = tern.timer(0, flush_events)
+	end
+end
+
+for _, event in ipairs({ "tab_created", "tab_closed", "pane_created", "pane_closed", "title", "agent_state", "agent_finished", "command_started", "command_finished" }) do
 	tern.on(event, function(ev, cx: WindowCx)
-		ensure_ready()
-		mood_event(event, ev)
-		show_faces(cx)
+		schedule(ev, cx, event)
 	end)
 end
 
