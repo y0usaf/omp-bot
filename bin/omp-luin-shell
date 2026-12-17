@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+root=$(cd -P "$(dirname "$0")/.." && pwd)
+ext=${OMP_LUIN_SHELL_EXTENSION:-$root/omp/luin-shell.ts}
+omp=${OMP_BIN:-omp}
+extdir=${OMP_EXT_DIR:-${PI_CODING_AGENT_DIR:-$HOME/.omp/agent}/ext}
+for f in crest-reroute.ts crest-auth.ts; do
+	[ ! -f "$extdir/$f" ] || set -- -e "$extdir/$f" "$@"
+done
+if [ -f "$ext" ]; then
+	set -- -e "$ext" "$@"
+fi
+set -- --tools "" --no-extensions --no-lsp "$@"
+exec "$omp" "$@"
