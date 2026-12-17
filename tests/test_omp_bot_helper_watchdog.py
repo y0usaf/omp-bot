@@ -209,6 +209,61 @@ class HelperWatchdogTest(unittest.TestCase):
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertEqual(len(self.wake_texts()), 1)
 
+    def test_daemon_spawns_helper_cleanly_over_unix_socket(self):
+        sock = os.path.join(self.root, "helperd.sock")
+        fake_omp = os.path.join(self.root, "fake-omp")
+        with open(fake_omp, "w", encoding="utf-8") as fh:
+            fh.write(
+                "#!/bin/sh\n"
+                "echo '{\"type\":\"session\"}'\n"
+                "echo '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"stop\",\"content\":[{\"type\":\"text\",\"text\":\"daemon-ok\"}]}}'\n"
+                "echo '{\"type\":\"agent_end\",\"messages\":[{\"role\":\"assistant\",\"stopReason\":\"stop\",\"content\":[{\"type\":\"text\",\"text\":\"daemon-ok\"}]}]}'\n"
+            )
+        os.chmod(fake_omp, 0o755)
+        env = dict(self.env)
+        env["OMP_HELPER_BIN"] = fake_omp
+        env["OMP_HELPERD_SOCK"] = sock
+        daemon = subprocess.Popen(
+            [BUN, HELPER, "daemon", "--sock", sock, "--watchdog-sec", "0"],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        def stop_daemon():
+            if daemon.poll() is None:
+                daemon.terminate()
+                try:
+                    daemon.wait(timeout=3)
+                except Exception:
+                    daemon.kill()
+        self.addCleanup(stop_daemon)
+        deadline = time.time() + 10
+        while time.time() < deadline and not os.path.exists(sock):
+            time.sleep(0.05)
+        self.assertTrue(os.path.exists(sock))
+        start_res = subprocess.run(
+            [BUN, HELPER, "--bot", "Test", "start", "--cwd", os.path.join(self.root, "work"), "djob", "say hi"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(start_res.returncode, 0, start_res.stderr)
+        job_dir = os.path.join(self.bot_dir, "helper-jobs", "djob")
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            rc_path = os.path.join(job_dir, "rc")
+            if os.path.exists(rc_path) and open(rc_path, encoding="utf-8").read().strip() == "0":
+                break
+            time.sleep(0.1)
+        with open(os.path.join(job_dir, "rc"), encoding="utf-8") as fh:
+            self.assertEqual(fh.read().strip(), "0")
+        with open(os.path.join(job_dir, "out"), encoding="utf-8") as fh:
+            self.assertIn("daemon-ok", fh.read())
+        with open(os.path.join(job_dir, "log"), encoding="utf-8") as fh:
+            self.assertNotIn("ENOSYS", fh.read())
+
 
 if __name__ == "__main__":
     unittest.main()

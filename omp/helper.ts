@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import {
 	accessSync,
 	appendFileSync,
+	chmodSync,
 	closeSync,
 	existsSync,
 	lstatSync,
@@ -18,8 +19,9 @@ import {
 	writeFileSync,
 	writeSync,
 } from "node:fs";
+import { createConnection, createServer } from "node:net";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { note } from "./wake-note.ts";
 import { STATE as RAW_STATE } from "./paths.ts";
 
@@ -120,7 +122,7 @@ const fail = (text: string): never => {
 };
 
 const usage =
-	"usage: omp-bot-helper [--bot NAME] start [FLAGS] NAME [TASK] | list [--json] | tail NAME | kill NAME | clean (NAME|--swarm ID) [--force] | prune | reap | watchdog [--all-bots] [--grace SEC] [--orphan-grace SEC] [--json]";
+	"usage: omp-bot-helper [--bot NAME] start [FLAGS] NAME [TASK] | list [--json] | tail NAME | kill NAME | clean (NAME|--swarm ID) [--force] | prune | reap | watchdog [--all-bots] [--grace SEC] [--orphan-grace SEC] [--json] | daemon [--sock PATH] [--watchdog-sec SEC]";
 
 const rawArgs = process.argv.slice(2);
 let cliBot = "";
@@ -139,8 +141,8 @@ for (let i = 0; i < rawArgs.length; i++) {
 	restArgs.push(a);
 }
 
-const watchdogAll = restArgs[0] === "watchdog" && restArgs.includes("--all-bots");
-const bot = cliBot || process.env.OMP_BOT_NAME || (watchdogAll ? "" : fail("only a bot can run helpers (OMP_BOT_NAME is unset and --bot not provided)"));
+const daemonOrAll = restArgs[0] === "daemon" || (restArgs[0] === "watchdog" && restArgs.includes("--all-bots"));
+const bot = cliBot || process.env.OMP_BOT_NAME || (daemonOrAll ? "" : fail("only a bot can run helpers (OMP_BOT_NAME is unset and --bot not provided)"));
 if (bot && (!/^[A-Za-z0-9._-]+$/.test(bot) || bot.startsWith("."))) fail(`bad bot name "${bot}"`);
 
 const STATE = resolve(RAW_STATE);
@@ -235,6 +237,80 @@ const acquireLock = (lockPath: string): boolean => {
 		}
 	}
 	return false;
+};
+const defaultState = resolve(join(process.env.XDG_STATE_HOME || join(homedir(), ".local/state"), "omp-bot"));
+const daemonSockPath = () => {
+	if (process.env.OMP_HELPERD_SOCK) return process.env.OMP_HELPERD_SOCK;
+	if (STATE !== defaultState) return "";
+	return join(process.env.XDG_RUNTIME_DIR || "/tmp", "omp-bot", "helperd.sock");
+};
+const spawnViaDaemon = (
+	sockPath: string,
+	req: { bot: string; name: string; run_id: string; cwd: string; env: Record<string, string | undefined> },
+): Promise<number> =>
+	new Promise(resolvePid => {
+		if (!sockPath || !existsSync(sockPath)) {
+			resolvePid(0);
+			return;
+		}
+		let done = false;
+		const finish = (pid: number) => {
+			if (done) return;
+			done = true;
+			resolvePid(pid);
+		};
+		const sock = createConnection(sockPath);
+		const timer = setTimeout(() => {
+			try {
+				sock.destroy();
+			} catch {}
+			finish(0);
+		}, 5000);
+		let buf = "";
+		sock.on("connect", () => {
+			sock.write(`${JSON.stringify(req)}\n`);
+		});
+		sock.on("data", chunk => {
+			buf += chunk.toString("utf8");
+			const nl = buf.indexOf("\n");
+			if (nl >= 0) {
+				clearTimeout(timer);
+				try {
+					const parsed = JSON.parse(buf.slice(0, nl)) as { ok?: boolean; pid?: number };
+					sock.end();
+					finish(parsed.ok && typeof parsed.pid === "number" && parsed.pid > 0 ? parsed.pid : 0);
+				} catch {
+					sock.destroy();
+					finish(0);
+				}
+			}
+		});
+		sock.on("error", () => {
+			clearTimeout(timer);
+			finish(0);
+		});
+		sock.on("close", () => {
+			clearTimeout(timer);
+			finish(0);
+		});
+	});
+const spawnRunnerLocal = (botName: string, jobName: string, jobRunId: string, jobCwd: string, jobEnv: Record<string, string | undefined>) => {
+	const jobDir = join(STATE, "bots", botName, "helper-jobs", jobName);
+	const logFd = openSync(join(jobDir, "log"), "a");
+	const idle = [
+		["nice", "-n", "19"],
+		["ionice", "-c", "3"],
+	].flatMap(([bin, ...args]) => (whichBin(bin) ? [bin, ...args] : []));
+	const argv = [...idle, process.execPath, resolve(process.argv[1]), "--bot", botName, "_run", jobName, jobRunId];
+	const child = spawn(argv[0], argv.slice(1), {
+		cwd: jobCwd,
+		env: { ...jobEnv, OMP_BOT_STATE: STATE },
+		detached: true,
+		stdio: ["ignore", logFd, logFd],
+	});
+	closeSync(logFd);
+	child.unref();
+	return child.pid ?? 0;
 };
 const releaseLock = (lockPath: string) => {
 	try {
@@ -976,27 +1052,18 @@ if (cmd === "start") {
 	};
 	writeStatus(h, initialStatus);
 
-	const logFd = openSync(join(h, "log"), "a");
-	const idle = [
-		["nice", "-n", "19"],
-		["ionice", "-c", "3"],
-	].flatMap(([bin, ...args]) => (whichBin(bin) ? [bin, ...args] : []));
-	const argv = [...idle, process.execPath, resolve(process.argv[1]), "--bot", bot, "_run", name, runId];
-	const child = spawn(argv[0], argv.slice(1), {
-		cwd,
-		env: { ...process.env, OMP_BOT_STATE: STATE },
-		detached: true,
-		stdio: ["ignore", logFd, logFd],
-	});
-	closeSync(logFd);
-	const childIdent = child.pid ? identity(child.pid) : "";
+	const envToPass: Record<string, string | undefined> = { ...process.env, OMP_BOT_STATE: STATE };
+	let launchedPid = await spawnViaDaemon(daemonSockPath(), { bot, name, run_id: runId, cwd, env: envToPass });
+	if (launchedPid <= 0) {
+		launchedPid = spawnRunnerLocal(bot, name, runId, cwd, envToPass);
+	}
+	const childIdent = launchedPid > 0 ? identity(launchedPid) : "";
 	writeAtomic(join(h, "pid"), childIdent);
 	if (childIdent) {
 		writeAtomic(lockPath, `${childIdent}\n`);
 		lockHandedOff = true;
 	}
-	child.unref();
-	console.log(`Started ${name} (pid ${child.pid}). Its result arrives as a note to yourself; end this turn instead of waiting.`);
+	console.log(`Started ${name} (pid ${launchedPid}). Its result arrives as a note to yourself; end this turn instead of waiting.`);
 } else if (cmd === "_run") {
 	const [name, runId] = cmdArgs;
 	if (!name || !runId) process.exit(1);
@@ -2073,4 +2140,95 @@ if (cmd === "start") {
 		pruned += 1;
 	}
 	console.log(`Done: ${pruned} pruned, ${skipped} skipped.`);
+} else if (cmd === "daemon") {
+	let sockPath = process.env.OMP_HELPERD_SOCK || join(process.env.XDG_RUNTIME_DIR || "/tmp", "omp-bot", "helperd.sock");
+	let watchdogSec = 30;
+	for (let i = 0; i < cmdArgs.length; i++) {
+		const a = cmdArgs[i];
+		if (a === "--sock") {
+			if (i + 1 >= cmdArgs.length) fail("--sock requires a value");
+			sockPath = cmdArgs[++i];
+		} else if (a.startsWith("--sock=")) sockPath = a.slice(7);
+		else if (a === "--watchdog-sec") {
+			if (i + 1 >= cmdArgs.length) fail("--watchdog-sec requires a value");
+			watchdogSec = parseIntClamped(cmdArgs[++i], "--watchdog-sec", 0, 3600);
+		} else if (a.startsWith("--watchdog-sec=")) watchdogSec = parseIntClamped(a.slice(15), "--watchdog-sec", 0, 3600);
+		else fail(`unknown option "${a}"`);
+	}
+	mkdirSync(dirname(sockPath), { recursive: true, mode: 0o700 });
+	try {
+		rmSync(sockPath, { force: true });
+	} catch {}
+	const srv = createServer(conn => {
+		let buf = "";
+		conn.on("data", chunk => {
+			buf += chunk.toString("utf8");
+			const nl = buf.indexOf("\n");
+			if (nl < 0) return;
+			try {
+				const req = JSON.parse(buf.slice(0, nl)) as {
+					bot?: string;
+					name?: string;
+					run_id?: string;
+					cwd?: string;
+					env?: Record<string, string | undefined>;
+				};
+				const rb = String(req.bot || "");
+				const rn = String(req.name || "");
+				const rid = String(req.run_id || "");
+				const rcwd = String(req.cwd || "");
+				if (!/^[A-Za-z0-9._-]+$/.test(rb) || rb.startsWith(".") || !/^[A-Za-z0-9._-]+$/.test(rn) || rn.startsWith(".") || !rid) {
+					conn.end(`${JSON.stringify({ ok: false, error: "bad request" })}\n`);
+					return;
+				}
+				const jobDir = join(STATE, "bots", rb, "helper-jobs", rn);
+				const spec = readJson<JobSpec>(join(jobDir, "job.json"));
+				if (!spec || spec.run_id !== rid) {
+					conn.end(`${JSON.stringify({ ok: false, error: "run_id mismatch" })}\n`);
+					return;
+				}
+				const pid = spawnRunnerLocal(rb, rn, rid, rcwd || spec.cwd, req.env || process.env);
+				conn.end(`${JSON.stringify({ ok: pid > 0, pid })}\n`);
+			} catch (err) {
+				conn.end(`${JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) })}\n`);
+			}
+		});
+	});
+	const shutdown = () => {
+		try {
+			srv.close();
+		} catch {}
+		try {
+			rmSync(sockPath, { force: true });
+		} catch {}
+		process.exit(0);
+	};
+	process.on("SIGTERM", shutdown);
+	process.on("SIGINT", shutdown);
+	await new Promise<void>((res, rej) => {
+		srv.once("error", rej);
+		srv.listen(sockPath, () => {
+			try {
+				chmodSync(sockPath, 0o600);
+			} catch {}
+			console.log(`omp-bot-helper daemon listening on ${sockPath} (watchdog=${watchdogSec}s)`);
+			res();
+		});
+	});
+	if (watchdogSec > 0) {
+		const runSweep = () => {
+			try {
+				const r = spawnSync(process.execPath, [resolve(process.argv[1]), "watchdog", "--all-bots"], {
+					env: { ...process.env, OMP_BOT_STATE: STATE },
+					encoding: "utf8",
+					timeout: 30000,
+				});
+				const out = (r.stdout || "").trim();
+				if (out && out !== "no helpers reaped") console.log(out);
+			} catch {}
+		};
+		runSweep();
+		setInterval(runSweep, watchdogSec * 1000);
+	}
+	await new Promise(() => {});
 } else fail(usage);
