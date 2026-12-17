@@ -1,0 +1,377 @@
+import json
+import os
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+import unittest
+
+import live_guard
+from test_omp_board import Harness
+
+HELPER = os.path.join(live_guard.ROOT, "bin", "omp-bot-helper")
+NODE = shutil.which("node")
+
+
+def pid_alive(pid):
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as fh:
+            stat = fh.read().strip()
+    except OSError:
+        return False
+    idx = stat.rfind(")")
+    state = stat[idx + 2:].split(" ")[0]
+    return state not in ("Z", "X")
+
+
+@unittest.skipUnless(NODE, "needs node")
+class EvolveRankTests(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="omp-helper-evolve-")
+        self.addCleanup(shutil.rmtree, self.root, True)
+        for sub in ("state", "home", "work", "bin", "runtime"):
+            os.makedirs(os.path.join(self.root, sub))
+        self.bot_dir = os.path.join(self.root, "state", "bots", "Test")
+        self.jobs_dir = os.path.join(self.bot_dir, "helper-jobs")
+        self.work = os.path.join(self.root, "work")
+        self.env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": os.path.join(self.root, "home"),
+            "OMP_BOT_STATE": os.path.join(self.root, "state"),
+            "XDG_RUNTIME_DIR": os.path.join(self.root, "runtime"),
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "TEST_HELPER": HELPER,
+            "TEST_NODE": NODE,
+            "TEST_WORK": self.work,
+        }
+        self.fake = os.path.join(self.root, "bin", "omp")
+        self.addCleanup(self._kill_all)
+
+    def _kill_all(self):
+        for n in os.listdir(self.jobs_dir) if os.path.isdir(self.jobs_dir) else []:
+            h = os.path.join(self.jobs_dir, n)
+            for fn in ("pid", "status.json"):
+                try:
+                    p = os.path.join(h, fn)
+                    if fn == "pid":
+                        pid = int(open(p, encoding="utf-8").read().strip().split(" ")[0])
+                    else:
+                        cp = str(json.load(open(p, encoding="utf-8")).get("child_pid", "")).strip().split(" ")
+                        pid = int(cp[0]) if cp and cp[0].isdigit() else 0
+                    if pid > 0 and pid_alive(pid):
+                        os.kill(pid, signal.SIGKILL)
+                except Exception:
+                    pass
+
+    def write_omp(self, script):
+        with open(self.fake, "w", encoding="utf-8") as fh:
+            fh.write(script)
+        os.chmod(self.fake, 0o755)
+        self.env["OMP_HELPER_BIN"] = self.fake
+
+    def repo(self):
+        repo = os.path.join(self.root, "repo")
+        os.makedirs(repo)
+        subprocess.run(["git", "-C", repo, "init", "-b", "main"], env=self.env, check=True, capture_output=True)
+        with open(os.path.join(repo, "a.txt"), "w", encoding="utf-8") as fh:
+            fh.write("base\n")
+        subprocess.run(["git", "-C", repo, "add", "a.txt"], env=self.env, check=True, capture_output=True)
+        subprocess.run(["git", "-C", repo, "commit", "-m", "init"], env=self.env, check=True, capture_output=True)
+        return repo
+
+    def run_helper(self, args, env=None, cwd=None, timeout=60, check=False):
+        e = dict(self.env)
+        if env:
+            e.update(env)
+        return subprocess.run([NODE, HELPER, "--bot", "Test", *args], env=e, cwd=cwd or self.work, capture_output=True, text=True, timeout=timeout, check=check)
+
+    def wait_terminal(self, name, timeout=30):
+        h = os.path.join(self.jobs_dir, name)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                st = json.load(open(os.path.join(h, "status.json"), encoding="utf-8"))
+                if st.get("state") not in ("starting", "running") and os.path.exists(os.path.join(h, "receipt.json")):
+                    return st
+            except Exception:
+                pass
+            time.sleep(0.05)
+        self.fail(f"{name} never reached terminal state")
+
+    def read_receipt(self, name):
+        return json.load(open(os.path.join(self.jobs_dir, name, "receipt.json"), encoding="utf-8"))
+
+    def test_score_cmd_valid_min_and_max_ranking(self):
+        repo = self.repo()
+        self.write_omp("""#!/bin/sh
+prompt=""
+for last in "$@"; do prompt="$last"; done
+case "$prompt" in
+  *score-high*) echo high > a.txt; git add a.txt; git commit -q -m high ;;
+  *score-mid*) echo mid > a.txt; git add a.txt; git commit -q -m mid ;;
+  *score-low*) echo low > a.txt; git add a.txt; git commit -q -m low ;;
+  *max-low*) echo maxlow > a.txt; git add a.txt; git commit -q -m maxlow ;;
+  *max-high*) echo maxhigh > a.txt; git add a.txt; git commit -q -m maxhigh ;;
+esac
+printf '%s\n' '{"type":"agent_end","messages":[]}'
+""")
+        self.run_helper(["start", "--worktree", repo, "--swarm", "swmin", "--swarm-size", "3", "--gate", "test -f a.txt", "--score-cmd", "echo 'score=0.9'", "--timeout", "30", "s-high", "score-high"], check=True)
+        self.wait_terminal("s-high")
+        self.run_helper(["start", "--worktree", repo, "--swarm", "swmin", "--swarm-size", "3", "--gate", "test -f a.txt", "--score-cmd", "printf 'loss 3.5\\nfinal 0.5\\n'", "--timeout", "30", "s-mid", "score-mid"], check=True)
+        self.wait_terminal("s-mid")
+        self.run_helper(["start", "--worktree", repo, "--swarm", "swmin", "--swarm-size", "3", "--gate", "test -f a.txt", "--score-cmd", "echo 'score=0.1'", "--timeout", "30", "s-low", "score-low"], check=True)
+        self.wait_terminal("s-low")
+        r_high = self.read_receipt("s-high")
+        r_mid = self.read_receipt("s-mid")
+        r_low = self.read_receipt("s-low")
+        self.assertEqual(r_high["score"], 0.9)
+        self.assertEqual(r_mid["score"], 0.5)
+        self.assertEqual(r_low["score"], 0.1)
+        self.assertEqual(r_high["score_dir"], "min")
+        self.assertTrue(r_high["promotable"])
+        self.assertTrue(r_mid["promotable"])
+        self.assertTrue(r_low["promotable"])
+        self.assertEqual(r_high["block_reasons"], [])
+
+        res = self.run_helper(["rank", "swmin", "--top", "2", "--json"], timeout=30, check=True)
+        data = json.loads(res.stdout)
+        self.assertEqual(data["score_dir"], "min")
+        self.assertEqual([x["name"] for x in data["leaderboard"]], ["s-low", "s-mid", "s-high"])
+        self.assertEqual([x["score"] for x in data["leaderboard"]], [0.1, 0.5, 0.9])
+        self.assertEqual([x["name"] for x in data["winners"]], ["s-low", "s-mid"])
+        self.assertEqual(data["winners"][0]["head_sha"], r_low["head_sha"])
+        self.assertTrue(data["winners"][0]["head_sha"])
+        text = self.run_helper(["rank", "swmin", "--top", "1"], timeout=30, check=True)
+        self.assertEqual(text.returncode, 0)
+        self.assertIn("leaderboard", text.stdout)
+        self.assertIn("s-low", text.stdout)
+        self.assertIn("score=0.1", text.stdout)
+        self.assertIn("Top 1 winning commit(s):", text.stdout)
+
+        self.run_helper(["start", "--worktree", repo, "--swarm", "swmax", "--swarm-size", "2", "--gate", "test -f a.txt", "--score-cmd", "echo 'score=0.25'", "--score-dir", "max", "--timeout", "30", "m-low", "max-low"], check=True)
+        self.wait_terminal("m-low")
+        self.run_helper(["start", "--worktree", repo, "--swarm", "swmax", "--swarm-size", "2", "--gate", "test -f a.txt", "--score-cmd", "echo 'score=0.95'", "--score-dir", "max", "--timeout", "30", "m-high", "max-high"], check=True)
+        self.wait_terminal("m-high")
+        r_mhigh = self.read_receipt("m-high")
+        self.assertEqual(r_mhigh["score"], 0.95)
+        self.assertEqual(r_mhigh["score_dir"], "max")
+        res_max = self.run_helper(["rank", "swmax", "--top", "1", "--json"], timeout=30, check=True)
+        dmax = json.loads(res_max.stdout)
+        self.assertEqual(dmax["score_dir"], "max")
+        self.assertEqual([x["name"] for x in dmax["leaderboard"]], ["m-high", "m-low"])
+        self.assertEqual([x["name"] for x in dmax["winners"]], ["m-high"])
+        self.assertEqual(dmax["winners"][0]["score"], 0.95)
+
+    def test_score_fail_closed_and_rank_filtering(self):
+        repo = self.repo()
+        marker = os.path.join(self.root, "score-ran")
+        self.env["SCORE_RAN"] = marker
+        self.write_omp("""#!/bin/sh
+prompt=""
+for last in "$@"; do prompt="$last"; done
+case "$prompt" in
+  *gate-bad*) echo bad > a.txt ;;
+  *score-bad*|*score-good*) echo good > a.txt; git add a.txt; git commit -q -m good ;;
+esac
+printf '%s\n' '{"type":"agent_end","messages":[]}'
+""")
+        self.run_helper(["start", "--worktree", repo, "--swarm", "banswarm", "--swarm-size", "3", "--gate", "grep -q good a.txt", "--score-cmd", "touch \"$SCORE_RAN\"; echo 'score=0.0'", "--timeout", "30", "b-gate", "gate-bad"], check=True)
+        self.wait_terminal("b-gate")
+        rb1 = self.read_receipt("b-gate")
+        self.assertEqual(rb1["state"], "check_failed")
+        self.assertIsNone(rb1["score"])
+        self.assertFalse(rb1["promotable"])
+        self.assertIn("gate_failed", rb1["block_reasons"])
+        self.assertIn("score_invalid", rb1["block_reasons"])
+        self.assertFalse(os.path.exists(marker))
+
+        self.run_helper(["start", "--worktree", repo, "--swarm", "banswarm", "--swarm-size", "3", "--gate", "test -f a.txt", "--score-cmd", "echo 'score=nan-ish'", "--timeout", "30", "b-invalid", "score-bad"], check=True)
+        self.wait_terminal("b-invalid")
+        rb2 = self.read_receipt("b-invalid")
+        self.assertEqual(rb2["state"], "done")
+        self.assertIsNone(rb2["score"])
+        self.assertFalse(rb2["promotable"])
+        self.assertEqual(rb2["block_reasons"], ["score_invalid"])
+        self.assertTrue(rb2["commit"])
+
+        self.run_helper(["start", "--worktree", repo, "--swarm", "banswarm", "--swarm-size", "3", "--gate", "test -f a.txt", "--score-cmd", "echo 'result 0.75'", "--timeout", "30", "b-good", "score-good"], check=True)
+        self.wait_terminal("b-good")
+        rb3 = self.read_receipt("b-good")
+        self.assertEqual(rb3["score"], 0.75)
+        self.assertTrue(rb3["promotable"])
+        self.assertEqual(rb3["block_reasons"], [])
+
+        ranked = self.run_helper(["rank", "banswarm", "--json"], timeout=30, check=True)
+        data = json.loads(ranked.stdout)
+        self.assertEqual(data["total"], 3)
+        self.assertEqual(data["promotable"], 1)
+        self.assertEqual(data["filtered_out"], 2)
+        self.assertEqual([x["name"] for x in data["leaderboard"]], ["b-good"])
+        self.assertEqual(data["leaderboard"][0]["score"], 0.75)
+
+        bad_dir = self.run_helper(["start", "--read-only", "--cwd", self.work, "--score-dir", "max", "--timeout", "30", "bad-dir", "plain"])
+        self.assertEqual(bad_dir.returncode, 2)
+        self.assertIn("--score-dir requires --score-cmd", bad_dir.stderr)
+        bad_dir_val = self.run_helper(["start", "--read-only", "--cwd", self.work, "--score-cmd", "echo 1", "--score-dir", "median", "--timeout", "30", "bad-dir2", "plain"])
+        self.assertEqual(bad_dir_val.returncode, 2)
+        self.assertIn("--score-dir must be min or max", bad_dir_val.stderr)
+
+
+@unittest.skipUnless(NODE, "needs node")
+class SelfGovTests(unittest.TestCase):
+    def setUp(self):
+        self._saved_bot_state = os.environ.pop("OMP_BOT_STATE", None)
+        self.addCleanup(self._restore_bot_state)
+        self.h = Harness()
+        self.addCleanup(self.h.close)
+        self.root = tempfile.mkdtemp(prefix="omp-selfgov-")
+        self.addCleanup(shutil.rmtree, self.root, True)
+        for sub in ("state", "home", "work", "bin", "runtime"):
+            os.makedirs(os.path.join(self.root, sub))
+        self.work = os.path.join(self.root, "work")
+        self.fake = os.path.join(self.root, "bin", "omp")
+        self.task_log = os.path.join(self.root, "tasks.log")
+        self.env = dict(self.h.env())
+        self.env.update({
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": os.path.join(self.root, "home"),
+            "XDG_RUNTIME_DIR": os.path.join(self.root, "runtime"),
+            "OMP_BOT_STATE": os.path.join(self.root, "state"),
+            "OMP_BOARD_SOCK": self.h.sock,
+            "OMP_HELPER_BIN": self.fake,
+            "TASK_LOG": self.task_log,
+            "TEST_NODE": NODE,
+            "TEST_HELPER": HELPER,
+            "TEST_WORK": self.work,
+        })
+        self.write_omp("""#!/bin/sh
+prompt=""
+for last in "$@"; do prompt="$last"; done
+printf '%s\n' "$prompt" >> "$TASK_LOG"
+sleep 0.2
+printf '%s\n' '{"type":"agent_end","messages":[]}'
+""")
+        self.addCleanup(self._kill_all)
+
+    def _restore_bot_state(self):
+        if self._saved_bot_state is not None:
+            os.environ["OMP_BOT_STATE"] = self._saved_bot_state
+
+    def _kill_all(self):
+        jobs = os.path.join(self.root, "state", "bots")
+        if not os.path.isdir(jobs):
+            return
+        for bot in os.listdir(jobs):
+            jd = os.path.join(jobs, bot, "helper-jobs")
+            if not os.path.isdir(jd):
+                continue
+            for n in os.listdir(jd):
+                h = os.path.join(jd, n)
+                for fn in ("pid", "status.json"):
+                    try:
+                        p = os.path.join(h, fn)
+                        if fn == "pid":
+                            pid = int(open(p, encoding="utf-8").read().strip().split(" ")[0])
+                        else:
+                            cp = str(json.load(open(p, encoding="utf-8")).get("child_pid", "")).strip().split(" ")
+                            pid = int(cp[0]) if cp and cp[0].isdigit() else 0
+                        if pid > 0 and pid_alive(pid):
+                            os.kill(pid, signal.SIGKILL)
+                    except Exception:
+                        pass
+
+    def write_omp(self, script):
+        with open(self.fake, "w", encoding="utf-8") as fh:
+            fh.write(script)
+        os.chmod(self.fake, 0o755)
+
+    def worker_env(self, bot):
+        e = dict(self.env)
+        e["OMP_BOARD_TOKEN"] = self.h.tokens[bot]
+        return e
+
+    def selfgov(self, bot, args, timeout=90):
+        return subprocess.Popen(
+            [NODE, HELPER, "--bot", bot, "selfgov", *args],
+            env=self.worker_env(bot),
+            cwd=self.work,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    def test_stigmergic_two_workers_claim_each_task_once(self):
+        topic = "t/evolve"
+        task_posts = []
+        for body in ("task-one", "task-two", "task-three"):
+            res = self.h.post("Alpha", topic=topic, body=body, root=True)
+            self.assertTrue(res["ok"], res)
+            task_posts.append(res["id"])
+        common = ["--topic", topic, "--domain", "personal", "--max-tasks", "5", "--read-only", "--cwd", self.work, "--timeout", "30"]
+        p1 = self.selfgov("Bravo", common)
+        p2 = self.selfgov("Charlie", common)
+        out1, err1 = p1.communicate(timeout=90)
+        out2, err2 = p2.communicate(timeout=90)
+        self.assertEqual(p1.returncode, 0, err1)
+        self.assertEqual(p2.returncode, 0, err2)
+        self.assertIn("selfgov: completed", out1)
+        self.assertIn("selfgov: completed", out2)
+        ran = [line.strip() for line in open(self.task_log, encoding="utf-8") if line.strip()]
+        self.assertEqual(sorted(ran), ["task-one", "task-three", "task-two"])
+        self.assertEqual(len(ran), 3)
+        posts = self.h.read("Bravo", topic=topic)["posts"]
+        tasks = [p for p in posts if not p["body"].startswith("[selfgov]")]
+        results = [p for p in posts if p["body"].startswith("[selfgov]")]
+        self.assertEqual(len(tasks), 3)
+        self.assertEqual(len(results), 3)
+        self.assertEqual({p["reply_to"] for p in results}, set(task_posts))
+        claims = self.h.read("Bravo", claims=True, topic=topic)["claims"]
+        self.assertEqual(len(claims), 3)
+        self.assertTrue(all(int(c["done"]) == 1 for c in claims))
+        self.assertEqual({c["unit"].split(":", 1)[1] for c in claims}, set(task_posts))
+        again = subprocess.run(
+            [NODE, HELPER, "--bot", "Bravo", "selfgov", *common],
+            env=self.worker_env("Bravo"), cwd=self.work, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn("completed 0 task(s)", again.stdout)
+        self.assertEqual(len([line for line in open(self.task_log, encoding="utf-8") if line.strip()]), 3)
+
+    def test_selfgov_domain_isolation_fail_closed(self):
+        cases = [
+            ("work", "dispatch/work", "Bravo"),
+            ("work", "dispatch", "Bravo"),
+            ("work", "bot/Robert", "Bravo"),
+            ("personal", "bot/CU-Bot", "Charlie"),
+        ]
+        for domain, topic, bot in cases:
+            res = subprocess.run(
+                [NODE, HELPER, "--bot", bot, "selfgov", "--topic", topic, "--domain", domain, "--max-tasks", "1", "--read-only", "--cwd", self.work],
+                env=self.worker_env(bot), cwd=self.work, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+            self.assertIn("may not claim tasks on topic", res.stderr)
+        bad_domain = subprocess.run(
+            [NODE, HELPER, "--bot", "Bravo", "selfgov", "--topic", "t/evolve", "--domain", "both", "--max-tasks", "1"],
+            env=self.worker_env("Bravo"), cwd=self.work, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(bad_domain.returncode, 2)
+        self.assertIn("--domain must be personal or work", bad_domain.stderr)
+        claims = self.h.read("Bravo", claims=True, topic="dispatch/work")["claims"]
+        self.assertEqual(claims, [])
+        claims2 = self.h.read("Bravo", claims=True, topic="bot/CU-Bot")["claims"]
+        self.assertEqual(claims2, [])
+        jobs_root = os.path.join(self.root, "state", "bots")
+        for bot in ("Bravo", "Charlie"):
+            jd = os.path.join(jobs_root, bot, "helper-jobs")
+            self.assertFalse(os.path.isdir(jd) and os.listdir(jd))
+
+
+if __name__ == "__main__":
+    unittest.main()

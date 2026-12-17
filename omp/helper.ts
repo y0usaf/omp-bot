@@ -82,6 +82,9 @@ interface WorkerReceipt {
 	salvage_stat?: string;
 	salvage_files?: string[];
 	spin?: SpinInfo;
+	score?: number | null;
+	score_dir?: "min" | "max";
+	score_cmd?: string;
 	commit?: boolean;
 	usage: UsageSummary;
 	out: string;
@@ -111,6 +114,8 @@ interface JobSpec extends JobBase {
 	stall_timeout?: number;
 	spin_limit?: number;
 	max_diff_lines?: number;
+	score_cmd?: string;
+	score_dir?: "min" | "max";
 	resume_from?: string;
 }
 
@@ -137,7 +142,7 @@ const fail = (text: string): never => {
 };
 
 const usage =
-	"usage: omp-bot-helper [--bot NAME] start [FLAGS] NAME [TASK] | list [--json] | tail NAME | kill NAME | clean (NAME|--swarm ID) [--force] | prune | reap | watchdog [--all-bots] [--grace SEC] [--orphan-grace SEC] [--json] | daemon [--sock PATH] [--watchdog-sec SEC]";
+	"usage: omp-bot-helper [--bot NAME] start [FLAGS] NAME [TASK] | list [--json] | tail NAME | kill NAME | clean (NAME|--swarm ID) [--force] | prune | reap | watchdog [--all-bots] [--grace SEC] [--orphan-grace SEC] [--json] | daemon [--sock PATH] [--watchdog-sec SEC] | rank SWARM [--top N] [--json] | selfgov --topic TOPIC --domain personal|work --max-tasks N [START FLAGS]";
 
 const rawArgs = process.argv.slice(2);
 let cliBot = "";
@@ -624,6 +629,8 @@ const writeReceipt = (
 		}
 	}
 	if (extraReasons?.length) for (const r of extraReasons) if (r && !blockReasons.includes(r)) blockReasons.push(r);
+	const hasValidScore = typeof extraFields?.score === "number" && Number.isFinite(extraFields.score);
+	if (job?.score_cmd && !hasValidScore && !blockReasons.includes("score_invalid")) blockReasons.push("score_invalid");
 	const cleanCommit = isRepoJob && st.state === "done" && !dirty && Boolean(baseSha && headSha && headSha !== baseSha);
 	const receipt: WorkerReceipt = {
 		name: st.name,
@@ -645,6 +652,7 @@ const writeReceipt = (
 		...(touched.length ? { touched } : {}),
 		...(diffStat ? { diff_stat: diffStat } : {}),
 		...(checkInfo ? { check: checkInfo } : {}),
+		...(job?.score_cmd ? { score: hasValidScore ? (extraFields!.score as number) : null, score_dir: (extraFields?.score_dir as "min" | "max" | undefined) || job.score_dir || "min", score_cmd: job.score_cmd } : {}),
 		...(salvage?.salvage_ref ? { salvage_ref: salvage.salvage_ref } : {}),
 		...(salvage ? { salvage_patch: salvage.salvage_patch, salvage_stat: salvage.salvage_stat, salvage_files: salvage.salvage_files } : {}),
 		...extraFields,
@@ -791,6 +799,20 @@ const killed = (h: string, st: JobStatus) => {
 	writeFileSync(join(h, "rc"), "killed");
 	report(h);
 	return true;
+};
+
+const parseScoreOutput = (text: string): number | null => {
+	const explicit = [...text.matchAll(/(?:^|[^A-Za-z0-9_])score\s*=\s*([^\s,;]+)/gi)];
+	if (explicit.length > 0) {
+		const raw = explicit[explicit.length - 1][1].replace(/[)\]}]+$/g, "");
+		if (!/^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/.test(raw)) return null;
+		const n = Number(raw);
+		return Number.isFinite(n) ? n : null;
+	}
+	const bare = [...text.matchAll(/(?<![A-Za-z0-9_.])[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?(?![A-Za-z0-9_]|\.\d)/g)];
+	if (bare.length === 0) return null;
+	const n = Number(bare[bare.length - 1][0]);
+	return Number.isFinite(n) ? n : null;
 };
 
 const parseIntClamped = (raw: string, flag: string, min: number, max: number) => {
@@ -961,6 +983,86 @@ const markReaped = (
 	};
 };
 
+const boardCall = async (payload: Record<string, unknown>): Promise<Record<string, unknown>> => {
+	let token = (process.env.OMP_BOARD_TOKEN || "").trim();
+	if (!token) {
+		const tokenFile = (process.env.OMP_BOARD_TOKEN_FILE || "").trim() || join((process.env.XDG_CONFIG_HOME || "").trim() || join(homedir(), ".config"), "omp-board", "token");
+		try {
+			token = readFileSync(tokenFile, "utf8").trim();
+		} catch {
+			token = "";
+		}
+	}
+	if (!token) throw new Error("board: no token; set OMP_BOARD_TOKEN");
+	const sockPath = (process.env.OMP_BOARD_SOCK || "").trim();
+	const tcpSpec = (process.env.OMP_BOARD_TCP || "").trim();
+	let connectOpts: { path: string } | { host: string; port: number };
+	if (sockPath) connectOpts = { path: sockPath };
+	else if (tcpSpec) {
+		const at = tcpSpec.lastIndexOf(":");
+		const host = tcpSpec.startsWith("[") ? tcpSpec.slice(1, tcpSpec.indexOf("]")) : tcpSpec.slice(0, at);
+		const port = Number(tcpSpec.slice(at + 1));
+		connectOpts = { host, port };
+	} else {
+		const runtime = (process.env.XDG_RUNTIME_DIR || "").trim() || join(homedir(), ".cache");
+		connectOpts = { path: join(runtime, "omp-board", "board.sock") };
+	}
+	const body = JSON.stringify({ v: 1, token, ...payload }) + "\n";
+	return await new Promise<Record<string, unknown>>((resolveCall, rejectCall) => {
+		const sock = createConnection(connectOpts);
+		let buf = "";
+		let settled = false;
+		const finish = (fn: () => void) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			try {
+				sock.destroy();
+			} catch {}
+			fn();
+		};
+		const timer = setTimeout(() => finish(() => rejectCall(new Error("board: timed out"))), 30000);
+		sock.unref();
+		sock.setEncoding("utf8");
+		sock.on("connect", () => sock.write(body));
+		sock.on("data", (chunk: string) => {
+			buf += chunk;
+			const nl = buf.indexOf("\n");
+			if (nl < 0) return;
+			finish(() => {
+				try {
+					resolveCall(JSON.parse(buf.slice(0, nl)) as Record<string, unknown>);
+				} catch (err) {
+					rejectCall(err instanceof Error ? err : new Error(String(err)));
+				}
+			});
+		});
+		sock.on("error", err => finish(() => rejectCall(err)));
+		sock.on("close", () => finish(() => rejectCall(new Error("board: connection closed"))));
+	});
+};
+
+const boardErr = (answer: Record<string, unknown>) => `${String(answer.error || "refused")}${answer.detail ? `: ${String(answer.detail)}` : ""}`;
+
+const makeUlid = () => {
+	const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+	let ts = Date.now();
+	let out = "";
+	for (let i = 0; i < 10; i++) {
+		out = alphabet[ts & 31] + out;
+		ts = Math.floor(ts / 32);
+	}
+	const bytes = randomBytes(16);
+	for (let i = 0; i < 16; i++) out += alphabet[bytes[i] & 31];
+	return out;
+};
+
+const topicAllowedForDomain = (domain: "personal" | "work", topic: string): boolean => {
+	const matches = (prefixes: string[]) => prefixes.some(p => topic === p || topic.startsWith(`${p}/`));
+	if (domain === "personal") return !matches(["bot/CU-Bot"]);
+	return !matches(["dispatch", "bot/Robert", "bot/Lloyd"]);
+};
+
 if (cmd === "start") {
 	const rawDepth = (process.env.OMP_HELPER_DEPTH || "0").trim();
 	const parentDepth = /^\d+$/.test(rawDepth) ? Number.parseInt(rawDepth, 10) : 0;
@@ -992,6 +1094,9 @@ if (cmd === "start") {
 	let maxDiffLines = 0;
 	let spinLimit = defaultSpinLimit;
 	let resumeFrom = "";
+	let scoreCmd = "";
+	let scoreDir: "min" | "max" = "min";
+	let scoreDirExplicit = false;
 	const taskWords: string[] = [];
 	let endOfFlags = false;
 
@@ -1009,6 +1114,8 @@ if (cmd === "start") {
 		"--max-diff-lines",
 		"--spin-limit",
 		"--resume-from",
+		"--score-cmd",
+		"--score-dir",
 		"--max-time",
 		"--stall-timeout",
 		"--class",
@@ -1054,6 +1161,12 @@ if (cmd === "start") {
 				else if (flag === "--max-diff-lines") maxDiffLines = parseIntClamped(val, "--max-diff-lines", 1, 10000000);
 				else if (flag === "--spin-limit") spinLimit = parseIntClamped(val, "--spin-limit", 0, 1000);
 				else if (flag === "--resume-from") resumeFrom = val;
+				else if (flag === "--score-cmd") scoreCmd = val;
+				else if (flag === "--score-dir") {
+					if (val !== "min" && val !== "max") fail(`--score-dir must be min or max (got "${val}")`);
+					scoreDir = val;
+					scoreDirExplicit = true;
+				}
 				else if (flag === "--check-timeout") checkTimeout = parseIntClamped(val, "--check-timeout", 10, 3600);
 				else if (flag === "--max-time") maxTime = parseIntClamped(val, "--max-time", 30, 28800);
 				else if (flag === "--stall-timeout") stallTimeout = parseIntClamped(val, "--stall-timeout", 0, 28800);
@@ -1114,6 +1227,8 @@ if (cmd === "start") {
 		fail("--read-only cannot be combined with --check-rounds > 0");
 	}
 	if (checkCmd && !checkCmd.trim()) fail("--check command is empty");
+	if (scoreCmd && !scoreCmd.trim()) fail("--score-cmd command is empty");
+	if (scoreDirExplicit && !scoreCmd) fail("--score-dir requires --score-cmd");
 
 	let cwd = process.cwd();
 	let repo = "";
@@ -1237,6 +1352,7 @@ if (cmd === "start") {
 		spin_limit: spinLimit,
 		...(maxDiffLines > 0 ? { max_diff_lines: maxDiffLines } : {}),
 		...(resumeFrom ? { resume_from: resumeFrom } : {}),
+		...(scoreCmd.trim() ? { score_cmd: scoreCmd.trim(), score_dir: scoreDir } : {}),
 	};
 	writeAtomic(join(h, "job.json"), `${JSON.stringify(jobSpec, null, 2)}\n`);
 
@@ -1325,6 +1441,7 @@ if (cmd === "start") {
 	let lastCheckReceipt: CheckReceipt | undefined;
 	const runtimeReasons: string[] = [];
 	let spinReceipt: SpinInfo | undefined;
+	let scoreValue: number | null = null;
 
 	const signalChild = (pgid: number) => {
 		if (pgid <= 0) return;
@@ -1373,7 +1490,12 @@ if (cmd === "start") {
 			finished_at: new Date().toISOString(),
 		});
 		writeFileSync(join(h, "rc"), rcVal);
-		writeReceipt(h, st, lastCheckReceipt, runtimeReasons.length ? runtimeReasons : undefined, spinReceipt ? { spin: spinReceipt } : undefined);
+		if (job.score_cmd && scoreValue === null && !runtimeReasons.includes("score_invalid")) runtimeReasons.push("score_invalid");
+		const extraReceipt: Partial<WorkerReceipt> = {
+			...(spinReceipt ? { spin: spinReceipt } : {}),
+			...(job.score_cmd ? { score: scoreValue, score_dir: job.score_dir || "min", score_cmd: job.score_cmd } : {}),
+		};
+		writeReceipt(h, st, lastCheckReceipt, runtimeReasons.length ? runtimeReasons : undefined, Object.keys(extraReceipt).length ? extraReceipt : undefined);
 		reapChildren(dir, job.run_id);
 		report(h);
 		writeSwarmStatus(dir);
@@ -1969,6 +2091,25 @@ if (cmd === "start") {
 			}
 		}
 
+		if (job.score_cmd) {
+			const scoreOutPath = join(h, "score.out");
+			const scoreRem = remainingMs();
+			if (scoreRem > 0) {
+				const scoreTimeoutMs = Math.min(job.check_timeout * 1000, Math.max(1000, scoreRem));
+				const scoreRes = await runDetached("sh", ["-c", job.score_cmd], { cwd: job.cwd, env: childCleanEnv(), timeoutMs: scoreTimeoutMs, outPath: scoreOutPath });
+				if (stopping) {
+					finalize("killed", "killed");
+					process.exit(0);
+				}
+				if (scoreRes.code === 0 && !scoreRes.timedOut) scoreValue = parseScoreOutput(readRaw(scoreOutPath));
+			}
+			if (scoreValue === null) runtimeReasons.push("score_invalid");
+			else if (!Number.isFinite(scoreValue)) {
+				scoreValue = null;
+				runtimeReasons.push("score_invalid");
+			}
+		}
+
 		finalize("done", "0");
 		process.exit(0);
 	};
@@ -1983,6 +2124,274 @@ if (cmd === "start") {
 		} catch {}
 		finalize("failed", "1", { summary: `supervisor error: ${msg}` });
 		process.exit(1);
+	}
+} else if (cmd === "rank") {
+	let swarm = "";
+	let top = 3;
+	let jsonOut = false;
+	let scoreDirOverride = "";
+	for (let i = 0; i < cmdArgs.length; i++) {
+		const a = cmdArgs[i];
+		const eq = a.indexOf("=");
+		const flag = eq > 0 ? a.slice(0, eq) : a;
+		if (flag === "--top") {
+			const val = eq > 0 ? a.slice(eq + 1) : cmdArgs[++i];
+			if (val === undefined) fail("--top requires a value");
+			top = parseIntClamped(val, "--top", 1, 10000);
+			continue;
+		}
+		if (flag === "--score-dir" || flag === "--dir") {
+			const val = eq > 0 ? a.slice(eq + 1) : cmdArgs[++i];
+			if (val !== "min" && val !== "max") fail(`--score-dir must be min or max (got "${val}")`);
+			scoreDirOverride = val;
+			continue;
+		}
+		if (a === "--json") {
+			jsonOut = true;
+			continue;
+		}
+		if (a.startsWith("-")) fail(usage);
+		if (swarm) fail(usage);
+		swarm = a;
+	}
+	if (!swarm) fail(usage);
+	if (!/^[A-Za-z0-9._-]+$/.test(swarm) || swarm.startsWith(".")) fail(`bad swarm id "${swarm}"`);
+	const matched: { receipt: WorkerReceipt; receiptPath: string }[] = [];
+	for (const n of jobs()) {
+		const hp = join(home, n, "receipt.json");
+		const r = readJson<WorkerReceipt>(hp);
+		if (!r) continue;
+		const st = readJson<JobStatus>(join(home, n, "status.json"));
+		const sw = r.swarm || st?.swarm || "";
+		if (sw === swarm) matched.push({ receipt: r, receiptPath: hp });
+	}
+	let scoreDir: "min" | "max" = scoreDirOverride === "max" ? "max" : "min";
+	if (!scoreDirOverride) {
+		const withDir = matched.find(m => m.receipt.score_dir === "max" || m.receipt.score_dir === "min");
+		if (withDir?.receipt.score_dir) scoreDir = withDir.receipt.score_dir;
+	}
+	const eligible: { receipt: WorkerReceipt; receiptPath: string }[] = [];
+	for (const m of matched) {
+		const r = m.receipt;
+		const gateOk = !r.check || r.check.exit_code === 0;
+		const scored = typeof r.score === "number" && Number.isFinite(r.score);
+		if (r.promotable === true && r.state === "done" && gateOk && scored) eligible.push(m);
+	}
+	eligible.sort((a, b) => {
+		const sa = a.receipt.score as number;
+		const sb = b.receipt.score as number;
+		const cmp = scoreDir === "max" ? sb - sa : sa - sb;
+		return cmp !== 0 ? cmp : a.receipt.name.localeCompare(b.receipt.name);
+	});
+	const entry = (m: { receipt: WorkerReceipt; receiptPath: string }, idx: number) => ({
+		rank: idx + 1,
+		name: m.receipt.name,
+		score: m.receipt.score as number,
+		state: m.receipt.state,
+		promotable: m.receipt.promotable,
+		commit: Boolean(m.receipt.commit),
+		base_sha: m.receipt.base_sha || "",
+		head_sha: m.receipt.head_sha || "",
+		diff_stat: m.receipt.diff_stat || "",
+		touched: m.receipt.touched || [],
+		worktree: m.receipt.worktree || "",
+		worktree_cleaned: Boolean(m.receipt.worktree_cleaned),
+		check_exit: m.receipt.check ? m.receipt.check.exit_code : null,
+		block_reasons: m.receipt.block_reasons || [],
+		receipt: m.receiptPath,
+	});
+	const leaderboard = eligible.map(entry);
+	const winners = leaderboard.slice(0, top);
+	const filteredOut = matched.length - eligible.length;
+	if (jsonOut) {
+		console.log(
+			JSON.stringify(
+				{
+					swarm,
+					score_dir: scoreDir,
+					top,
+					total: matched.length,
+					promotable: eligible.length,
+					filtered_out: filteredOut,
+					leaderboard,
+					winners,
+				},
+				null,
+				2,
+			),
+		);
+	} else if (!leaderboard.length) {
+		console.log(`Swarm ${swarm}: no promotable scored candidates (${matched.length} receipts, score_dir=${scoreDir}).`);
+	} else {
+		console.log(`Swarm ${swarm} leaderboard (score_dir=${scoreDir}, ${leaderboard.length} promotable of ${matched.length} receipts):`);
+		for (const row of leaderboard) {
+			const diff = row.diff_stat || `${row.touched.length}f`;
+			const sha = row.head_sha ? row.head_sha.slice(0, 12) : "(no commit)";
+			console.log(`${String(row.rank).padStart(3)}. score=${row.score} ${row.name} ${sha} ${diff} receipt=${row.receipt}`);
+		}
+		console.log(`Top ${winners.length} winning commit(s):`);
+		for (const row of winners) {
+			const sha = row.head_sha || "(no commit)";
+			console.log(`- ${row.name} score=${row.score} commit=${sha} diff=${row.diff_stat || "(none)"} receipt=${row.receipt}`);
+		}
+	}
+} else if (cmd === "selfgov") {
+	let topic = "";
+	let domain = "";
+	let maxTasks = 0;
+	let maxTasksSet = false;
+	const passthrough: string[] = [];
+	const startValueFlags = new Set([
+		"--cwd",
+		"--worktree",
+		"--ref",
+		"--swarm",
+		"--swarm-size",
+		"--check",
+		"--check-rounds",
+		"--check-timeout",
+		"--gate",
+		"--gate-rounds",
+		"--max-diff-lines",
+		"--spin-limit",
+		"--resume-from",
+		"--score-cmd",
+		"--score-dir",
+		"--max-time",
+		"--stall-timeout",
+		"--class",
+		"--timeout",
+	]);
+	let jobWaitSec = 3720;
+	for (let i = 0; i < cmdArgs.length; i++) {
+		const a = cmdArgs[i];
+		const eq = a.indexOf("=");
+		const flag = eq > 0 ? a.slice(0, eq) : a;
+		if (flag === "--topic" || flag === "--domain" || flag === "--max-tasks") {
+			let val = "";
+			if (eq > 0) val = a.slice(eq + 1);
+			else {
+				if (i + 1 >= cmdArgs.length) fail(`${flag} requires a value`);
+				val = cmdArgs[++i];
+			}
+			if (flag === "--topic") topic = val;
+			else if (flag === "--domain") domain = val;
+			else {
+				maxTasks = parseIntClamped(val, "--max-tasks", 1, 100000);
+				maxTasksSet = true;
+			}
+			continue;
+		}
+		if (a === "--") fail(usage);
+		if (a.startsWith("-")) {
+			passthrough.push(a);
+			if (startValueFlags.has(flag)) {
+				let val = "";
+				if (eq > 0) val = a.slice(eq + 1);
+				else {
+					if (i + 1 >= cmdArgs.length) fail(`${flag} requires a value`);
+					val = cmdArgs[++i];
+					passthrough.push(val);
+				}
+				if (flag === "--max-time" || flag === "--timeout") {
+					const secs = Number.parseInt(val, 10);
+					if (Number.isFinite(secs) && secs > 0) jobWaitSec = secs + 120;
+				}
+			}
+			continue;
+		}
+		fail(`selfgov: unexpected argument "${a}"`);
+	}
+	if (!topic) fail("selfgov requires --topic");
+	if (domain !== "personal" && domain !== "work") fail("--domain must be personal or work");
+	if (!topicAllowedForDomain(domain, topic)) fail(`domain ${domain} may not claim tasks on topic ${topic}`);
+	if (!maxTasksSet) fail("selfgov requires --max-tasks N");
+	const holder = makeUlid();
+	let completed = 0;
+	const runSelfgov = async () => {
+		while (completed < maxTasks) {
+			const postsAnswer = await boardCall({ op: "read", topic, limit: 200 });
+			if (!postsAnswer.ok) throw new Error(`board read failed: ${boardErr(postsAnswer)}`);
+			const claimsAnswer = await boardCall({ op: "read", claims: true, topic, holder_id: holder, limit: 500 });
+			if (!claimsAnswer.ok) throw new Error(`board claims failed: ${boardErr(claimsAnswer)}`);
+			const doneUnits = new Set<string>();
+			const activeUnits = new Set<string>();
+			const now = Date.now();
+			for (const row of Array.isArray(claimsAnswer.claims) ? (claimsAnswer.claims as Record<string, unknown>[]) : []) {
+				const unit = typeof row.unit === "string" ? row.unit : "";
+				if (!unit) continue;
+				if (Number(row.done) === 1) doneUnits.add(unit);
+				else if (Number(row.lease_until) > now) activeUnits.add(unit);
+			}
+			const posts = (Array.isArray(postsAnswer.posts) ? (postsAnswer.posts as Record<string, unknown>[]) : [])
+				.filter(p => p && p.topic === topic && typeof p.id === "string" && typeof p.body === "string")
+				.slice()
+				.sort((a, b) => Number(a.seq) - Number(b.seq));
+			let picked: Record<string, unknown> | undefined;
+			let pickedUnit = "";
+			let pickedEpoch = 0;
+			for (const post of posts) {
+				const body = String(post.body);
+				if (body.trimStart().startsWith("[selfgov]")) continue;
+				const unit = `${topic}:${String(post.id)}`;
+				if (doneUnits.has(unit) || activeUnits.has(unit)) continue;
+				const claimed = await boardCall({ op: "claim", topic, unit, holder_id: holder, ttl_ms: 600000 });
+				if (!claimed.ok) throw new Error(`board claim failed: ${boardErr(claimed)}`);
+				if (claimed.acquired !== true) continue;
+				picked = post;
+				pickedUnit = unit;
+				pickedEpoch = Number(claimed.epoch) || 0;
+				break;
+			}
+			if (!picked) break;
+			const jobName = `sg-${process.pid}-${completed + 1}`;
+			const taskBody = String(picked.body).trim();
+			const startRes = spawnSync(process.execPath, [resolve(process.argv[1]), "--bot", bot, "start", ...passthrough, jobName, taskBody], {
+				cwd: process.cwd(),
+				env: { ...process.env, OMP_BOT_STATE: STATE },
+				encoding: "utf8",
+			});
+			if (startRes.status !== 0) throw new Error(`start failed: ${(startRes.stderr || startRes.stdout || "").trim()}`);
+			const jh = join(home, jobName);
+			const waitDeadline = Date.now() + jobWaitSec * 1000;
+			let lastRenew = Date.now();
+			let receipt: WorkerReceipt | undefined;
+			while (Date.now() < waitDeadline) {
+				const st = readStatus(jh);
+				if (st && isTerminal(st.state) && existsSync(join(jh, "receipt.json"))) {
+					receipt = readJson<WorkerReceipt>(join(jh, "receipt.json"));
+					break;
+				}
+				if (Date.now() - lastRenew > 30000) {
+					lastRenew = Date.now();
+					try {
+						await boardCall({ op: "claim", topic, unit: pickedUnit, holder_id: holder, epoch: pickedEpoch, ttl_ms: 600000 });
+					} catch {}
+				}
+				await sleep(100);
+			}
+			if (!receipt) throw new Error(`helper job ${jobName} did not finish`);
+			const reasons = receipt.block_reasons?.length ? receipt.block_reasons.join(",") : "none";
+			const scoreTag = typeof receipt.score === "number" ? String(receipt.score) : "none";
+			const resultBody = [
+				`[selfgov] job=${jobName} state=${receipt.state} rc=${receipt.rc} promotable=${receipt.promotable ? "true" : "false"} score=${scoreTag} block=${reasons}`,
+				`commit=${receipt.head_sha || ""}`,
+				`diff=${receipt.diff_stat || ""}`,
+				`receipt=${join(jh, "receipt.json")}`,
+			].join("\n");
+			const posted = await boardCall({ op: "post", topic, body: resultBody, reply_to: String(picked.id) });
+			if (!posted.ok) throw new Error(`board post failed: ${boardErr(posted)}`);
+			const released = await boardCall({ op: "release", topic, unit: pickedUnit, holder_id: holder, epoch: pickedEpoch, done: true });
+			if (!released.ok) throw new Error(`board release failed: ${boardErr(released)}`);
+			completed += 1;
+			console.log(`selfgov: ${pickedUnit} -> ${receipt.state}${receipt.promotable ? "" : " (blocked)"}`);
+		}
+		console.log(`selfgov: completed ${completed} task(s) on ${topic} (domain=${domain})`);
+	};
+	try {
+		await runSelfgov();
+	} catch (err) {
+		fail(err instanceof Error ? err.message : String(err));
 	}
 } else if (cmd === "report") {
 	const [name] = cmdArgs;
