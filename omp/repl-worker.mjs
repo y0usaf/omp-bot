@@ -8,7 +8,7 @@ import util from "node:util";
 
 const socketPath = process.argv[2];
 if (!socketPath) {
-	process.stderr.write("luin-repl-worker: missing socket path\n");
+	process.stderr.write("repl-worker: missing socket path\n");
 	process.exit(2);
 }
 
@@ -401,7 +401,7 @@ socket.on("data", chunk => {
 
 socket.on("error", error => {
 	try {
-		realStderrWrite(`luin-repl-worker: socket error: ${error.message}\n`);
+		realStderrWrite(`repl-worker: socket error: ${error.message}\n`);
 	} catch {}
 	process.exit(1);
 });

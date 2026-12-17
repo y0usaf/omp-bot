@@ -23,7 +23,7 @@ const MAX_TIMEOUT_SEC = 3600;
 const MIN_TIMEOUT_SEC = 0.05;
 const MEMORY_MB = 512;
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
-const WORKER_FILE = fileURLToPath(new URL("./luin-repl-worker.mjs", import.meta.url));
+const WORKER_FILE = fileURLToPath(new URL("./repl-worker.mjs", import.meta.url));
 
 const SCHEMA = {
 	type: "object",
@@ -37,7 +37,7 @@ const SCHEMA = {
 	},
 };
 
-const CHEAT_SHEET = `[luin_repl single-tool mode] Only luin_repl exists. Persistent Node.js v24 REPL inside luin shell (Landlock, 512 MiB cap). Top-level await and const/let/var/function persist across calls.
+const CHEAT_SHEET = `[js_repl single-tool mode] Only js_repl exists. Persistent Node.js v24 REPL inside luin shell (Landlock, 512 MiB cap). Top-level await and const/let/var/function persist across calls.
 files: node:fs (fs/promises), child_process, path, etc. run via await import("node:fs")
 helpers: searchTools(query?), describeTool(server, tool?), tools.<server>(args), tools.call(server, tool, args), luin.eval("(luin-expr)"), image(path)
 reset: pass reset:true (or OOM/crash/timeout auto-resets) to start a fresh worker.
@@ -92,7 +92,7 @@ function clampNumber(value, min, max, fallback) {
 
 function registryDir() {
 	const runtime = process.env.XDG_RUNTIME_DIR || `/run/user/${process.getuid()}`;
-	return join(runtime, "omp-luin-repl");
+	return join(runtime, "omp-repl");
 }
 
 function spill(bytes) {
@@ -127,7 +127,7 @@ function tailSlice(bytes, max) {
 }
 
 function receiptText(receipt, body) {
-	const footer = `[luin_repl ${JSON.stringify(receipt)}]`;
+	const footer = `[js_repl ${JSON.stringify(receipt)}]`;
 	return body ? `${body}\n${footer}` : footer;
 }
 
@@ -190,7 +190,7 @@ function runCommand(argv, options = {}) {
 
 async function makeGrant(grants, timeoutMs, cwd) {
 	const luinBin = findBin("luin");
-	if (!luinBin) throw new Error("luin_repl: luin mcp unavailable for mcp_grants");
+	if (!luinBin) throw new Error("js_repl: luin mcp unavailable for mcp_grants");
 	const env = cleanEnv(withLuinPath(process.env.PATH || ""));
 	const result = await runCommand(
 		[luinBin, "mcp", "_grant", "--ttl-ms", String(timeoutMs + 5000), "--rule", ...grants],
@@ -199,7 +199,7 @@ async function makeGrant(grants, timeoutMs, cwd) {
 	const grantId = result.stdout.trim();
 	if (result.exitCode !== 0 || result.timedOut || !grantId) {
 		const detail = result.stderr.trim() || result.stdout.trim() || "grant failed";
-		throw new Error(`luin_repl: mcp grant failed: ${detail}`);
+		throw new Error(`js_repl: mcp grant failed: ${detail}`);
 	}
 	return grantId;
 }
@@ -212,8 +212,8 @@ async function endGrant(grantId, cwd) {
 	await runCommand([luinBin, "mcp", "_grant-end", grantId], { cwd, env, timeoutMs: 2000 }).catch(() => {});
 }
 
-export default function luinRepl(pi) {
-	pi.setLabel?.("Luin REPL");
+export default function jsRepl(pi) {
+	pi.setLabel?.("JS REPL");
 	let worker = null;
 	let nextId = 1;
 
@@ -257,7 +257,7 @@ export default function luinRepl(pi) {
 		if (!target) return;
 		const tailErr = target.turnRaw ? target.turnRaw.err.join("") : target.bootErr.join("");
 		const tailOut = target.turnRaw ? target.turnRaw.out.join("") : target.bootOut.join("");
-		const error = new Error("luin_repl worker reset");
+		const error = new Error("js_repl worker reset");
 		error.reset = true;
 		error.reason = "reset";
 		error.worker_pid = target.pid;
@@ -344,8 +344,8 @@ export default function luinRepl(pi) {
 					const reason = oom ? "oom" : "worker_connection_lost";
 					const error = new Error(
 						oom
-							? "luin_repl worker ran out of memory (512 MiB heap limit)"
-							: "luin_repl worker connection lost",
+							? "js_repl worker ran out of memory (512 MiB heap limit)"
+							: "js_repl worker connection lost",
 					);
 					error.reset = true;
 					error.reason = reason;
@@ -450,8 +450,8 @@ export default function luinRepl(pi) {
 						: `exit_${code}`;
 			const error = new Error(
 				oom
-					? "luin_repl worker ran out of memory (512 MiB heap limit)"
-					: `luin_repl worker exited (${signal ? `signal ${signal}` : `code ${code}`})`,
+					? "js_repl worker ran out of memory (512 MiB heap limit)"
+					: `js_repl worker exited (${signal ? `signal ${signal}` : `code ${code}`})`,
 			);
 			error.reset = true;
 			error.reason = reason;
@@ -472,7 +472,7 @@ export default function luinRepl(pi) {
 		child.once("exit", (code, signal) => handleExit(code, signal, null));
 		child.once("error", error => handleExit(127, null, error));
 		const connectTimer = setTimeout(() => {
-			const error = new Error("luin_repl worker failed to start");
+			const error = new Error("js_repl worker failed to start");
 			error.reset = true;
 			error.reason = "connect_timeout";
 			error.worker_pid = target.pid;
@@ -492,7 +492,7 @@ export default function luinRepl(pi) {
 		}
 		clearTimeout(connectTimer);
 		if (target.stopped) {
-			const error = new Error("luin_repl worker stopped during startup");
+			const error = new Error("js_repl worker stopped during startup");
 			error.reset = true;
 			error.reason = target.stopReason || "start_failed";
 			throw error;
@@ -525,7 +525,7 @@ export default function luinRepl(pi) {
 			};
 			timer = setTimeout(() => {
 				if (settled) return;
-				const error = new Error(`luin_repl timed out after ${timeoutMs} ms`);
+				const error = new Error(`js_repl timed out after ${timeoutMs} ms`);
 				error.reset = true;
 				error.reason = "timeout";
 				error.timed_out = true;
@@ -534,7 +534,7 @@ export default function luinRepl(pi) {
 			}, timeoutMs);
 			abortHandler = () => {
 				if (settled) return;
-				const error = new Error("luin_repl aborted");
+				const error = new Error("js_repl aborted");
 				error.reset = true;
 				error.reason = "aborted";
 				error.worker_pid = target.pid;
@@ -556,7 +556,7 @@ export default function luinRepl(pi) {
 			try {
 				target.socket.write(`${JSON.stringify(request)}\n`);
 			} catch (error) {
-				const wrapped = new Error(`luin_repl worker write failed: ${error?.message || error}`);
+				const wrapped = new Error(`js_repl worker write failed: ${error?.message || error}`);
 				wrapped.reset = true;
 				wrapped.reason = "write_failed";
 				fail(wrapped, "write_failed");
@@ -600,8 +600,8 @@ export default function luinRepl(pi) {
 	pi.on?.("session_shutdown", cleanupSync);
 
 	pi.registerTool({
-		name: "luin_repl",
-		label: "Luin REPL",
+		name: "js_repl",
+		label: "JS REPL",
 		description:
 			"Run persistent Node.js v24 REPL code inside luin shell with top-level await, 512 MiB cap, spill, and mcpd/Luin helpers.",
 		parameters: SCHEMA,
@@ -635,7 +635,7 @@ export default function luinRepl(pi) {
 					try {
 						spillPath = spill(bytes);
 					} catch (error) {
-						inline = `${inline}\nluin_repl: spill failed: ${String(error?.message || error)}`;
+						inline = `${inline}\njs_repl: spill failed: ${String(error?.message || error)}`;
 					}
 					if (spillPath) {
 						const head = headSlice(bytes, HEAD_BYTES);
@@ -684,7 +684,7 @@ export default function luinRepl(pi) {
 					extraReceipt: { exit_code: codeValue },
 				});
 
-			if (!code.trim() && !resetRequested) return failure("luin_repl needs code");
+			if (!code.trim() && !resetRequested) return failure("js_repl needs code");
 
 			let grantId = "";
 			try {
@@ -701,7 +701,7 @@ export default function luinRepl(pi) {
 				if (resetRequested && !code.trim()) {
 					return finish({
 						ok: true,
-						body: "luin_repl: worker reset",
+						body: "js_repl: worker reset",
 						reset: true,
 						resetReason: "requested",
 						workerPid: target.pid,
@@ -714,9 +714,9 @@ export default function luinRepl(pi) {
 					const reason = error?.reason || "worker_reset";
 					const oom = reason === "oom" || /out of memory|heap limit/i.test(String(error?.stderr || error?.message || ""));
 					let body;
-					if (oom) body = "luin_repl: worker reset after 512 MiB out of memory; next call starts a fresh worker";
-					else if (error?.timed_out) body = `luin_repl: worker timed out after ${timeoutMs} ms and was reset; next call starts a fresh worker`;
-					else body = `luin_repl: worker reset (${reason}); next call starts a fresh worker`;
+					if (oom) body = "js_repl: worker reset after 512 MiB out of memory; next call starts a fresh worker";
+					else if (error?.timed_out) body = `js_repl: worker timed out after ${timeoutMs} ms and was reset; next call starts a fresh worker`;
+					else body = `js_repl: worker reset (${reason}); next call starts a fresh worker`;
 					return finish({
 						ok: false,
 						body,
@@ -759,7 +759,7 @@ export default function luinRepl(pi) {
 				});
 			} catch (error) {
 				const reason = error?.reason || "worker_reset";
-				const body = `luin_repl: worker reset (${reason}); next call starts a fresh worker`;
+				const body = `js_repl: worker reset (${reason}); next call starts a fresh worker`;
 				return finish({
 					ok: false,
 					body,
@@ -781,7 +781,7 @@ export default function luinRepl(pi) {
 			: typeof event?.systemPrompt === "string"
 				? [event.systemPrompt]
 				: [];
-		if (current.some(part => typeof part === "string" && part.includes("[luin_repl single-tool mode]"))) {
+		if (current.some(part => typeof part === "string" && part.includes("[js_repl single-tool mode]"))) {
 			return { systemPrompt: current };
 		}
 		return { systemPrompt: [...current, CHEAT_SHEET] };

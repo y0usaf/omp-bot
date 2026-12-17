@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 root=$(cd -P "$(dirname "$0")/.." && pwd)
-ext=${OMP_LUIN_REPL_EXTENSION:-$root/omp/luin-repl.ts}
+ext=${OMP_REPL_EXTENSION:-$root/omp/repl.ts}
 omp=${OMP_BIN:-omp}
 extdir=${OMP_EXT_DIR:-${PI_CODING_AGENT_DIR:-$HOME/.omp/agent}/ext}
 has_arg() {
@@ -34,8 +34,8 @@ fi
 if [ -f "$ext" ] && ! has_arg "$ext" "$@"; then
 	set -- -e "$ext" "$@"
 fi
-pure=${OMP_LUIN_REPL_PURE:-1}
+pure=${OMP_REPL_PURE:-1}
 if [ "$pure" != "0" ]; then
-	set -- --tools "luin_repl" --no-lsp "$@"
+	set -- --tools "js_repl" --no-lsp "$@"
 fi
 exec "$omp" "$@"
