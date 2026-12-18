@@ -36,7 +36,6 @@ local function get_side(): string
 	return side_cache :: string
 end
 local HOST = tern.context == "host"
-local UI = tern.ui
 local inbox = require("./inbox")
 local moods = require("./moods")
 
@@ -2094,254 +2093,6 @@ local function state_env(): { [string]: string }
 	return env
 end
 
-local ALERT_TITLE = "Bot Alerts"
-local ALERT_ABOUT = "Paused bots. Click Resume to run omp-bot-ctl resume <bot>."
-local ALERT_DETAIL = {
-	policy = "Provider policy block; review the incident, then resume.",
-	overflow = "Context window overflow; restart the bot, then resume.",
-	delivery = "Wake delivery started no turn; review, then resume.",
-	errors = "Three failed turns; review the incident, then resume.",
-}
-local alert_pane: number? = nil
-local alert_sig = ""
-local alert_seen: { [string]: boolean } = {}
-
-local function tag(node: any, role: string): any
-	node.p = node.p or {}
-	node.p.role = role
-	return node
-end
-
-local function halted(): { { name: string, cause: string, detail: string } }
-	local out = {}
-	local root = STATE .. "/bots"
-	local ok, names = pcall(tern.fs.list, root)
-	if not ok or type(names) ~= "table" then
-		return out
-	end
-	for _, name in ipairs(names) do
-		local path = root .. "/" .. name .. "/board-halt.json"
-		if tern.fs.exists(path) then
-			local cause = "paused"
-			local ok_r, raw = pcall(tern.fs.read, path, 4096)
-			if ok_r and type(raw) == "string" then
-				local ok_j, data = pcall(tern.json.decode, raw)
-				if ok_j and type(data) == "table" and type(data.cause) == "string" then
-					cause = data.cause
-				end
-			end
-			out[#out + 1] = {
-				name = name,
-				cause = cause,
-				detail = ALERT_DETAIL[cause] or "Automatic wakes paused; review the incident, then resume.",
-			}
-		end
-	end
-	return out
-end
-
-local function alert_view(list: { { name: string, cause: string, detail: string } }): any
-	local cards = {}
-	for _, item in ipairs(list) do
-		cards[#cards + 1] = tag(
-			UI.card({ UI.span(item.name, "strong"), UI.span(" · " .. item.cause, "muted") }, {
-				UI.text({ UI.span(item.detail, "muted") }),
-				tag(
-					UI.row({
-						UI.button(
-							"Resume",
-							{
-								icon = "play",
-								variant = "primary",
-								actions = { click = "resume_bot=" .. item.name },
-								title = "Resume " .. item.name .. " with omp-bot-ctl resume " .. item.name,
-							}
-						),
-					}),
-					"omp.bot.alert.actions"
-				),
-			}, { icon = "bell", tone = "warning" }),
-			"omp.bot.alert.card"
-		)
-	end
-	if #cards == 0 then
-		cards[1] = tag(
-			UI.col({
-				UI.text({ UI.span("No paused bots", "strong") }),
-				UI.text({ UI.span("A bot that pauses its automatic wakes gets a Resume button here.", "muted") }),
-			}),
-			"omp.bot.alert.empty"
-		)
-	end
-	return tag(
-		UI.col({
-			tag(
-				UI.row({
-					tag(UI.text({ UI.span("Bot alerts", "strong") }), "omp.bot.alert.title"),
-					UI.badge(
-						#list == 0 and "All clear" or (tostring(#list) .. " paused"),
-						#list == 0 and "muted" or "warning"
-					),
-				}),
-				"omp.bot.alert.head"
-			),
-			tag(UI.col(cards), "omp.bot.alert.body"),
-		}),
-		"omp.bot.alert.root"
-	)
-end
-
-local function find_alert_pane(cx: WindowCx): number?
-	if alert_pane ~= nil and cx.session:pane(alert_pane) then
-		return alert_pane
-	end
-	alert_pane = nil
-	local ok, list = pcall(function()
-		return cx.canvas:list()
-	end)
-	if ok and type(list) == "table" then
-		for _, c in ipairs(list) do
-			if c.owner == tern.plugin.id and c.title == ALERT_TITLE then
-				alert_pane = c.pane
-				return alert_pane
-			end
-		end
-	end
-	return nil
-end
-
-local function open_alert_canvas(cx: WindowCx, view: any, how: string, focus: boolean): number?
-	local pane, err =
-		cx.canvas:open({ title = ALERT_TITLE, about = ALERT_ABOUT, view = view, how = how, focus = focus })
-	if pane then
-		alert_pane = pane
-		return pane
-	end
-	if err then
-		print("omp bots: alert canvas: " .. tostring(err))
-	end
-	return nil
-end
-
-local alert_poll: (WindowCx?) -> ()
-
-local function resume_bot(cx: WindowCx?, name: string)
-	if type(name) ~= "string" or name == "" then
-		return
-	end
-	tern.process.run(
-		{ ROOT .. "/bin/omp-bot-ctl", "resume", name },
-		{ env = state_env(), timeout_ms = 10000 },
-		function(result: any, cx2: WindowCx?)
-			if result.status == 0 then
-				if cx2 then
-					cx2:toast("info", "Resumed " .. name)
-				end
-				alert_sig = ""
-				alert_seen[name] = nil
-				if cx2 then
-					alert_poll(cx2)
-				end
-			elseif cx2 then
-				cx2:toast(
-					"error",
-					"Could not resume " .. name,
-					((result.stderr or result.stdout or ""):gsub("%s+$", ""))
-				)
-			end
-		end
-	)
-end
-
-alert_poll = function(cx: WindowCx?)
-	if not cx then
-		return
-	end
-	local list = halted()
-	local parts = {}
-	for _, item in ipairs(list) do
-		parts[#parts + 1] = item.name .. ":" .. item.cause
-	end
-	local sig = table.concat(parts, "|")
-	if sig == alert_sig then
-		return
-	end
-	alert_sig = sig
-	local kept = {}
-	local fresh = false
-	for _, item in ipairs(list) do
-		kept[item.name] = true
-		if not alert_seen[item.name] then
-			alert_seen[item.name] = true
-			fresh = true
-		end
-	end
-	for name in alert_seen do
-		if not kept[name] then
-			alert_seen[name] = nil
-		end
-	end
-	local view = alert_view(list)
-	local pane = find_alert_pane(cx)
-	if pane then
-		pcall(function()
-			cx.canvas:set(pane, { title = ALERT_TITLE, about = ALERT_ABOUT, view = view })
-		end)
-	elseif fresh and #list > 0 then
-		if not open_alert_canvas(cx, view, "beside", false) then
-			open_alert_canvas(cx, view, "tab", true)
-		end
-	end
-	pcall(tern.chrome.refresh)
-end
-
-local function open_alerts(cx: WindowCx)
-	local view = alert_view(halted())
-	local pane = find_alert_pane(cx)
-	if pane then
-		cx.canvas:set(pane, { title = ALERT_TITLE, about = ALERT_ABOUT, view = view })
-		cx.layout:focus(pane)
-		return
-	end
-	if not open_alert_canvas(cx, view, "tab", true) then
-		cx:toast("error", "Could not open Bot Alerts")
-	end
-end
-
-local function resume_paused(cx: WindowCx)
-	local list = halted()
-	if #list == 0 then
-		return cx:toast("info", "No paused bots")
-	end
-	if #list == 1 then
-		return resume_bot(cx, list[1].name)
-	end
-	local items = {}
-	for _, item in ipairs(list) do
-		items[#items + 1] = { label = item.name, detail = item.cause, icon = "play" }
-	end
-	cx:pick({ items = items, placeholder = "Resume which bot?", icon = "play", action = "resume" })
-		:next(function(item: any, _, cx2: WindowCx)
-			if item and cx2 then
-				resume_bot(cx2, item.label)
-			end
-		end)
-end
-
-local function resume_focused(cx: WindowCx)
-	local pane = cx.session:focused()
-	if not pane then
-		return cx:toast("info", "No focused pane")
-	end
-	local info = cx.session:pane(pane)
-	for _, item in ipairs(halted()) do
-		if owner_id(item.name) == pane or (info and info.title == item.name) then
-			return resume_bot(cx, item.name)
-		end
-	end
-	cx:toast("info", "The focused pane is not a paused bot")
-end
-
 local function create(cx: WindowCx, bots: { Bot })
 	cx:prompt({ placeholder = "Name your bot", icon = "sparkle", action = "create" }):next(function(name, _, cx2)
 		name = name and name:match("^%s*(.-)%s*$")
@@ -2815,61 +2566,6 @@ tern.command({
 	end,
 	run = shade_all,
 })
-tern.command({ id = "alerts", title = "Bots: Alerts", icon = "bell", run = open_alerts })
-tern.command({ id = "resume", title = "Bots: Resume paused bot", icon = "play", run = resume_paused })
-tern.command({ id = "resume_focused", title = "Bots: Resume focused bot", icon = "play", run = resume_focused })
-tern.chrome.widget("alerts", {
-	name = "Bot alerts",
-	description = "Paused bots with a one-click Resume",
-	icon = "bell",
-	styles = { "text" },
-	render = function()
-		local list = halted()
-		if #list == 0 then
-			return nil
-		end
-		local rows = {}
-		for _, item in ipairs(list) do
-			rows[#rows + 1] = {
-				id = item.name,
-				label = item.name,
-				text = item.cause,
-				tone = "warning",
-				actions = { { id = "resume", label = "Resume" } },
-			}
-		end
-		return {
-			text = tostring(#list) .. " paused",
-			icon = "bell",
-			tone = "warning",
-			command = "plugin.omp-bot.alerts",
-			card = rows,
-		}
-	end,
-})
-tern.on("widget_action", function(ev: any, cx: WindowCx)
-	if ev.widget ~= "alerts" or ev.act ~= "resume" then
-		return nil
-	end
-	if type(ev.row) == "string" then
-		resume_bot(cx, ev.row)
-	end
-	return true
-end)
-tern.on("canvas_action", function(ev: CanvasAction, cx: WindowCx)
-	if ev.owner ~= tern.plugin.id then
-		return nil
-	end
-	local name = if ev.act == "resume_bot" and type(ev.value) == "string"
-		then ev.value
-		elseif type(ev.act) == "string" then ev.act:match("^resume_bot=(.+)$")
-		else nil
-	if name and name ~= "" then
-		resume_bot(cx, name)
-		return true
-	end
-	return nil
-end)
 local swarm_running = -1
 local swarm_css = ""
 local function show_swarm()
@@ -2905,22 +2601,16 @@ local function show_swarm()
 	end
 end
 
-local alert_timer: any = nil
-local function alert_tick(cx: WindowCx?)
-	if cx then
-		local ok, err = pcall(alert_poll, cx)
-		if not ok then
-			print("omp bots: alerts: " .. tostring(err))
-		end
-	end
+local swarm_timer: any = nil
+local function swarm_tick()
 	pcall(show_swarm)
-	alert_timer = tern.timer(1000, alert_tick)
+	swarm_timer = tern.timer(1000, swarm_tick)
 end
 show_swarm()
 tern.on("unload", function()
-	if alert_timer then
-		alert_timer:cancel()
-		alert_timer = nil
+	if swarm_timer then
+		swarm_timer:cancel()
+		swarm_timer = nil
 	end
 	if pending_timer then
 		pending_timer:cancel()
@@ -2932,7 +2622,7 @@ tern.on("unload", function()
 	end
 	pending_events = {}
 end)
-alert_timer = tern.timer(1000, alert_tick)
+swarm_timer = tern.timer(1000, swarm_tick)
 
 local ready = false
 local function ensure_ready()
@@ -2950,7 +2640,6 @@ local function resync(cx: WindowCx?, pane: number?)
 		return
 	end
 	show_faces(cx, pane)
-	alert_poll(cx)
 end
 
 local function mood_event(event: string, ev: any)
@@ -2986,7 +2675,6 @@ local function flush_events(cx: WindowCx?)
 		mood_event(item.event, item.ev)
 	end
 	pcall(show_faces, cx)
-	pcall(alert_poll, cx)
 end
 
 local function schedule(ev: any, event: string)

@@ -1,6 +1,6 @@
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { BOARD_HALT, STATE } from "./paths.ts";
+import { STATE } from "./paths.ts";
 
 const BOT = join(STATE, "bots", process.env.OMP_BOT_NAME ?? "-");
 const DIR = join(BOT, "helpers");
@@ -125,7 +125,6 @@ export default function supervise(pi) {
 	};
 
 	const recover = c => {
-		if (existsSync(BOARD_HALT)) return;
 		if (recovered) return;
 		const session = c.sessionManager?.getSessionFile?.();
 		if (!session) return;

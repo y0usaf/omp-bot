@@ -14,7 +14,7 @@
 set -eu
 [ $# -eq 1 ] || { echo "usage: omp-bot-trim SESSIONS_DIR" >&2; exit 2; }
 raw=$1
-keep=${OMP_BOT_TRIM_BYTES:-8000000}
+keep=${OMP_BOT_TRIM_BYTES:-2000000}
 case $keep in '' | *[!0-9]*) echo "omp-bot-trim: OMP_BOT_TRIM_BYTES is not a byte count" >&2; exit 2 ;; esac
 [ ! -L "$raw" ] || { echo "omp-bot-trim: $raw is a symlink" >&2; exit 1; }
 [ ! -d "$raw" ] || [ ! -L "$(dirname "$raw")" ] || { echo "omp-bot-trim: $(dirname "$raw") is a symlink" >&2; exit 1; }

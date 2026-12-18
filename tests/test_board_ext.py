@@ -70,56 +70,55 @@ class BoardExtensionTests(unittest.TestCase):
     def alerts(self):
         return self.h.read("Lloyd", topic="bot/Bravo/alerts")["posts"]
 
-    def test_three_terminal_errors_halt_and_alert_once_until_review(self):
-        result = self.run_scenario("terminal")
-        self.assertEqual((result["main"], result["warned"]), (3, 1))
-        self.assertIn("3 failed turns", result["status"])
-        self.assertEqual(self.run_scenario("route")["main"], 0)
-        self.assertEqual(self.acked(), [0])
-        self.assertEqual(len(self.alerts()), 1)
-        self.assertEqual(self.run_scenario("reviewed"), {"main": 1, "reviewed": 1, "status": None})
+    def test_consecutive_429_transient_failures_recover_automatically_without_halt(self):
+        result = self.run_scenario("transient_recovery")
+        self.assertFalse(result["halted"])
+        self.assertFalse(result["hasResumeCmd"])
+        self.assertIsNone(result["status"])
+        self.assertEqual(result["blockedBeforeBackoff"], [True] * 7)
+        self.assertEqual(result["sentAfterBackoff"], [True] * 7)
+        self.assertEqual(result["main"], 8)
+        self.assertEqual(self.acked(), [1])
+        self.assertEqual(self.alerts(), [])
 
-    def test_policy_block_halts_immediately_including_continuations(self):
-        result = self.run_scenario("policy")
-        self.assertEqual((result["main"], result["aborted"], result["reviewed"]), (1, True, 0))
-        self.assertIn("policy block", result["status"])
-        self.assertEqual(self.acked(), [0])
-        self.assertEqual(self.run_scenario("route")["main"], 0)
-        alert, = self.alerts()
-        self.assertNotIn("private provider detail", alert["body"])
-        self.assertEqual([m["id"] for m in self.h.wake("Lloyd", action="pull")["mentions"]], [alert["id"]])
-        self.h.wake("Bravo", action="ack", seqs=[self.seq])
-        self.h.post("Alpha", topic="t/ext", to=["Bravo"], body="unrelated new work")
-        self.assertEqual(self.run_scenario("reviewed"), {"main": 1, "reviewed": 1, "status": None})
+    def test_stale_board_halt_file_is_auto_removed_and_never_pauses(self):
+        result = self.run_scenario("stale_halt_cleanup")
+        self.assertTrue(result["removedAtStart"])
+        self.assertTrue(result["removedAtTick"])
+        self.assertFalse(result["hasResumeCmd"])
+        self.assertIsNone(result["status"])
+        self.assertEqual(result["main"], 1)
+        self.assertEqual(self.acked(), [1])
+        self.assertEqual(self.alerts(), [])
 
-    def test_lloyd_direct_errors_get_visible_status_without_self_wake(self):
-        result = self.run_scenario("direct", bot="Lloyd")
-        self.assertEqual(result["main"], 0)
-        self.assertIn("3 failed turns", result["status"])
-        self.assertEqual(len(self.h.read("Lloyd", topic="bot/Lloyd/alerts")["posts"]), 1)
-        self.assertEqual(self.h.wake("Lloyd", action="pull")["mentions"], [])
+    def test_context_overflow_schedules_restart_without_halting(self):
+        result = self.run_scenario("context_overflow_no_halt")
+        self.assertFalse(result["haltedAfterOver"])
+        self.assertTrue(result["restartScheduled"])
+        self.assertFalse(result["aborted"])
+        self.assertIsNone(result["status"])
+        self.assertEqual(result["beforeBackoff"], 1)
+        self.assertEqual(result["afterBackoff"], 2)
+        self.assertEqual(self.acked(), [1])
+        self.assertEqual(self.alerts(), [])
 
-    def test_failed_alert_retries_only_the_alert(self):
-        self.assertEqual(self.run_scenario("failed_alert"), {"main": 1, "warned": 2})
-        self.assertEqual(self.acked(), [0])
-        self.assertEqual(len(self.alerts()), 1)
-
-    def test_restored_policy_tail_holds_board_and_notes_before_first_wake(self):
-        result = self.run_scenario("restored")
-        self.assertEqual((result["main"], result["notes"], result["held"]), (0, 0, True))
-        self.assertIn(f"seq {self.seq} left unacked", result["status"])
-        self.assertIn("policy block", result["status"])
-        self.assertEqual(self.acked(), [0])
-        self.assertEqual(len(self.alerts()), 1)
+    def test_wake_transient_failures_retry_past_three_without_halting(self):
+        result = self.run_scenario("wake_transient_recovery")
+        self.assertEqual(result["sentCounts"], [1, 2, 3, 4, 5])
+        self.assertFalse(result["heldAfterRecovery"])
+        self.assertFalse(result["halted"])
 
     def test_earlier_policy_error_does_not_block_successful_branch(self):
         self.assertEqual(self.run_scenario("recovered"), {"main": 1})
         self.assertEqual(self.alerts(), [])
 
-    def test_undelivered_mentions_stop_after_three_sends(self):
-        self.assertEqual(self.run_scenario("unstarted"), {"main": 3, "warned": 1})
+    def test_undelivered_mentions_retry_with_bounded_backoff_without_halting(self):
+        self.assertEqual(
+            self.run_scenario("unstarted"),
+            {"afterFirst": 2, "afterSecond": 3, "duringThirdBackoff": 3, "afterThirdBackoff": 4, "halted": False, "warned": 0},
+        )
         self.assertEqual(self.acked(), [0])
-        self.assertEqual(len(self.alerts()), 1)
+        self.assertEqual(self.alerts(), [])
 
     def test_restart_waits_for_jobs_and_queued_messages(self):
         self.assertEqual(
@@ -155,28 +154,68 @@ class BoardExtensionTests(unittest.TestCase):
         self.assertFalse(out["halted"])
         self.assertIsNone(out["status"])
 
-    def test_external_halt_removal_resumes_wakes_and_records_review(self):
-        out = self.run_scenario("external_resume")
-        self.assertTrue(out["haltedBefore"])
-        self.assertEqual(out["reviewed"], 1)
-        self.assertIsNone(out["status"])
-        self.assertGreaterEqual(out["main"], 4)
-
-    def test_omp_bot_ctl_resume_clears_board_halt(self):
-        root = tempfile.mkdtemp(prefix="omp-ctl-resume-")
+    def test_omp_bot_ctl_restart_works_and_resume_is_removed(self):
+        root = tempfile.mkdtemp(prefix="omp-ctl-")
         self.addCleanup(shutil.rmtree, root, True)
         state = os.path.join(root, "state")
         bot_dir = os.path.join(state, "bots", "Robert")
         os.makedirs(bot_dir, exist_ok=True)
         with open(os.path.join(state, "bots.json"), "w", encoding="utf-8") as fh:
             json.dump([{"name": "Robert", "tint": "teal", "cwd": "~"}], fh)
-        halt = os.path.join(bot_dir, "board-halt.json")
-        with open(halt, "w", encoding="utf-8") as fh:
-            json.dump({"id": "01ARZ3NDEKTSV4RRFFQ69G5FAV", "cause": "errors", "seqs": [], "reported": True}, fh)
         env = {"PATH": os.environ.get("PATH", ""), "HOME": root, "OMP_BOT_STATE": state}
-        res = subprocess.run([os.path.join(ROOT, "bin", "omp-bot-ctl"), "resume", "Robert"], env=env, capture_output=True, text=True, check=True)
-        self.assertIn("resumed Robert", res.stdout)
-        self.assertFalse(os.path.exists(halt))
+        bad = subprocess.run([os.path.join(ROOT, "bin", "omp-bot-ctl"), "resume", "Robert"], env=env, capture_output=True, text=True)
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("usage: omp-bot-ctl restart BOT", bad.stderr)
+        stopped = subprocess.run([os.path.join(ROOT, "bin", "omp-bot-ctl"), "restart", "Robert"], env=env, capture_output=True, text=True, check=True)
+        self.assertIn("Robert is not open", stopped.stdout)
+        holder = subprocess.Popen(["flock", os.path.join(bot_dir, "lock"), "sleep", "30"], env=env)
+        self.addCleanup(lambda: (holder.terminate(), holder.wait()))
+        for _ in range(50):
+            if subprocess.run(["flock", "-n", os.path.join(bot_dir, "lock"), "true"], env=env).returncode != 0:
+                break
+            import time
+            time.sleep(0.05)
+        restarted = subprocess.run([os.path.join(ROOT, "bin", "omp-bot-ctl"), "restart", "Robert"], env=env, capture_output=True, text=True, check=True)
+        self.assertIn("restarting Robert once its turn ends", restarted.stdout)
+        self.assertTrue(os.path.exists(os.path.join(bot_dir, "restart")))
+
+    def test_omp_bot_trim_default_threshold_is_2mb_keep_4mb_trigger(self):
+        root = tempfile.mkdtemp(prefix="omp-trim-")
+        self.addCleanup(shutil.rmtree, root, True)
+        sessions = os.path.join(root, "sessions")
+        os.makedirs(sessions)
+        env = {"PATH": os.environ.get("PATH", ""), "HOME": root}
+
+        def write_session(path, count):
+            payload = "x" * 20000
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"pad": " " * 16}) + "\n")
+                fh.write(json.dumps({"type": "session", "id": "sess-1"}) + "\n")
+                prev = None
+                for i in range(count):
+                    eid = f"m{i}"
+                    fh.write(json.dumps({"type": "message", "id": eid, "parentId": prev, "message": {"role": "user", "content": payload}}) + "\n")
+                    prev = eid
+
+        small = os.path.join(sessions, "small.jsonl")
+        write_session(small, 170)
+        small_before = os.path.getsize(small)
+        self.assertGreater(small_before, 3_000_000)
+        self.assertLess(small_before, 4_000_000)
+        subprocess.run([os.path.join(ROOT, "bin", "omp-bot-trim"), sessions], env=env, check=True)
+        self.assertEqual(os.path.getsize(small), small_before)
+        os.remove(small)
+
+        large = os.path.join(sessions, "large.jsonl")
+        write_session(large, 230)
+        large_before = os.path.getsize(large)
+        self.assertGreater(large_before, 4_000_000)
+        self.assertLess(large_before, 8_000_000)
+        subprocess.run([os.path.join(ROOT, "bin", "omp-bot-trim"), sessions], env=env, check=True)
+        large_after = os.path.getsize(large)
+        self.assertLess(large_after, 2_200_000)
+        self.assertGreater(large_after, 1_500_000)
+        self.assertTrue(os.path.exists(os.path.join(sessions, "archive", "large.jsonl")))
 
     def test_restored_safeguard_handoffs_do_not_double_count_failed_turns(self):
         self.assertEqual(self.run_scenario("restored_safeguard"), {"main": 1, "status": None})

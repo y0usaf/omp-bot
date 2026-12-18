@@ -1,6 +1,6 @@
 import { closeSync, existsSync, openSync, readSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { BOARD_HALT, ROOT, STATE } from "./paths";
+import { ROOT, STATE } from "./paths";
 
 const LOOP_ABORTS = 6;
 const LOOP_TAIL = 32768;
@@ -88,7 +88,7 @@ export default function core(pi) {
 		let genRestarting = false;
 		c.setInterval(() => {
 			const file = (c as any).sessionManager?.getSessionFile?.();
-			if (file && !existsSync(BOARD_HALT) && abortedRun(file) >= LOOP_ABORTS) {
+			if (file && abortedRun(file) >= LOOP_ABORTS) {
 				relaunch(`omp-bot: ${LOOP_ABORTS} aborted turns in a row, restarting`);
 				return;
 			}
@@ -99,7 +99,7 @@ export default function core(pi) {
 				relaunch();
 				return;
 			}
-			if (genRestarting || existsSync(BOARD_HALT)) return;
+			if (genRestarting) return;
 			if (!c.isIdle() || c.hasPendingMessages?.()) return;
 			if (genFingerprint(name) === genAtStart) return;
 			genRestarting = true;

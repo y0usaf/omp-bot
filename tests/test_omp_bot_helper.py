@@ -47,7 +47,7 @@ class HelperPriorityTest(unittest.TestCase):
         self.assertTrue(io.startswith("idle"), io)
 
 
-    def test_swarm_coalesces_wake_meters_usage_and_allows_halt_cleanup(self):
+    def test_swarm_coalesces_wake_meters_usage_and_ignores_stale_halt_file(self):
         root = tempfile.mkdtemp(prefix="omp-helper-swarm-")
         self.addCleanup(shutil.rmtree, root, True)
         for sub in ("state", "home", "repo", "bin"):
@@ -157,16 +157,20 @@ printf '%s\n' '{"type":"agent_end","messages":[]}'
 
         with open(os.path.join(bot_dir, "board-halt.json"), "w", encoding="utf-8") as fh:
             json.dump({"id": "01M9X600000000000000000000", "cause": "errors", "seqs": [], "reported": True}, fh)
-        blocked = subprocess.run(
-            [BUN, HELPER, "--bot", "Test", "start", "--read-only", "--cwd", repo, "w4", "blocked"],
+        allowed = subprocess.run(
+            [BUN, HELPER, "--bot", "Test", "start", "--read-only", "--cwd", repo, "w4", "allowed"],
             env=env,
             cwd=repo,
             capture_output=True,
             text=True,
             timeout=30,
         )
-        self.assertNotEqual(blocked.returncode, 0)
-        self.assertIn("board-halt.json", blocked.stderr)
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        w4_receipt = os.path.join(bot_dir, "helper-jobs", "w4", "receipt.json")
+        w4_deadline = time.time() + 15
+        while not os.path.exists(w4_receipt):
+            self.assertLess(time.time(), w4_deadline, "w4 receipt never written")
+            time.sleep(0.1)
 
         pruned = subprocess.run([BUN, HELPER, "--bot", "Test", "prune"], env=env, cwd=repo, check=True, capture_output=True, text=True, timeout=30)
         self.assertIn("1 pruned, 2 skipped", pruned.stdout)

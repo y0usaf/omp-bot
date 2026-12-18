@@ -112,70 +112,113 @@ const scenarios = {
 		await settle();
 		return { main: main.sent.length, posted: answer?.details?.ok === true };
 	},
-	async terminal() {
+	async transient_recovery() {
 		const { main, mainCtx, tick } = await delivered();
-		for (let i = 0; i < 3; ++i) {
+		const haltFile = join(process.env.OMP_BOT_STATE, "bots", process.env.OMP_BOT_NAME, "board-halt.json");
+		const errors = [
+			{ role: "assistant", stopReason: "error", errorMessage: "429 Too Many Requests: rate limit exceeded" },
+			{ role: "assistant", stopReason: "error", errorMessage: "429 RESOURCE_EXHAUSTED: quota exceeded" },
+			{ role: "assistant", stopReason: "error", errorMessage: "503 Service Unavailable" },
+			{ role: "assistant", stopReason: "error", errorMessage: "network error: ECONNRESET" },
+			{ role: "assistant", stopReason: "error", errorMessage: "429 Too Many Requests" },
+			{ role: "assistant", stopReason: "error", errorMessage: "502 Bad Gateway" },
+			{ role: "assistant", stopReason: "error", errorMessage: "429 rate_limit_exceeded" },
+		];
+		const expectedBackoffs = [30000, 60000, 120000, 240000, 480000, 960000, 1800000];
+		const blockedBeforeBackoff = [];
+		const sentAfterBackoff = [];
+		let haltedAny = false;
+		for (let i = 0; i < errors.length; i++) {
+			const before = main.sent.length;
 			main.handlers.before_agent_start({ prompt: main.sent.at(-1)?.content }, mainCtx);
-			await main.handlers.agent_end(ended("error"), mainCtx);
+			await main.handlers.agent_end({ messages: [errors[i]] }, mainCtx);
+			if (existsSync(haltFile)) haltedAny = true;
+			now += expectedBackoffs[i] - 1000;
+			await tick();
+			blockedBeforeBackoff.push(main.sent.length === before);
 			now += 1000;
 			await tick();
-			now += 60000;
-			await tick();
+			sentAfterBackoff.push(main.sent.length === before + 1);
 		}
+		main.handlers.before_agent_start({ prompt: main.sent.at(-1)?.content }, mainCtx);
 		await main.handlers.agent_end(ended("stop"), mainCtx);
-		now += 86400000;
+		await settle();
 		await tick();
-		return { main: main.sent.length, warned: main.warned.length, status: mainCtx.status };
+		return {
+			halted: haltedAny || existsSync(haltFile),
+			hasResumeCmd: Boolean(main.commands["board-resume"]),
+			status: mainCtx.status ?? null,
+			blockedBeforeBackoff,
+			sentAfterBackoff,
+			main: main.sent.length,
+		};
 	},
-	async policy() {
+	async stale_halt_cleanup() {
+		const botDir = join(process.env.OMP_BOT_STATE, "bots", process.env.OMP_BOT_NAME);
+		const haltFile = join(botDir, "board-halt.json");
+		mkdirSync(botDir, { recursive: true });
+		writeFileSync(haltFile, JSON.stringify({ id: "01ARZ3NDEKTSV4RRFFQ69G5FAV", cause: "errors", seqs: [], reported: true }));
 		const { main, mainCtx, tick } = await delivered();
+		const removedAtStart = !existsSync(haltFile);
 		main.handlers.before_agent_start({ prompt: main.sent[0]?.content }, mainCtx);
-		await main.handlers.agent_end({ messages: [blocked], willContinue: true }, mainCtx);
 		await main.handlers.agent_end(ended("stop"), mainCtx);
-		await main.commands["board-resume"].handler("reviewed", mainCtx);
-		now += 86400000;
+		await settle();
+		writeFileSync(haltFile, "corrupt-stale-halt");
 		await tick();
-		return { main: main.sent.length, aborted: mainCtx.aborted, status: mainCtx.status, reviewed: main.entries.length };
+		const removedAtTick = !existsSync(haltFile);
+		return { removedAtStart, removedAtTick, main: main.sent.length, hasResumeCmd: Boolean(main.commands["board-resume"]), status: mainCtx.status ?? null };
 	},
-	async direct() {
-		const { main, mainCtx } = await delivered();
-		for (let i = 0; i < 3; i++) {
-			main.handlers.before_agent_start({ prompt: "manual input" }, mainCtx);
-			await main.handlers.agent_end(ended("error"), mainCtx);
-		}
-		return { main: main.sent.length, status: mainCtx.status };
-	},
-	async failed_alert() {
+	async context_overflow_no_halt() {
+		const botDir = join(process.env.OMP_BOT_STATE, "bots", process.env.OMP_BOT_NAME);
+		const haltFile = join(botDir, "board-halt.json");
+		const restartFile = join(botDir, "restart");
 		const { main, mainCtx, tick } = await delivered();
-		const sock = process.env.OMP_BOARD_SOCK;
-		process.env.OMP_BOARD_SOCK += ".missing";
-		await main.handlers.agent_end({ messages: [blocked] }, mainCtx);
-		process.env.OMP_BOARD_SOCK = sock;
-		now += 31000;
+		const overMsg = { role: "assistant", stopReason: "error", errorMessage: "Input exceeds the maximum allowed input length" };
+		main.handlers.before_agent_start({ prompt: main.sent[0]?.content }, mainCtx);
+		await main.handlers.agent_end({ messages: [overMsg] }, mainCtx);
+		const haltedAfterOver = existsSync(haltFile);
+		const restartScheduled = existsSync(restartFile);
+		now += 15000;
 		await tick();
-		now += 86400000;
+		const beforeBackoff = main.sent.length;
+		now += 16000;
 		await tick();
-		return { main: main.sent.length, warned: main.warned.length };
+		const afterBackoff = main.sent.length;
+		main.handlers.before_agent_start({ prompt: main.sent.at(-1)?.content }, mainCtx);
+		await main.handlers.agent_end(ended("stop"), mainCtx);
+		await settle();
+		return { haltedAfterOver, restartScheduled, beforeBackoff, afterBackoff, aborted: Boolean(mainCtx.aborted), status: mainCtx.status ?? null };
 	},
-	async restored() {
-		const branch = [
-			{ type: "custom_message", customType: "board-mention", details: { mentions: [{ seq: 1 }] } },
-			{ type: "message", message: { role: "assistant", stopReason: "toolUse" } },
-			{ type: "message", message: { role: "toolResult" } },
-			{ type: "message", message: blocked },
-			{ type: "custom", customType: "session_activation" },
-		];
-		const { main, mainCtx } = await delivered(branch);
+	async wake_transient_recovery() {
 		const { default: wake } = await import(join(ROOT, "omp/wake.ts"));
+		const botDir = join(process.env.OMP_BOT_STATE, "bots", process.env.OMP_BOT_NAME);
+		const dir = join(botDir, "wake");
+		const held = join(botDir, "wake.json");
+		const haltFile = join(botDir, "board-halt.json");
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "01-note.json"), JSON.stringify({ id: "n1", text: "retry me", hop: 1 }));
 		const note = api();
 		const ctx = context("main");
 		wake(note);
 		await note.handlers.session_start({}, ctx);
-		const held = join(process.env.OMP_BOT_STATE, "bots", process.env.OMP_BOT_NAME, "wake.json");
-		writeFileSync(held, JSON.stringify({ id: "test", text: "held" }));
 		ctx.timers[0]();
 		ctx.timers[1]();
-		return { main: main.sent.length, status: mainCtx.status, notes: note.sent.length, held: existsSync(held) };
+		await settle();
+		const delays = [30000, 60000, 120000, 240000];
+		const sentCounts = [note.sent.length];
+		for (const delay of delays) {
+			await note.handlers.agent_end(ended("error"), ctx);
+			now += delay - 1000;
+			ctx.timers[1]();
+			now += 1000;
+			ctx.timers[1]();
+			await settle();
+			sentCounts.push(note.sent.length);
+		}
+		await note.handlers.agent_end(ended("stop"), ctx);
+		ctx.timers[1]();
+		await settle();
+		return { sentCounts, heldAfterRecovery: existsSync(held), halted: existsSync(haltFile) };
 	},
 	async superviseRecovery() {
 		const { default: supervise } = await import(join(ROOT, "omp/supervise.ts"));
@@ -336,24 +379,26 @@ const scenarios = {
 		await settle();
 		return { self: selfSent, user: userSent, sent: note.sent.length, users: note.user.length, held: existsSync(join(process.env.OMP_BOT_STATE, "bots", process.env.OMP_BOT_NAME, "wake.json")) };
 	},
-	async reviewed() {
-		const { main, mainCtx, tick } = await delivered();
-		await main.commands["board-resume"].handler("reviewed", mainCtx);
-		await tick();
-		return { main: main.sent.length, reviewed: main.entries.length, status: mainCtx.status ?? null };
-	},
 	async recovered() {
 		const { main } = await delivered([{ type: "message", message: blocked }, { type: "message", message: ended("stop").messages[0] }]);
 		return { main: main.sent.length };
 	},
 	async unstarted() {
+		const haltFile = join(process.env.OMP_BOT_STATE, "bots", process.env.OMP_BOT_NAME, "board-halt.json");
 		const { main, tick } = await delivered();
-		for (let round = 0; round < 3; round++) {
-			now += 31000;
-			tick();
-			await settle();
-		}
-		return { main: main.sent.length, warned: main.warned.length };
+		now += 31000;
+		await tick();
+		const afterFirst = main.sent.length;
+		now += 31000;
+		await tick();
+		const afterSecond = main.sent.length;
+		now += 31000;
+		await tick();
+		const duringThirdBackoff = main.sent.length;
+		now += 30000;
+		await tick();
+		const afterThirdBackoff = main.sent.length;
+		return { afterFirst, afterSecond, duringThirdBackoff, afterThirdBackoff, halted: existsSync(haltFile), warned: main.warned.length };
 	},
 	async jobs() {
 		const { default: core } = await import(join(ROOT, "omp/core.ts"));
@@ -454,21 +499,7 @@ const scenarios = {
 		const haltFile = join(process.env.OMP_BOT_STATE, "bots", process.env.OMP_BOT_NAME, "board-halt.json");
 		return { halted: existsSync(haltFile), status: mainCtx.status ?? null };
 	},
-	async external_resume() {
-		const { main, mainCtx, tick } = await delivered();
-		for (let i = 0; i < 3; i++) {
-			main.handlers.before_agent_start({ prompt: main.sent.at(-1)?.content }, mainCtx);
-			await main.handlers.agent_end(ended("error"), mainCtx);
-			now += 60000;
-			await tick();
-		}
-		const haltFile = join(process.env.OMP_BOT_STATE, "bots", process.env.OMP_BOT_NAME, "board-halt.json");
-		const haltedBefore = existsSync(haltFile);
-		rmSync(haltFile, { force: true });
-		now += 60000;
-		await tick();
-		return { haltedBefore, main: main.sent.length, reviewed: main.entries.length, status: mainCtx.status ?? null };
-	},
+
 	async coreGen() {
 		const { default: core } = await import(join(ROOT, "omp/core.ts"));
 		const dir = join(process.env.OMP_BOT_STATE, "bots", process.env.OMP_BOT_NAME);

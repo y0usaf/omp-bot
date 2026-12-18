@@ -1,13 +1,12 @@
 import { Buffer } from "node:buffer";
-import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { jsx, type UiNode } from "@oh-my-pi/pi-tui";
 import { foldBubble } from "./bubble.ts";
-import { BOARD_HALT, ROOT, ROSTER, STATE } from "./paths";
+import { ROSTER, STATE } from "./paths";
 
 const ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const STUB = '<board-mention from="board">';
@@ -108,7 +107,6 @@ let unacked = [];
 const pendingAck = new Set<number>();
 let retryMs = 0;
 let retryAt = 0;
-let misses = 0;
 let host;
 
 function token() {
@@ -397,19 +395,9 @@ function backoff() {
 
 const warn = (what, error) => host?.logger?.warn?.(`board: ${what}`, { error: error === undefined ? undefined : reason(error) });
 
-type Halt = { id: string; cause: "policy" | "errors" | "delivery" | "overflow"; seqs: number[]; reported: boolean };
-let halt: Halt | undefined;
-let reporting = false;
-let reports = 0;
-let errors = 0;
-let wakeErrors = 0;
-let resumeTimer: { unref?: () => void } | undefined;
+let claimTimer: { unref?: () => void } | undefined;
 
 const SAFEGUARD = 0x1200;
-
-function policy(message) {
-	return message?.stopReason === "error" && /policy[_ -]violation|blocked by (?:our |the )?safety|safety[_ -](?:block|policy)|content[_ -]filter/i.test(`${value(message.errorMessage)} ${value(message.code)}`);
-}
 
 function overflow(message) {
 	return message?.stopReason === "error" && /exceeds the maximum allowed input length|context_length_exceeded|past the \d+ limit/i.test(`${value(message.errorMessage)} ${value(message.code)}`);
@@ -423,144 +411,14 @@ function safeguard(message) {
 	);
 }
 
-function describe(issue: Halt) {
-	const why = issue.cause === "policy" ? "provider policy block; do not retry the blocked request" : issue.cause === "overflow" ? "context window overflow; do not retry oversized request" : issue.cause === "delivery" ? `${TRIES} deliveries started no turn` : `${TRIES} failed turns`;
-	const pending = issue.seqs.length ? ` Board seq ${issue.seqs.join(", ")} left unacked.` : "";
-	return `${process.env.OMP_BOT_NAME}: automatic wakes paused (${why}).${pending} Operator review required.`;
-}
-
-function visible(text: string) {
-	warn(text, undefined);
-	session.ui?.notify?.(text, "warning");
-	session.ui?.setStatus?.("board", text);
-}
-
-function persist(issue: Halt) {
-	const temp = `${BOARD_HALT}.${ulid()}`;
-	try {
-		mkdirSync(dirname(BOARD_HALT), { recursive: true });
-		writeFileSync(temp, JSON.stringify(issue), { mode: 0o600, flag: "wx" });
-		renameSync(temp, BOARD_HALT);
-	} catch {
-		visible("Board wake hold could not be saved; check bot state before restarting.");
-	}
-}
-
-async function report() {
-	if (!halt || halt.reported || reporting || reports >= TRIES || Date.now() < retryAt) return;
-	const issue = halt;
-	const name = process.env.OMP_BOT_NAME;
-	reporting = true;
-	reports++;
-	try {
-		const to = name === "Lloyd" ? [] : ["Lloyd"];
-		const result = await call({ op: "post", id: issue.id, topic: `bot/${name}/alerts`, to, body: describe(issue) });
-		if (!result.ok) throw new Error(failure(result));
-		issue.reported = true;
-		persist(issue);
-		if (to.length && !result.delivered) visible(`${describe(issue)} Alert stored, but Lloyd was not woken.`);
-	} catch {
-		visible(`${describe(issue)} Board alert failed (${reports}/${TRIES}).`);
-		backoff();
-	} finally {
-		reporting = false;
-	}
-}
-
-function pause(cause: Halt["cause"], seqs = unacked) {
-	if (halt) return;
-	halt = { id: ulid(), cause, seqs, reported: false };
-	active = false;
-	unacked = [];
-	fresh = [];
-	answering = "";
-	awaiting = 0;
-	retryAt = retryMs = 0;
-	resumeTimer = undefined;
-	persist(halt);
+function clearStaleHalt() {
 	const botName = process.env.OMP_BOT_NAME;
-	if (cause === "overflow" && botName) {
-		try {
-			const marker = join(STATE, "bots", botName, "restart");
-			mkdirSync(dirname(marker), { recursive: true });
-			writeFileSync(marker, "");
-		} catch {}
-	}
-	if (botName) {
-		const botDir = join(STATE, "bots", botName);
-		const helper = join(ROOT, "bin", "omp-bot-helper");
-		if (existsSync(helper) && (existsSync(join(botDir, "helper-jobs")) || existsSync(join(botDir, "worktrees")))) {
-			try {
-				const env = { ...process.env, OMP_BOT_STATE: STATE };
-				const child = spawn(
-					"sh",
-					["-c", '"$1" "$2" --bot "$3" reap >/dev/null 2>&1; "$1" "$2" --bot "$3" prune >/dev/null 2>&1', "_", process.execPath, helper, botName],
-					{ detached: true, stdio: "ignore", env },
-				);
-				child.unref();
-			} catch {}
-		}
-	}
-	visible(`${describe(halt)} After resolution: omp-bot-ctl resume ${botName || "<bot>"} or /board-resume reviewed`);
-	return report();
-}
-
-function restore() {
-	if (halt) return;
-	if (existsSync(BOARD_HALT)) {
-		try {
-			const saved = JSON.parse(readFileSync(BOARD_HALT, "utf8"));
-			if (!/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(saved?.id) || !["policy", "errors", "delivery", "overflow"].includes(saved.cause)) throw new Error();
-			if (!Array.isArray(saved.seqs) || !saved.seqs.every(Number.isSafeInteger) || typeof saved.reported !== "boolean") throw new Error();
-			halt = saved;
-			visible(`${describe(saved)} After resolution: /board-resume reviewed`);
-			return report();
-		} catch {
-			visible("Unreadable Board hold. Automatic wakes remain paused; inspect board-halt.json manually.");
-			return;
-		}
-	}
-	const entries = session.sessionManager?.getBranch?.() ?? [];
-	let cause: Halt["cause"] | undefined;
-	let seqs: number[] = [];
-	errors = 0;
-	for (let i = entries.length - 1; i >= 0; i--) {
-		const entry = entries[i];
-		if (entry.type === "custom" && entry.customType === "board-reviewed") break;
-		if (entry.type === "custom_message" && entry.customType === "board-mention" && errors && !seqs.length) {
-			seqs = (entry.details?.mentions ?? []).map(m => m.seq).filter(Number.isSafeInteger);
-		}
-		if (entry.type !== "message") continue;
-		if (entry.message?.role === "user") break;
-		if (entry.message?.role !== "assistant") continue;
-		if (entry.message.stopReason === "toolUse" && errors && !seqs.length) continue;
-		if (safeguard(entry.message)) continue;
-		if (entry.message.stopReason !== "error") break;
-		errors++;
-		if (policy(entry.message)) cause = "policy";
-	}
-	if (cause || errors >= TRIES) return pause(cause ?? "errors", seqs);
-	wakeErrors = seqs.length ? errors : 0;
-}
-
-async function resume(args, ctx) {
-	if (!halt || reporting || !ctx.isIdle() || ctx.hasPendingMessages() || args.trim() !== "reviewed") {
-		ctx.ui.notify("Use /board-resume reviewed only when paused and idle, after resolving the incident.", "warning");
-		return;
-	}
-	if (halt.cause === "policy") {
-		const pending = await call({ op: "wake", action: "pull", limit: 50 });
-		if (!pending.ok || !Array.isArray(pending.mentions) || pending.mentions.some(m => halt.seqs.includes(m.seq)) || existsSync(join(dirname(BOARD_HALT), "wake.json"))) {
-			ctx.ui.notify("Still paused. Resolve blocked mentions and held notes manually first; do not replay them.", "warning");
-			return;
-		}
-	}
-	host.appendEntry("board-reviewed", { id: halt.id });
-	rmSync(BOARD_HALT, { force: true });
-	halt = undefined;
-	errors = wakeErrors = reports = misses = retryAt = retryMs = 0;
-	ctx.ui.setStatus("board", undefined);
-	ctx.ui.notify("Automatic wakes resumed after manual review.", "info");
+	if (!botName) return;
+	const file = join(STATE, "bots", botName, "board-halt.json");
+	if (!existsSync(file)) return;
+	try {
+		rmSync(file, { force: true });
+	} catch {}
 }
 
 async function flushAck() {
@@ -584,39 +442,37 @@ async function flushAck() {
 }
 
 async function tick() {
-	if (halt) {
-		if (!existsSync(BOARD_HALT)) {
-			host?.appendEntry?.("board-reviewed", { id: halt.id });
-			halt = undefined;
-			errors = wakeErrors = reports = misses = retryAt = retryMs = 0;
-			session?.ui?.setStatus?.("board", undefined);
-			session?.ui?.notify?.("Automatic wakes resumed by operator.", "info");
-		} else {
-			return report();
-		}
-	}
-	if (existsSync(BOARD_HALT)) return;
+	clearStaleHalt();
 	if (pulling || acking || active || !session || !host || !session.isIdle() || session.hasPendingMessages()) return;
 	if (unacked.length && !awaiting) return;
 	if (awaiting && Date.now() - awaiting < 30000) return;
 	if (Date.now() < retryAt) return;
 	if (pendingAck.size > 0) {
 		await flushAck();
-		if (pendingAck.size > 0 || halt || acking || active || !session.isIdle() || session.hasPendingMessages()) return;
+		if (pendingAck.size > 0 || acking || active || !session.isIdle() || session.hasPendingMessages()) return;
 	}
-	if (awaiting && ++misses >= TRIES) return pause("delivery");
+	const retried = awaiting > 0;
 	pulling = true;
 	try {
 		const answer = await call({ op: "wake", action: "pull", limit: 50 });
 		const mentions = Array.isArray(answer?.mentions) ? answer.mentions : [];
-		if (!answer.ok || mentions.length === 0) return;
+		if (!answer.ok || mentions.length === 0) {
+			if (retried) {
+				awaiting = 0;
+				unacked = [];
+				fresh = [];
+				answering = "";
+			}
+			return;
+		}
 		const bodies = await Promise.all(mentions.map(mention => call({ op: "read", id: value(mention.id) }).then(answer => value(answer?.posts?.[0]?.body), () => "")));
-		if (halt || acking || active || pendingAck.size > 0 || (unacked.length && !awaiting) || !session.isIdle() || session.hasPendingMessages()) return;
+		if (acking || active || pendingAck.size > 0 || (unacked.length && !awaiting) || !session.isIdle() || session.hasPendingMessages()) return;
 		fresh = mentions;
 		root = false;
 		answering = mentions.length === 1 ? value(mentions[0]?.id) : "";
 		awaiting = Date.now();
 		unacked = mentions.map(mention => Number(mention.seq)).filter(seq => seq > 0);
+		if (retried) backoff();
 		host.sendMessage({ customType: "board-mention", content: stub(mentions), display: true, attribution: "agent", details: { mentions: mentions.map((mention, at) => ({ ...mention, body: bodies[at] })) } }, { triggerTurn: true });
 	} catch (error) {
 		warn("mention delivery failed", error);
@@ -834,7 +690,6 @@ function register(pi) {
 export default function board(api) {
 	if (!token()) return;
 	api.registerMessageRenderer?.("board-mention", renderMention);
-	if (process.env.OMP_BOT_NAME) api.registerCommand?.("board-resume", { description: "Resume automatic wakes after operator review", handler: resume });
 	api.on("session_start", (_event, ctx) => {
 		if (ctx.agent?.name === "goldfish") return;
 		register(api);
@@ -843,7 +698,7 @@ export default function board(api) {
 		host = api;
 		agents.clear();
 		mayRoot = true;
-		void restore();
+		clearStaleHalt();
 		timer = ctx.setTimeout(() => {
 			tick();
 			timer = ctx.setInterval(tick, WAKE_MS);
@@ -858,14 +713,13 @@ export default function board(api) {
 		unacked = [];
 		fresh = [];
 		answering = "";
-		awaiting = misses = 0;
-		void restore();
+		awaiting = 0;
+		clearStaleHalt();
 	});
 	api.on("agent_start", (_event, ctx) => {
 		if (ctx.agent?.kind === "sub") return;
 		active = true;
 		awaiting = 0;
-		misses = 0;
 	});
 	api.on("before_agent_start", (event, ctx) => {
 		if (ctx.agent?.kind === "sub") return;
@@ -875,30 +729,19 @@ export default function board(api) {
 			return;
 		}
 		awaiting = 0;
-		misses = 0;
 		const mention = typeof event.prompt === "string" && event.prompt.includes(STUB);
 		root = !mention;
 		answering = mention && fresh.length === 1 ? value(fresh[0]?.id) : "";
 	});
 	api.on("agent_end", async (event, ctx) => {
-		if (!session || ctx.agent?.kind === "sub" || halt) return;
+		if (!session || ctx.agent?.kind === "sub") return;
 		awaiting = 0;
 		const final = event.messages?.findLast(message => message.role === "assistant");
 		const stop = final?.stopReason;
 		const failed = stop === "aborted" || stop === "error" || stop === "length";
-		const blocked = policy(final);
 		const over = overflow(final);
 		const continuing = Boolean(event.willContinue && !event.awaitingAsyncWork);
 		const handoff = safeguard(final);
-		if (blocked || over || (!continuing && !handoff && (stop === "error" || (unacked.length && failed && !ctx.hasPendingMessages())))) {
-			errors++;
-			if (unacked.length) wakeErrors++;
-			if (blocked || over || errors >= TRIES || wakeErrors >= TRIES) {
-				const alert = pause(blocked ? "policy" : over ? "overflow" : "errors");
-				if (event.willContinue) ctx.abort?.();
-				return alert;
-			}
-		}
 		if (continuing) {
 			if (failed && !handoff) backoff();
 			return;
@@ -906,17 +749,29 @@ export default function board(api) {
 		active = false;
 		fresh = [];
 		answering = "";
+		if (over) {
+			const botName = process.env.OMP_BOT_NAME;
+			if (botName) {
+				try {
+					const marker = join(STATE, "bots", botName, "restart");
+					mkdirSync(dirname(marker), { recursive: true });
+					writeFileSync(marker, "");
+				} catch {}
+			}
+			warn("context window overflow; scheduling restart for session trim", undefined);
+			session.ui?.notify?.("board: context overflow; restarting when idle to trim session", "warning");
+		}
 		if (failed) {
 			const hadUnacked = unacked.length > 0;
 			unacked = [];
 			if (handoff) return;
 			backoff();
-			if (stop === "error" && !hadUnacked && errors === 1 && !resumeTimer) {
+			if (stop === "error" && !hadUnacked && !over && !claimTimer) {
 				const activeClaims = [...agent(ctx).leases.entries()].filter(([, l]) => l.until > Date.now()).map(([u]) => u);
 				if (activeClaims.length > 0) {
-					resumeTimer = ctx.setTimeout(() => {
-						resumeTimer = undefined;
-						if (halt || active || !session?.isIdle?.() || session.hasPendingMessages?.()) return;
+					claimTimer = ctx.setTimeout(() => {
+						claimTimer = undefined;
+						if (active || !session?.isIdle?.() || session.hasPendingMessages?.()) return;
 						const live = [...agent(ctx).leases.entries()].filter(([, l]) => l.until > Date.now()).map(([u]) => u);
 						if (live.length === 0) return;
 						api.sendMessage({
@@ -926,16 +781,14 @@ export default function board(api) {
 							attribution: "agent",
 							details: { mentions: [] },
 						}, { triggerTurn: true });
-					}, RETRY_MIN_MS);
-					resumeTimer?.unref?.();
+					}, retryMs || RETRY_MIN_MS);
+					claimTimer?.unref?.();
 				}
 			}
 			return;
 		}
-		errors = 0;
-		resumeTimer = undefined;
+		claimTimer = undefined;
 		if (ctx.hasPendingMessages()) return;
-		if (unacked.length) wakeErrors = 0;
 		retryMs = 0;
 		retryAt = 0;
 		for (const seq of unacked) pendingAck.add(seq);

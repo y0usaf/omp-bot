@@ -169,7 +169,6 @@ const STATE = resolve(RAW_STATE);
 const dir = bot ? join(STATE, "bots", bot) : join(STATE, "bots");
 const home = join(dir, "helper-jobs");
 const swarmsDir = join(dir, "swarms");
-const boardHaltPath = join(dir, "board-halt.json");
 const [cmd, ...cmdArgs] = restArgs;
 
 const defaultSpinLimit = (() => {
@@ -1071,9 +1070,6 @@ if (cmd === "start") {
 	const rawParentDeadline = (process.env.OMP_HELPER_PARENT_DEADLINE_MS || "").trim();
 	const parentDeadlineMs = /^\d+$/.test(rawParentDeadline) ? Number.parseInt(rawParentDeadline, 10) : 0;
 	const jobDepth = parentDepth + 1;
-	if (existsSync(boardHaltPath)) {
-		fail("board-halt.json is active; refusing to start new helper (list/tail/kill/clean/prune/reap/watchdog remain available)");
-	}
 	let name = "";
 	let cwdArg = "";
 	let worktreeRepo = "";

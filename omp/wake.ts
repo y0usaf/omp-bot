@@ -2,11 +2,10 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { jsx, type UiNode } from "@oh-my-pi/pi-tui";
-import { BOARD_HALT, ROOT, ROSTER, STATE } from "./paths";
+import { ROOT, ROSTER, STATE } from "./paths";
 export { note } from "./wake-note";
 
 const HOPS = 16;
-const TRIES = 3;
 const RETRY_MIN_MS = 30000;
 const RETRY_MAX_MS = 30 * 60000;
 
@@ -126,7 +125,6 @@ export default function wake(pi) {
 	pi.on("session_start", async (_event, ctx) => {
 		if (ctx.agent?.kind === "sub") return;
 		const tick = () => {
-			if (existsSync(BOARD_HALT)) return;
 			if (!ctx.isIdle() || ctx.hasPendingMessages()) return;
 			if (current) {
 				if (!ended) return;
@@ -136,7 +134,7 @@ export default function wake(pi) {
 				retryAt = 0;
 				rmSync(held, { force: true });
 			}
-			if (fails >= TRIES || Date.now() < retryAt) return;
+			if (Date.now() < retryAt) return;
 			const entry = next();
 			if (!entry) return;
 			current = entry;
@@ -181,10 +179,7 @@ export default function wake(pi) {
 			current = undefined;
 			ended = false;
 			fails++;
-			retryAt = Date.now() + Math.min(RETRY_MAX_MS, RETRY_MIN_MS * 2 ** (fails - 1));
-			if (fails >= TRIES) {
-				ctx.ui?.notify?.("omp-bot: wake delivery failed 3 times; keeping wake.json held.", "warning");
-			}
+			retryAt = Date.now() + Math.min(RETRY_MAX_MS, RETRY_MIN_MS * 2 ** Math.min(fails - 1, 10));
 			return;
 		}
 		if (!failed) {
