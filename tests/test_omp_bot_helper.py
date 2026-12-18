@@ -294,6 +294,44 @@ printf '%s\n' '{"type":"agent_end","messages":[]}'
         self.assertNotEqual(bad_flag.returncode, 0)
         self.assertIn("--frobnicate", bad_flag.stderr)
 
+    def test_start_flags_after_name_are_parsed_until_double_dash(self):
+        root = tempfile.mkdtemp(prefix="omp-helper-after-name-")
+        self.addCleanup(shutil.rmtree, root, True)
+        for sub in ("state", "home", "work", "bin"):
+            os.makedirs(os.path.join(root, sub))
+        omp = os.path.join(root, "bin", "omp")
+        with open(omp, "w", encoding="utf-8") as fh:
+            fh.write(FAKE_OMP)
+        os.chmod(omp, 0o755)
+        env = {"PATH": os.environ.get("PATH", ""), "HOME": os.path.join(root, "home"), "OMP_BOT_STATE": os.path.join(root, "state"),
+               "XDG_RUNTIME_DIR": os.path.join(root, "home"), "OMP_HELPER_BIN": omp, "FAKE_OMP_OUT": os.path.join(root, "seen")}
+        work = os.path.join(root, "work")
+        jobs_dir = os.path.join(root, "state", "bots", "Test", "helper-jobs")
+        subprocess.run(
+            [BUN, HELPER, "--bot", "Test", "start", "job", "--read-only", "--cwd", work, "--swarm", "wave1", "--max-time", "45", "say hi"],
+            env=env, cwd=work, check=True, capture_output=True, timeout=60,
+        )
+        with open(os.path.join(jobs_dir, "job", "job.json"), encoding="utf-8") as fh:
+            job = json.load(fh)
+        self.assertEqual(job["task"], "say hi")
+        self.assertEqual(job["max_time"], 45)
+        self.assertEqual(job["swarm"], "wave1")
+        self.assertTrue(job["read_only"])
+        self.assertEqual(job["cwd"], work)
+        subprocess.run(
+            [BUN, HELPER, "--bot", "Test", "start", "--read-only", "--cwd", work, "job2", "--", "--keep-as-task", "hi"],
+            env=env, cwd=work, check=True, capture_output=True, timeout=60,
+        )
+        with open(os.path.join(jobs_dir, "job2", "job.json"), encoding="utf-8") as fh:
+            job2 = json.load(fh)
+        self.assertEqual(job2["task"], "--keep-as-task hi")
+        bad = subprocess.run(
+            [BUN, HELPER, "--bot", "Test", "start", "--read-only", "--cwd", work, "bad", "--frobnicate", "say hi"],
+            env=env, cwd=work, capture_output=True, text=True, timeout=30,
+        )
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("--frobnicate", bad.stderr)
+
     def test_read_only_rejects_check_and_score_even_with_zero_rounds(self):
         root = tempfile.mkdtemp(prefix="omp-helper-ro-")
         self.addCleanup(shutil.rmtree, root, True)

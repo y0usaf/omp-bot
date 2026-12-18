@@ -1181,7 +1181,6 @@ if (cmd === "start") {
 		}
 		if (!name) {
 			name = a;
-			endOfFlags = true;
 		} else {
 			taskWords.push(a);
 		}
