@@ -364,19 +364,25 @@ local function init(deps: Deps)
 
 	local function stop_timers()
 		if poll_timer then
-			poll_timer:cancel()
+			pcall(function()
+				poll_timer:cancel()
+			end)
 			poll_timer = nil
 		end
 		if debounce_timer then
-			debounce_timer:cancel()
+			pcall(function()
+				debounce_timer:cancel()
+			end)
 			debounce_timer = nil
 		end
 	end
 
 	local function find_inbox_pane(cx: WindowCx): number?
 		if inbox_pane ~= nil then
-			local info = cx.session:pane(inbox_pane)
-			if info then
+			local ok, info = pcall(function()
+				return cx.session:pane(inbox_pane)
+			end)
+			if ok and info then
 				return inbox_pane
 			end
 			inbox_pane = nil
@@ -713,9 +719,11 @@ local function init(deps: Deps)
 		end
 		poll_timer = tern.timer(POLL_MS, function(cx2)
 			poll_timer = nil
-			if cx2 and find_inbox_pane(cx2) then
-				refresh(cx2, false)
-			end
+			pcall(function()
+				if cx2 and find_inbox_pane(cx2) then
+					refresh(cx2, false)
+				end
+			end)
 		end)
 	end
 
@@ -737,9 +745,11 @@ local function init(deps: Deps)
 		end
 		debounce_timer = tern.timer(math.max(1, math.ceil(DEBOUNCE_MS - elapsed)), function(cx2)
 			debounce_timer = nil
-			if cx2 then
-				refresh(cx2, false)
-			end
+			pcall(function()
+				if cx2 then
+					refresh(cx2, false)
+				end
+			end)
 		end)
 	end
 
