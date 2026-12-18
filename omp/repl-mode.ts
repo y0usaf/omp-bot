@@ -48,8 +48,22 @@ function catalogOf(pi: any): Record<string, unknown>[] {
 			return { name: tool.name, description: tool.description || "", source: tool.sourceInfo?.source || "", ...(schema ? { parameters: schema, input_schema: schema } : {}) };
 		});
 }
-function pyBootstrap(catalog: Record<string, unknown>[]): string {
-	return `import base64 as _cm64, json as _cmjson, os as _cmos
+function pyImageHelper(): string {
+	return `import base64 as _cm64, os as _cmos
+_cm_mime = lambda raw: "image/png" if raw[:8] == b"\\x89PNG\\r\\n\\x1a\\n" else "image/jpeg" if raw[:3] == b"\\xff\\xd8\\xff" else "image/gif" if raw[:6] in (b"GIF87a", b"GIF89a") else "image/webp" if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP" else None
+def image(path):
+    p = _cmos.path.abspath(_cmos.path.expanduser(str(path)))
+    try: raw = open(p, "rb").read()
+    except OSError as exc: raise RuntimeError(f"image: {path} not accessible: {exc}")
+    if len(raw) > ${MAX_IMAGE_BYTES}: raise ValueError(f"image: {path} too large ({len(raw)} bytes)")
+    mime = _cm_mime(raw)
+    if mime is None: raise ValueError(f"image: unsupported image type: {path}")
+    __omp_emit_image({"mimeType": mime, "data": _cm64.b64encode(raw).decode(), "detail": "original"}); return {"path": p, "mimeType": mime, "bytes": len(raw)}
+`;
+}
+function pyBootstrap(catalog: Record<string, unknown>[], noBridge: boolean): string {
+	if (noBridge) return pyImageHelper();
+	return `import json as _cmjson
 _CMC = _cmjson.loads(${JSON.stringify(JSON.stringify(catalog))})
 def _cm_find(name, tool=None):
     if name is None: return None
@@ -79,30 +93,10 @@ class _CMTools:
         return lambda args=None, **kw: _cm_call(name, args, **kw)
     __getitem__ = __getattr__
 tools = _CMTools(); mcp = tools
-_cm_mime = lambda raw: "image/png" if raw[:8] == b"\\x89PNG\\r\\n\\x1a\\n" else "image/jpeg" if raw[:3] == b"\\xff\\xd8\\xff" else "image/gif" if raw[:6] in (b"GIF87a", b"GIF89a") else "image/webp" if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP" else None
-def image(path):
-    p = _cmos.path.abspath(_cmos.path.expanduser(str(path)))
-    try: raw = open(p, "rb").read()
-    except OSError as exc: raise RuntimeError(f"image: {path} not accessible: {exc}")
-    if len(raw) > ${MAX_IMAGE_BYTES}: raise ValueError(f"image: {path} too large ({len(raw)} bytes)")
-    mime = _cm_mime(raw)
-    if mime is None: raise ValueError(f"image: unsupported image type: {path}")
-    __omp_emit_image({"mimeType": mime, "data": _cm64.b64encode(raw).decode(), "detail": "original"}); return {"path": p, "mimeType": mime, "bytes": len(raw)}
-`;
+` + pyImageHelper();
 }
-function jsBootstrap(catalog: Record<string, unknown>[]): string {
+function jsImageHelper(): string {
 	return `globalThis.__cmfs = await import("node:fs"); globalThis.__cmpath = await import("node:path");
-globalThis.__cm_catalog = JSON.parse(${JSON.stringify(JSON.stringify(catalog))});
-globalThis.__cm_find = (name, tool) => {
-  if (name == null) return null;
-  const keys = tool == null ? [String(name)] : [String(name) + "_" + String(tool), String(tool), String(name)];
-  return globalThis.__cm_catalog.find((e) => keys.includes(e.name)) || (tool != null ? globalThis.__cm_catalog.find((e) => e.name.startsWith(String(name)) && e.name.includes(String(tool))) : null) || globalThis.__cm_catalog.find((e) => e.name === String(name) || e.name.endsWith("__" + String(name))) || null;
-};
-globalThis.__cm_call = async (name, args) => { if (!globalThis.__cm_find(name)) throw new Error("tool " + name + " is not bridged"); return await globalThis.__omp_call_tool__(name, args ?? {}); };
-globalThis.tools = new Proxy({}, { get(_t, prop) { if (prop === "call") return async (name, args) => await globalThis.__cm_call(name, args ?? {}); return typeof prop === "string" ? async (args) => await globalThis.__cm_call(prop, args ?? {}) : undefined; } });
-globalThis.mcp = globalThis.tools;
-globalThis.searchTools = (query) => { const q = query == null ? "" : String(query).toLowerCase(); return globalThis.__cm_catalog.filter((e) => !q || (e.name + " " + (e.description || "")).toLowerCase().includes(q)).map((e) => ({ name: e.name, description: e.description || "", source: e.source || "", allowed: true })); };
-globalThis.describeTool = (name, tool) => { if (name == null) return globalThis.__cm_catalog; const entry = globalThis.__cm_find(name, tool); if (!entry) throw new Error("describeTool: unknown tool " + name); return entry; };
 globalThis.image = (file) => {
   const p = globalThis.__cmpath.resolve(String(file));
   let raw;
@@ -115,6 +109,21 @@ globalThis.image = (file) => {
   return { path: p, mimeType: mime, bytes: raw.length };
 };
 `;
+}
+function jsBootstrap(catalog: Record<string, unknown>[], noBridge: boolean): string {
+	if (noBridge) return jsImageHelper();
+	return `globalThis.__cm_catalog = JSON.parse(${JSON.stringify(JSON.stringify(catalog))});
+globalThis.__cm_find = (name, tool) => {
+  if (name == null) return null;
+  const keys = tool == null ? [String(name)] : [String(name) + "_" + String(tool), String(tool), String(name)];
+  return globalThis.__cm_catalog.find((e) => keys.includes(e.name)) || (tool != null ? globalThis.__cm_catalog.find((e) => e.name.startsWith(String(name)) && e.name.includes(String(tool))) : null) || globalThis.__cm_catalog.find((e) => e.name === String(name) || e.name.endsWith("__" + String(name))) || null;
+};
+globalThis.__cm_call = async (name, args) => { if (!globalThis.__cm_find(name)) throw new Error("tool " + name + " is not bridged"); return await globalThis.__omp_call_tool__(name, args ?? {}); };
+globalThis.tools = new Proxy({}, { get(_t, prop) { if (prop === "call") return async (name, args) => await globalThis.__cm_call(name, args ?? {}); return typeof prop === "string" ? async (args) => await globalThis.__cm_call(prop, args ?? {}) : undefined; } });
+globalThis.mcp = globalThis.tools;
+globalThis.searchTools = (query) => { const q = query == null ? "" : String(query).toLowerCase(); return globalThis.__cm_catalog.filter((e) => !q || (e.name + " " + (e.description || "")).toLowerCase().includes(q)).map((e) => ({ name: e.name, description: e.description || "", source: e.source || "", allowed: true })); };
+globalThis.describeTool = (name, tool) => { if (name == null) return globalThis.__cm_catalog; const entry = globalThis.__cm_find(name, tool); if (!entry) throw new Error("describeTool: unknown tool " + name); return entry; };
+` + jsImageHelper();
 }
 async function installCallTool(): Promise<void> {
 	const api = (await import("@oh-my-pi/pi-coding-agent")) as any;
@@ -136,6 +145,8 @@ export default async function codemode(pi: any): Promise<void> {
 	await installCallTool();
 	let bootstrapped = false;
 	let catalogKey = "";
+	const language = normalizeLang(process.env.OMP_REPL_MODE_LANG) ?? LANGUAGE;
+	const noBridge = process.env.OMP_REPL_MODE_NO_BRIDGE === "1";
 	const pure = process.env.OMP_REPL_MODE_PURE !== "0";
 	const syncActive = async () => {
 		if (!pure) return;
@@ -145,7 +156,7 @@ export default async function codemode(pi: any): Promise<void> {
 	const runEval = async (ctx: any, code: string, timeoutSec: number, reset: boolean, signal?: AbortSignal): Promise<EvalResult> => {
 		const callTool = ctx?.callTool as CallTool | undefined;
 		if (typeof callTool !== "function") throw new Error("codemode: ctx.callTool unavailable");
-		const params: Record<string, unknown> = { language: LANGUAGE, code, timeout: timeoutSec };
+		const params: Record<string, unknown> = { language, code, timeout: timeoutSec };
 		if (reset) params.reset = true;
 		return await callTool("eval", params, { signal });
 	};
@@ -153,7 +164,7 @@ export default async function codemode(pi: any): Promise<void> {
 		(result.content ?? []).filter((part): part is { type: "text"; text: string } => part.type === "text").map((part) => part.text).join("\n");
 	const finish = (options: { ok: boolean; body: string; reset: boolean; started: number; images?: ContentPart[]; details?: Record<string, unknown> }) => {
 		const clippedBody = clipped(options.body.replace(/\n$/, ""));
-		const receipt: Record<string, unknown> = { ok: options.ok, exit_code: options.ok ? 0 : 1, duration_ms: Math.max(0, Math.round(performance.now() - options.started)), language: LANGUAGE, reset: options.reset };
+		const receipt: Record<string, unknown> = { ok: options.ok, exit_code: options.ok ? 0 : 1, duration_ms: Math.max(0, Math.round(performance.now() - options.started)), language, reset: options.reset };
 		if (options.reset) receipt.reset_reason = "requested";
 		if (clippedBody.spillPath) { receipt.spill_path = clippedBody.spillPath; receipt.total_bytes = clippedBody.totalBytes; }
 		const footer = `[codemode ${JSON.stringify(receipt)}]`;
@@ -161,9 +172,10 @@ export default async function codemode(pi: any): Promise<void> {
 		if (options.images) content.push(...options.images);
 		return { content, details: { ...(options.details || {}), ...receipt }, ...(options.ok ? {} : { isError: true }) };
 	};
+	const bridgeDoc = noBridge ? "" : " Bridge live tools with await tools.<name>(args) / await mcp.<name>(args), searchTools(query?), describeTool(name).";
 	pi.registerTool({
 		name: "codemode", label: "CodeMode",
-		description: `Persistent ${LANGUAGE === "py" ? "Python" : "JavaScript"} REPL via omp eval; top-level await and declarations persist. Use stdlib for files/shell (${LANGUAGE === "py" ? "pathlib, os, subprocess, re, json" : "node:fs, node:child_process"}). Bridge live tools with await tools.<name>(args) / await mcp.<name>(args), searchTools(query?), describeTool(name). image(path) attaches an image. Pass reset:true to restart the kernel.`,
+		description: `Persistent ${language === "py" ? "Python" : "JavaScript"} REPL via omp eval; top-level await and declarations persist. Use stdlib for files/shell (${language === "py" ? "pathlib, os, subprocess, re, json" : "node:fs, node:child_process"}).${bridgeDoc} image(path) attaches an image. Pass reset:true to restart the kernel.`,
 		parameters: pi.typebox.Type.Object({
 			code: pi.typebox.Type.String({ description: "Source code to execute." }),
 			timeout_sec: pi.typebox.Type.Optional(pi.typebox.Type.Number({ description: "Timeout seconds." })),
@@ -175,21 +187,21 @@ export default async function codemode(pi: any): Promise<void> {
 			const code = typeof params?.code === "string" ? params.code : "";
 			const resetRequested = params?.reset === true;
 			const timeoutSec = clampTimeout(params?.timeout_sec);
-			const catalog = catalogOf(pi);
-			const allowed = catalog.map((entry) => String(entry.name)).filter((name) => name && name !== "codemode");
+			const catalog = noBridge ? [] : catalogOf(pi);
+			const allowed = noBridge ? [] : catalog.map((entry) => String(entry.name)).filter((name) => name && name !== "codemode");
 			const previousActive = pi.getActiveTools();
 			try {
-				if (pure) await pi.setActiveTools(["codemode", ...allowed]);
+				if (pure && !noBridge) await pi.setActiveTools(["codemode", ...allowed]);
 				if (resetRequested) {
-					const resetResult = await runEval(ctx, LANGUAGE === "py" ? "pass" : "0", timeoutSec, true, signal);
+					const resetResult = await runEval(ctx, language === "py" ? "pass" : "0", timeoutSec, true, signal);
 					bootstrapped = false; catalogKey = "";
 					if (resetResult.isError) return finish({ ok: false, body: textOf(resetResult), reset: true, started, details: resetResult.details });
 					if (!code.trim()) return finish({ ok: true, body: "codemode: reset", reset: true, started, details: resetResult.details });
 				}
 				if (!code.trim()) return finish({ ok: false, body: "codemode needs code", reset: false, started });
-				const key = JSON.stringify(catalog);
+				const key = noBridge ? "no-bridge" : JSON.stringify(catalog);
 				if (!bootstrapped || key !== catalogKey) {
-					const bootstrapResult = await runEval(ctx, LANGUAGE === "py" ? pyBootstrap(catalog) : jsBootstrap(catalog), Math.max(30, timeoutSec), false, signal);
+					const bootstrapResult = await runEval(ctx, language === "py" ? pyBootstrap(catalog, noBridge) : jsBootstrap(catalog, noBridge), Math.max(30, timeoutSec), false, signal);
 					if (bootstrapResult.isError) return finish({ ok: false, body: textOf(bootstrapResult), reset: resetRequested, started, details: bootstrapResult.details });
 					bootstrapped = true; catalogKey = key;
 				}
@@ -199,7 +211,7 @@ export default async function codemode(pi: any): Promise<void> {
 			} catch (error) {
 				return finish({ ok: false, body: `codemode: ${error instanceof Error ? error.message : String(error)}`, reset: resetRequested, started, details: { error: String(error) } });
 			} finally {
-				if (pure) {
+				if (pure && !noBridge) {
 					const still = pi.getActiveTools();
 					if (still.length !== previousActive.length || still.some((name: string, index: number) => name !== previousActive[index])) await pi.setActiveTools(previousActive);
 				}

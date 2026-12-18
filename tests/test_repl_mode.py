@@ -360,6 +360,22 @@ class LiveCodemodeTests(unittest.TestCase):
             agent_lists = [names for names in model.tool_lists if names]
             self.assertEqual(agent_lists[0], ["codemode"])
 
+    def test_no_bridge_mode_py(self):
+        tmp = tempfile.mkdtemp(prefix="omp-repl-nobridge-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        model = ScriptedModel([("codemode", {"code": "print('tools' in globals(), 'mcp' in globals(), 'searchTools' in globals(), callable(image))"})])
+        self.addCleanup(model.close)
+        env = isolated_env(tmp, {"OMP_REPL_MODE_LANG": "py", "OMP_REPL_MODE_NO_BRIDGE": "1"})
+        prepare_session(tmp, model)
+        argv = [OMP, "-p", "--no-session", "--mode", "json", "--no-extensions", "--extension", os.path.join(ROOT, "omp", "repl-mode.ts"), "--model", "fake/fake-1", "--no-lsp", "hi"]
+        proc, events = run_json(argv, env, os.path.join(tmp, "work"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        results = [event.get("result") for event in events if event.get("type") == "tool_execution_end" and event.get("toolName") == "codemode"]
+        self.assertEqual(len(results), 1, proc.stderr)
+        self.assertEqual(body_of(results[0]).strip(), "False False False True")
+        agent_lists = [names for names in model.tool_lists if names]
+        self.assertEqual(agent_lists[0], ["codemode"])
+
     def test_default_omp_untouched(self):
         tmp = tempfile.mkdtemp(prefix="omp-plain-")
         self.addCleanup(shutil.rmtree, tmp, True)
