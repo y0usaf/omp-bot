@@ -10,7 +10,7 @@
 .tv-dock:has(> .sf-dock > .sf-col > .sf-col[data-role^='omp.bot.top/']) ~ .tv-fx { display: flex; justify-content: center; align-items: flex-start; }
 .tv-dock:has(> .sf-dock > .sf-col > .sf-col[data-role^='omp.bot.top/']) ~ .tv-fx { z-index: 100; pointer-events: none; }
 .tv-dock:has(> .sf-dock > .sf-col > .sf-col[data-role^='omp.bot.top/']) ~ .tv-layer::before,
-.tv-dock:has(> .sf-dock > .sf-col > .sf-col[data-role^='omp.bot.top/']) ~ .tv-fx::before { position: relative; z-index: 3; top: calc(10em / 14); height: calc(40em / 14); padding: 0 calc(13.5em / 14) 0 calc(39.5em / 14); box-sizing: border-box; line-height: calc(40em / 14); white-space: nowrap; font-family: var(--sans); font-size: calc(14px * var(--tn-zoom, 1)); font-weight: 500; color: var(--t1); border-radius: 9999px; background-color: var(--dock-ink, var(--panel, transparent)); pointer-events: none; }
+.tv-dock:has(> .sf-dock > .sf-col > .sf-col[data-role^='omp.bot.top/']) ~ .tv-fx::before { position: relative; z-index: 3; top: calc(10em / 14); height: calc(40em / 14); padding: 0 calc(13.5em / 14) 0 calc(39.5em / 14); box-sizing: border-box; line-height: calc(40em / 14); white-space: nowrap; font-family: var(--sans); font-size: calc(14px * var(--tn-zoom, 1)); font-weight: 500; color: var(--t1); border-radius: 9999px; background-color: var(--dock-ink, var(--bg-1, transparent)); pointer-events: none; }
 .tv-dock:has(> .sf-dock > .sf-col > .sf-col[data-role^='omp.bot.top/']) ~ .tv-fx::before { color: transparent; background-color: transparent; }
 .tv-dock:has(> .sf-dock > .sf-col > .sf-col[data-role^='omp.bot.top/']) ~ .tv-layer::after,
 .tv-dock:has(> .sf-dock > .sf-col > .sf-col[data-role^='omp.bot.top/']) ~ .tv-fx::after { content: ''; order: -1; position: relative; z-index: 4; top: calc(8em / 44); left: calc(-2.5em / 44); width: 1em; height: 1em; margin-right: -1em; font-size: calc(44px * var(--tn-zoom, 1)); background-repeat: no-repeat; background-size: 1em 1em; background-position: 0 0; pointer-events: none; }
@@ -55,7 +55,7 @@
 :root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble'].collapsed > .sf-card-head > .sf-head,
 :root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble'].collapsed > .sf-card-head > .sf-row[data-role='omp.bot.bubble.head'] { flex: 0 1 auto; }
 :root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble'] > .sf-card-head,
-:root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble'] > .sf-card-body { margin: 0; border: 1px solid var(--bubble-ring, var(--l2)); background: var(--bubble-wash, var(--panel)); box-shadow: none; transition: background-color 0.16s ease, border-color 0.16s ease; }
+:root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble'] > .sf-card-body { margin: 0; border: 1px solid var(--bubble-ring, var(--l2)); background: var(--bubble-wash, var(--bg-1)); box-shadow: none; transition: background-color 0.16s ease, border-color 0.16s ease; }
 :root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble'] > .sf-card-head { position: relative; box-sizing: border-box; min-height: var(--bubble-h, var(--cc-dock-h, 44px)); padding: 6px 14px 6px 16px; gap: 8px; border-radius: var(--bubble-r, 22px) var(--bubble-r, 22px) 0 0; cursor: pointer; overflow: visible; }
 :root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble'].collapsed > .sf-card-head { border-radius: var(--bubble-r, 22px); }
 :root:not(#bot) .sf-chat-reader .sf-card[data-role='omp.bot.bubble'].collapsed > .sf-card-head:hover { border-color: var(--bubble-ink, var(--l3)); }
