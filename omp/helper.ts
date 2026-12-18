@@ -24,7 +24,7 @@ import { createConnection, createServer } from "node:net";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { note } from "./wake-note.ts";
-import { STATE as RAW_STATE } from "./paths.ts";
+import { ROOT, STATE as RAW_STATE } from "./paths.ts";
 
 type JobState =
 	| "starting"
@@ -1425,11 +1425,15 @@ if (cmd === "start") {
 			? Math.min(120000, Math.max(2000, Math.floor(job.max_time * 150)), Math.floor(job.max_time * 1000 * 0.25))
 			: 0;
 	const spinLimitForJob = () => (typeof job.spin_limit === "number" ? job.spin_limit : defaultSpinLimit);
+	const helperModel = (process.env.OMP_BOT_HELPER_MODEL || "").trim();
+	const replMode = process.env.OMP_HELPER_REPL_MODE !== "0" && !helperModel.startsWith("agy/") && !job.read_only;
 	const jobOmpEnv = () => {
 		const env = childCleanEnv();
 		env.OMP_HELPER_DEPTH = String(job.depth ?? 1);
 		env.OMP_HELPER_PARENT_RUN_ID = job.run_id;
 		env.OMP_HELPER_PARENT_DEADLINE_MS = String(deadlineEpochMs);
+		if (replMode) env.OMP_REPL_MODE_LANG = "py";
+		else delete env.OMP_REPL_MODE_LANG;
 		return env;
 	};
 
@@ -1581,6 +1585,7 @@ if (cmd === "start") {
 			args.push(`--config=${process.env.OMP_BOT_HELPER_CONFIG}`);
 		}
 		args.push(`--config=${join(h, "config.yml")}`);
+		if (replMode) args.push("-e", join(ROOT, "omp", "repl-mode.ts"));
 		if (job.read_only) {
 			args.push("--no-extensions");
 			const extDir = join(homedir(), ".omp", "agent", "ext");
