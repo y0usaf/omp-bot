@@ -1,6 +1,7 @@
 import base64
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -11,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OMP = shutil.which("omp")
 LAUNCHER = os.path.join(ROOT, "bin", "omp-repl-mode")
+LUIN_SHELL_BIN = os.environ.get("OMP_REPL_LUIN_SHELL_BIN") or "/run/luin/booted/bin/luin-shell"
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
 PROBE_EXT = """import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 export default function(pi: ExtensionAPI): void {
@@ -213,18 +215,18 @@ class LauncherTests(unittest.TestCase):
 
 @unittest.skipUnless(OMP, "needs omp")
 class LiveCodemodeTests(unittest.TestCase):
-    def run_session(self, language, script, extra_ext=None, cwd_files=None):
+    def run_session(self, language, script, extra_ext=None, cwd_files=None, env_extra=None):
         tmp = tempfile.mkdtemp(prefix="omp-repl-live-")
         self.addCleanup(shutil.rmtree, tmp, True)
         model = ScriptedModel(script)
         self.addCleanup(model.close)
-        env = isolated_env(tmp)
+        env = isolated_env(tmp, env_extra)
         prepare_session(tmp, model)
         work = os.path.join(tmp, "work")
         for name, data in (cwd_files or {}).items():
             with open(os.path.join(work, name), "wb") as fh:
                 fh.write(data)
-        argv = [LAUNCHER, "--lang", language, "--model", "fake/fake-1", "-p", "--no-session", "--mode", "json", "--no-extensions"]
+        argv = [LAUNCHER] + (["--lang", language] if language in ("py", "js") else []) + ["--model", "fake/fake-1", "-p", "--no-session", "--mode", "json", "--no-extensions"]
         if extra_ext:
             ext_path = os.path.join(tmp, "extra.ts")
             with open(ext_path, "w", encoding="utf-8") as fh:
@@ -233,11 +235,18 @@ class LiveCodemodeTests(unittest.TestCase):
         argv.append("hi")
         proc, events = run_json(argv, env, work)
         self.assertEqual(proc.returncode, 0, proc.stderr)
+        tool_name = "eval" if language in ("luin-shell", "luin") else "py"
         results = []
         for event in events:
-            if event.get("type") == "tool_execution_end" and event.get("toolName") == "py":
+            if event.get("type") == "tool_execution_end" and event.get("toolName") == tool_name:
                 results.append(event.get("result"))
         return tmp, work, model, results
+
+    def assert_single_eval_only(self, model):
+        agent_lists = [names for names in model.tool_lists if names]
+        self.assertTrue(agent_lists)
+        for names in agent_lists:
+            self.assertEqual(names, ["eval"])
 
     def assert_single_tool_only(self, model):
         agent_lists = [names for names in model.tool_lists if names]
@@ -375,6 +384,65 @@ class LiveCodemodeTests(unittest.TestCase):
         self.assertEqual(body_of(results[0]).strip(), "False False False True")
         agent_lists = [names for names in model.tool_lists if names]
         self.assertEqual(agent_lists[0], ["py"])
+
+    @unittest.skipUnless(os.path.isfile(LUIN_SHELL_BIN), "needs luin-shell")
+    def test_luin_shell_repl_live(self):
+        script = [
+            {"code": "export LUIN_TOKEN=abc123\ncd work\nmkdir -p sub\ncd sub\n,(define lx 41)\necho $LUIN_TOKEN\npwd"},
+            {"code": "echo $LUIN_TOKEN\npwd\n,(+ lx 1)"},
+            {"code": "echo old > note.txt\ncat note.txt"},
+            {"code": "python3 -c \"from pathlib import Path; p=Path('note.txt'); p.write_text(p.read_text().replace('old','new')); print(p.read_text().strip())\""},
+            {"code": "test -f note.txt && cat note.txt"},
+            {"code": "python3 -c \"print('x'*30); [print('x'*30) for _ in range(900)]\""},
+            {"code": "sleep 5", "timeout_sec": 0.5},
+            {"code": "echo recovered"},
+            {"code": "", "reset": True},
+            {"code": "printf '%s|%s\\n' \"${LUIN_TOKEN:-unset}\" \"$(pwd)\""},
+            {"code": ",lx"},
+        ]
+        steps = [("eval", item) for item in script]
+        tmp, work, model, results = self.run_session("luin-shell", steps, env_extra={"OMP_REPL_MODE_LANG": "luin-shell"})
+        self.assertEqual(len(results), len(script))
+        self.assert_single_eval_only(model)
+        sub = os.path.join(work, "sub")
+        body0 = body_of(results[0])
+        self.assertIn("abc123", body0)
+        self.assertTrue(body0.strip().splitlines()[-1].endswith(sub))
+        body1 = body_of(results[1])
+        self.assertIn("abc123", body1)
+        self.assertIn("42", body1.strip().splitlines())
+        self.assertTrue(body1.strip().splitlines()[-2].endswith(sub))
+        self.assertEqual(body_of(results[2]).strip(), "old")
+        self.assertEqual(body_of(results[3]).strip(), "new")
+        self.assertEqual(body_of(results[4]).strip(), "new")
+        self.assert_spill(results[5], tmp)
+        self.assertFalse(results[6]["details"]["ok"])
+        self.assertEqual(results[6]["details"]["exit_code"], 124)
+        self.assertTrue(results[6]["details"]["timed_out"])
+        self.assertIn("timed out", body_of(results[6]))
+        self.assertEqual(body_of(results[7]).strip(), "recovered")
+        self.assertEqual(results[8]["details"]["reset"], True)
+        self.assertEqual(results[8]["details"]["reset_reason"], "requested")
+        self.assertEqual(body_of(results[8]).strip(), "eval: reset")
+        self.assertIn("unset|" + work, body_of(results[9]).strip())
+        self.assertIn("unbound variable", body_of(results[10]))
+        self.assertIn("lx", body_of(results[10]))
+
+    @unittest.skipUnless(os.path.isfile(LUIN_SHELL_BIN), "needs luin-shell")
+    def test_luin_shell_alias_and_bin_override(self):
+        helper_tmp = tempfile.mkdtemp(prefix="omp-repl-luinbin-")
+        self.addCleanup(shutil.rmtree, helper_tmp, True)
+        log = os.path.join(helper_tmp, "invoked.txt")
+        wrapper = os.path.join(helper_tmp, "my-luin-shell")
+        with open(wrapper, "w", encoding="utf-8") as fh:
+            fh.write(f"#!/bin/sh\nprintf '%s\\n' \"$*\" > {shlex.quote(log)}\nexec {shlex.quote(LUIN_SHELL_BIN)} \"$@\"\n")
+        os.chmod(wrapper, 0o755)
+        tmp, work, model, results = self.run_session("luin", [("eval", {"code": "echo alias-ok"})], env_extra={"OMP_REPL_MODE_LANG": "luin", "OMP_REPL_LUIN_SHELL_BIN": wrapper})
+        self.assertEqual(len(results), 1)
+        self.assert_single_eval_only(model)
+        self.assertEqual(body_of(results[0]).strip(), "alias-ok")
+        with open(log, encoding="utf-8") as fh:
+            self.assertEqual(fh.read().strip(), "--repl")
 
     def test_default_omp_untouched(self):
         tmp = tempfile.mkdtemp(prefix="omp-plain-")

@@ -1,4 +1,5 @@
-import { chmodSync, closeSync, mkdirSync, openSync, writeSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, writeSync } from "node:fs";
 import { join } from "node:path";
 const INLINE_LIMIT = 16384;
 const HEAD_BYTES = Math.floor(INLINE_LIMIT * 0.6);
@@ -10,9 +11,9 @@ const BRIDGE_SKIP = new Set(["read","write","edit","ast_grep","ast_edit","bash",
 type ContentPart = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
 type EvalResult = { content?: ContentPart[]; details?: Record<string, unknown>; isError?: boolean };
 type CallTool = (name: string, params: Record<string, unknown>, options?: { signal?: AbortSignal }) => Promise<EvalResult>;
-const normalizeLang = (value: unknown): "py" | "js" | undefined => {
+const normalizeLang = (value: unknown): "py" | "js" | "luin-shell" | undefined => {
 	const text = String(value ?? "").trim().toLowerCase();
-	return text === "py" || text === "python" ? "py" : text === "js" || text === "node" || text === "javascript" ? "js" : undefined;
+	return text === "py" || text === "python" ? "py" : text === "js" || text === "node" || text === "javascript" ? "js" : text === "luin-shell" || text === "luin" || text === "luinshell" ? "luin-shell" : undefined;
 };
 const LANGUAGE = normalizeLang(process.env.OMP_REPL_MODE_LANG) ?? "py";
 const clampTimeout = (value: unknown): number => { const n = typeof value === "number" ? value : Number(value); return Number.isFinite(n) ? Math.min(3600, Math.max(0.05, n)) : 120; };
@@ -146,12 +147,154 @@ export default async function codemode(pi: any): Promise<void> {
 	let bootstrapped = false;
 	let catalogKey = "";
 	const language = normalizeLang(process.env.OMP_REPL_MODE_LANG) ?? LANGUAGE;
+	const luinLang = language === "luin-shell";
+	const toolName = luinLang ? "eval" : "py";
 	const noBridge = process.env.OMP_REPL_MODE_NO_BRIDGE === "1";
 	const pure = process.env.OMP_REPL_MODE_PURE !== "0";
+	let luinChild: any = null;
+	let luinCall: any = null;
+	let luinSerial = 0;
+	let luinQueue: Promise<unknown> = Promise.resolve();
+	const luinBin = (): string => {
+		const configured = process.env.OMP_REPL_LUIN_SHELL_BIN;
+		if (configured && configured.trim()) return configured.trim();
+		const booted = "/run/luin/booted/bin/luin-shell";
+		return existsSync(booted) ? booted : "luin-shell";
+	};
+	const stopLuin = (): void => {
+		const proc = luinChild;
+		luinChild = null;
+		if (!proc) return;
+		try { proc.stdin.end(); } catch {}
+		try {
+			if (process.platform !== "win32" && proc.pid) process.kill(-proc.pid, "SIGKILL");
+			else proc.kill("SIGKILL");
+		} catch { try { proc.kill("SIGKILL"); } catch {} }
+		try { proc.stdout.destroy(); } catch {}
+		try { proc.stderr.destroy(); } catch {}
+	};
+	const buildLuinBody = (call: any): { body: string; status: number | null } => {
+		const text = call.stdout;
+		const idx = text.indexOf(call.marker);
+		if (idx < 0) return { body: call.events.map((event: any) => event.text).join(""), status: null };
+		const tail = text.slice(idx + call.marker.length);
+		const match = /^:(-?\d+)\r?\n?/.exec(tail);
+		const status = match ? Number(match[1]) : null;
+		const markerEnd = idx + call.marker.length + (match ? match[0].length : 0);
+		let outOffset = 0;
+		let body = "";
+		for (const event of call.events) {
+			if (event.stream === "err") { body += event.text; continue; }
+			const start = outOffset;
+			const end = outOffset + event.text.length;
+			outOffset = end;
+			if (end <= idx || start >= markerEnd) { body += event.text; continue; }
+			if (start < idx) body += event.text.slice(0, idx - start);
+			if (end > markerEnd) body += event.text.slice(markerEnd - start);
+		}
+		return { body, status };
+	};
+	const resolveLuinCall = (call: any, result: any): void => {
+		if (call.done) return;
+		call.done = true;
+		if (call.timer) clearTimeout(call.timer);
+		if (call.drainTimer) clearTimeout(call.drainTimer);
+		if (call.abort) call.abort();
+		if (luinCall === call) luinCall = null;
+		call.resolve(result);
+	};
+	const handleLuinOutput = (proc: any, stream: "out" | "err", text: string): void => {
+		if (luinChild !== proc) return;
+		const call = luinCall;
+		if (!call || call.proc !== proc || call.done) return;
+		call.events.push({ stream, text });
+		if (stream !== "out") return;
+		call.stdout += text;
+		if (!call.drainTimer && call.stdout.includes(call.marker)) {
+			call.drainTimer = setTimeout(() => {
+				call.drainTimer = null;
+				if (call.done) return;
+				const info = buildLuinBody(call);
+				resolveLuinCall(call, { body: info.body, exitCode: info.status, timedOut: false, died: false });
+			}, 25);
+		}
+	};
+	const handleLuinError = (proc: any, error: Error): void => {
+		if (luinChild === proc) luinChild = null;
+		const call = luinCall;
+		if (!call || call.proc !== proc || call.done) return;
+		const info = buildLuinBody(call);
+		resolveLuinCall(call, { body: info.body, exitCode: null, timedOut: false, died: true, error: `luin-shell: ${error.message}` });
+	};
+	const handleLuinExit = (proc: any, code: number | null, signal: string | null): void => {
+		if (luinChild === proc) luinChild = null;
+		const call = luinCall;
+		if (!call || call.proc !== proc || call.done) return;
+		const info = buildLuinBody(call);
+		if (info.status !== null) {
+			resolveLuinCall(call, { body: info.body, exitCode: info.status, timedOut: false, died: false });
+			return;
+		}
+		const reason = signal ? `luin-shell exited (${signal})` : code !== null ? `luin-shell exited (code ${code})` : "luin-shell exited";
+		resolveLuinCall(call, { body: info.body, exitCode: code, timedOut: false, died: true, error: reason });
+	};
+	const ensureLuin = (): any => {
+		if (luinChild && luinChild.exitCode === null) return luinChild;
+		if (luinChild) stopLuin();
+		const proc = spawn(luinBin(), ["--repl"], { stdio: ["pipe", "pipe", "pipe"], env: process.env, cwd: process.cwd(), detached: process.platform !== "win32" });
+		luinChild = proc;
+		proc.stdin.on("error", () => {});
+		proc.stdout.setEncoding("utf8");
+		proc.stderr.setEncoding("utf8");
+		proc.stdout.on("data", (text: string) => handleLuinOutput(proc, "out", text));
+		proc.stderr.on("data", (text: string) => handleLuinOutput(proc, "err", text));
+		proc.on("error", (error: Error) => handleLuinError(proc, error));
+		proc.on("exit", (code: number | null, signal: string | null) => handleLuinExit(proc, code, signal));
+		return proc;
+	};
+	const runLuinOnce = (code: string, timeoutSec: number, signal?: AbortSignal): Promise<any> => new Promise((resolve) => {
+		let proc: any;
+		try { proc = ensureLuin(); } catch (error) {
+			resolve({ body: "", exitCode: null, timedOut: false, died: true, error: `luin-shell: ${error instanceof Error ? error.message : String(error)}` });
+			return;
+		}
+		const marker = `__OMP_LUIN_${process.pid}_${++luinSerial}_${Math.random().toString(16).slice(2, 10)}__`;
+		const call: any = { marker, proc, stdout: "", events: [], done: false, timer: null, drainTimer: null, abort: null, resolve };
+		luinCall = call;
+		call.timer = setTimeout(() => {
+			const info = buildLuinBody(call);
+			resolveLuinCall(call, { body: info.body, exitCode: null, timedOut: true, died: false });
+			stopLuin();
+		}, Math.max(1, Math.round(timeoutSec * 1000)));
+		if (signal) {
+			const onAbort = () => {
+				const info = buildLuinBody(call);
+				resolveLuinCall(call, { body: info.body, exitCode: null, timedOut: false, died: true, error: "aborted" });
+				stopLuin();
+			};
+			if (signal.aborted) {
+				onAbort();
+				return;
+			}
+			signal.addEventListener("abort", onAbort, { once: true });
+			call.abort = () => signal.removeEventListener("abort", onAbort);
+		}
+		const payload = `${code.endsWith("\n") ? code : `${code}\n`}printf '%s:%s\\n' '${marker}' "$?"\n`;
+		try { proc.stdin.write(payload); } catch (error) {
+			const info = buildLuinBody(call);
+			resolveLuinCall(call, { body: info.body, exitCode: null, timedOut: false, died: true, error: `luin-shell: ${error instanceof Error ? error.message : String(error)}` });
+			stopLuin();
+		}
+	});
+	function enqueueLuin<T>(fn: () => Promise<T>): Promise<T> {
+		const next = luinQueue.then(fn, fn);
+		luinQueue = next.then(() => undefined, () => undefined);
+		return next;
+	}
 	const syncActive = async () => {
 		if (!pure) return;
 		const active = pi.getActiveTools();
-		if (active.length !== 1 || active[0] !== "py") await pi.setActiveTools(["py"]);
+		if (active.length !== 1 || active[0] !== toolName) await pi.setActiveTools([toolName]);
 	};
 	const runEval = async (ctx: any, code: string, timeoutSec: number, reset: boolean, signal?: AbortSignal): Promise<EvalResult> => {
 		const callTool = ctx?.callTool as CallTool | undefined;
@@ -162,9 +305,9 @@ export default async function codemode(pi: any): Promise<void> {
 	};
 	const textOf = (result: EvalResult): string =>
 		(result.content ?? []).filter((part): part is { type: "text"; text: string } => part.type === "text").map((part) => part.text).join("\n");
-	const finish = (options: { ok: boolean; body: string; reset: boolean; started: number; images?: ContentPart[]; details?: Record<string, unknown> }) => {
+	const finish = (options: { ok: boolean; body: string; reset: boolean; started: number; images?: ContentPart[]; details?: Record<string, unknown>; exitCode?: number }) => {
 		const clippedBody = clipped(options.body.replace(/\n$/, ""));
-		const receipt: Record<string, unknown> = { ok: options.ok, exit_code: options.ok ? 0 : 1, duration_ms: Math.max(0, Math.round(performance.now() - options.started)), language, reset: options.reset };
+		const receipt: Record<string, unknown> = { ok: options.ok, exit_code: options.exitCode !== undefined ? options.exitCode : options.ok ? 0 : 1, duration_ms: Math.max(0, Math.round(performance.now() - options.started)), language, reset: options.reset };
 		if (options.reset) receipt.reset_reason = "requested";
 		if (clippedBody.spillPath) { receipt.spill_path = clippedBody.spillPath; receipt.total_bytes = clippedBody.totalBytes; }
 		const footer = `[py ${JSON.stringify(receipt)}]`;
@@ -174,12 +317,12 @@ export default async function codemode(pi: any): Promise<void> {
 	};
 	const bridgeDoc = noBridge ? "" : " Bridge live tools with await tools.<name>(args) / await mcp.<name>(args), searchTools(query?), describeTool(name).";
 	pi.registerTool({
-		name: "py", label: "Python REPL",
-		description: `Persistent ${language === "py" ? "Python" : "JavaScript"} REPL via omp eval; top-level await and declarations persist. Use stdlib for files/shell (${language === "py" ? "pathlib, os, subprocess, re, json" : "node:fs, node:child_process"}).${bridgeDoc} image(path) attaches an image. Pass reset:true to restart the kernel.`,
+		name: toolName, label: luinLang ? "Luin Shell REPL" : "Python REPL",
+		description: luinLang ? "Persistent POSIX shell with integrated Luin S-expression REPL (luin-shell --repl); cwd, environment variables, shell functions and Luin definitions persist across calls. Use standard Unix tools, luin-grep, python3, or ,(...) shorthand for Luin S-expressions (e.g. ,(+ 1 2)). Send one snippet per tool call (single tool call per step). Pass reset:true to restart the shell." : `Persistent ${language === "py" ? "Python" : "JavaScript"} REPL via omp eval; top-level await and declarations persist. Use stdlib for files/shell (${language === "py" ? "pathlib, os, subprocess, re, json" : "node:fs, node:child_process"}).${bridgeDoc} image(path) attaches an image. Pass reset:true to restart the kernel.`,
 		parameters: pi.typebox.Type.Object({
-			code: pi.typebox.Type.String({ description: "Source code to execute." }),
+			code: pi.typebox.Type.String({ description: luinLang ? "Shell and/or Luin S-expression source to execute." : "Source code to execute." }),
 			timeout_sec: pi.typebox.Type.Optional(pi.typebox.Type.Number({ description: "Timeout seconds." })),
-			reset: pi.typebox.Type.Optional(pi.typebox.Type.Boolean({ description: "Reset the kernel before running." })),
+			reset: pi.typebox.Type.Optional(pi.typebox.Type.Boolean({ description: luinLang ? "Restart the shell before running." : "Reset the kernel before running." })),
 		}),
 		loadMode: "essential", approval: "write",
 		async execute(_callId: string, params: any, signal?: AbortSignal, _onUpdate?: any, ctx?: any) {
@@ -187,6 +330,27 @@ export default async function codemode(pi: any): Promise<void> {
 			const code = typeof params?.code === "string" ? params.code : "";
 			const resetRequested = params?.reset === true;
 			const timeoutSec = clampTimeout(params?.timeout_sec);
+			if (luinLang) {
+				try {
+					const run = await enqueueLuin(async () => {
+						if (resetRequested) stopLuin();
+						if (!code.trim()) return null;
+						return await runLuinOnce(code, timeoutSec, signal);
+					});
+					if (run === null) {
+						if (resetRequested) return finish({ ok: true, body: "eval: reset", reset: true, started, exitCode: 0, details: { backend: "luin-shell" } });
+						return finish({ ok: false, body: "eval needs code", reset: false, started, exitCode: 1 });
+					}
+					let body = run.body;
+					if (run.timedOut) body = body ? `${body}\nluin-shell: timed out after ${timeoutSec}s` : `luin-shell: timed out after ${timeoutSec}s`;
+					else if (run.error) body = body ? `${body}\n${run.error}` : run.error;
+					const ok = !run.timedOut && !run.error && run.exitCode === 0;
+					const exitCode = run.timedOut ? 124 : typeof run.exitCode === "number" ? run.exitCode : 1;
+					return finish({ ok, body, reset: resetRequested, started, exitCode, details: { backend: "luin-shell", timed_out: run.timedOut, died: run.died, ...(run.exitCode !== null ? { shell_exit_code: run.exitCode } : {}) } });
+				} catch (error) {
+					return finish({ ok: false, body: `eval: ${error instanceof Error ? error.message : String(error)}`, reset: resetRequested, started });
+				}
+			}
 			const catalog = noBridge ? [] : catalogOf(pi);
 			const allowed = noBridge ? [] : catalog.map((entry) => String(entry.name)).filter((name) => name && name !== "py");
 			const previousActive = pi.getActiveTools();
@@ -220,4 +384,13 @@ export default async function codemode(pi: any): Promise<void> {
 	});
 	pi.on("session_start", async () => { await syncActive(); });
 	pi.on("before_agent_start", async () => { await syncActive(); return undefined; });
+	pi.on("session_shutdown", async () => { stopLuin(); });
+	process.once("exit", () => {
+		const proc = luinChild;
+		if (!proc) return;
+		try {
+			if (process.platform !== "win32" && proc.pid) process.kill(-proc.pid, "SIGKILL");
+			else proc.kill("SIGKILL");
+		} catch {}
+	});
 }
