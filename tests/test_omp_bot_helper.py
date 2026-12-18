@@ -294,6 +294,58 @@ printf '%s\n' '{"type":"agent_end","messages":[]}'
         self.assertNotEqual(bad_flag.returncode, 0)
         self.assertIn("--frobnicate", bad_flag.stderr)
 
+    def test_read_only_rejects_check_and_score_even_with_zero_rounds(self):
+        root = tempfile.mkdtemp(prefix="omp-helper-ro-")
+        self.addCleanup(shutil.rmtree, root, True)
+        for sub in ("state", "home", "work"):
+            os.makedirs(os.path.join(root, sub))
+        env = {"PATH": os.environ.get("PATH", ""), "HOME": os.path.join(root, "home"), "OMP_BOT_STATE": os.path.join(root, "state"),
+               "XDG_RUNTIME_DIR": os.path.join(root, "home"), "OMP_HELPER_BIN": "/bin/false"}
+        work = os.path.join(root, "work")
+        cases = (
+            ("c0", ["--check-rounds", "0", "--check", "true"], "--check"),
+            ("c0b", ["--check", "true", "--check-rounds=0"], "--check"),
+            ("g0", ["--gate-rounds", "0", "--gate", "true"], "--check"),
+            ("sc", ["--score-cmd", "echo score=1"], "--score-cmd"),
+        )
+        for name, flags, want in cases:
+            res = subprocess.run(
+                [BUN, HELPER, "--bot", "Test", "start", "--read-only", "--cwd", work, *flags, name, "say hi"],
+                env=env, cwd=work, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(res.returncode, 2, name + res.stdout + res.stderr)
+            self.assertIn("--read-only cannot be combined with " + want, res.stderr)
+            self.assertFalse(os.path.exists(os.path.join(root, "state", "bots", "Test", "helper-jobs", name)))
+
+    def test_read_only_keeps_provider_and_board_extensions(self):
+        root = tempfile.mkdtemp(prefix="omp-helper-roext-")
+        self.addCleanup(shutil.rmtree, root, True)
+        for sub in ("state", "home/.omp/agent/ext", "work", "bin"):
+            os.makedirs(os.path.join(root, sub))
+        ext = os.path.join(root, "home", ".omp", "agent", "ext")
+        for name in ("agy.ts", "board.ts"):
+            open(os.path.join(ext, name), "w").close()
+        omp = os.path.join(root, "bin", "omp")
+        seen = os.path.join(root, "seen")
+        with open(omp, "w", encoding="utf-8") as fh:
+            fh.write('#!/bin/sh\nprintf \'%s\\n\' "$@" "sock=$OMP_BOARD_SOCK" > "$SEEN"\necho \'{"type":"agent_end","messages":[]}\'\n')
+        os.chmod(omp, 0o755)
+        env = {"PATH": os.environ.get("PATH", ""), "HOME": os.path.join(root, "home"), "OMP_BOT_STATE": os.path.join(root, "state"),
+               "XDG_RUNTIME_DIR": os.path.join(root, "home"), "OMP_HELPER_BIN": omp, "SEEN": seen, "OMP_BOARD_SOCK": "/tmp/fake-board.sock"}
+        work = os.path.join(root, "work")
+        subprocess.run([BUN, HELPER, "--bot", "Test", "start", "--read-only", "--cwd", work, "rox", "say hi"], env=env, cwd=work, check=True, capture_output=True, timeout=60)
+        rc = os.path.join(root, "state", "bots", "Test", "helper-jobs", "rox", "rc")
+        deadline = time.time() + 30
+        while not open(rc, encoding="utf-8").read().strip():
+            self.assertLess(time.time(), deadline, "the helper never finished")
+            time.sleep(0.1)
+        args = open(seen, encoding="utf-8").read().splitlines()
+        self.assertIn("--no-extensions", args)
+        self.assertIn(os.path.join(ext, "agy.ts"), args)
+        self.assertIn(os.path.join(ext, "board.ts"), args)
+        self.assertIn("--tools=read,grep,glob,board_read", args)
+        self.assertIn("sock=/tmp/fake-board.sock", args)
+
     def test_duplicate_active_name_rejected_without_clobbering(self):
         root = tempfile.mkdtemp(prefix="omp-helper-dup-")
         self.addCleanup(shutil.rmtree, root, True)

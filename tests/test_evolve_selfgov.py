@@ -8,7 +8,7 @@ import time
 import unittest
 
 import live_guard
-from test_omp_board import Harness
+from test_omp_board import Harness, mint_ulid
 
 HELPER = os.path.join(live_guard.ROOT, "bin", "omp-bot-helper")
 NODE = shutil.which("node")
@@ -322,8 +322,10 @@ printf '%s\n' '{"type":"agent_end","messages":[]}'
         self.assertEqual(p2.returncode, 0, err2)
         self.assertIn("selfgov: completed", out1)
         self.assertIn("selfgov: completed", out2)
-        ran = [line.strip() for line in open(self.task_log, encoding="utf-8") if line.strip()]
+        logged = open(self.task_log, encoding="utf-8").read()
+        ran = [line.strip() for line in logged.splitlines() if line.startswith("task-")]
         self.assertEqual(sorted(ran), ["task-one", "task-three", "task-two"])
+        self.assertEqual(logged.count("[budget] Hard limit 30s. At 22s wrap up"), 3)
         self.assertEqual(len(ran), 3)
         posts = self.h.read("Bravo", topic=topic)["posts"]
         tasks = [p for p in posts if not p["body"].startswith("[selfgov]")]
@@ -341,7 +343,174 @@ printf '%s\n' '{"type":"agent_end","messages":[]}'
         )
         self.assertEqual(again.returncode, 0, again.stderr)
         self.assertIn("completed 0 task(s)", again.stdout)
-        self.assertEqual(len([line for line in open(self.task_log, encoding="utf-8") if line.strip()]), 3)
+        self.assertEqual(len([line for line in open(self.task_log, encoding="utf-8") if line.startswith("task-")]), 3)
+
+    def run_sg(self, bot, args, env=None, timeout=90):
+        e = self.worker_env(bot)
+        e.update(env or {})
+        return subprocess.run([NODE, HELPER, "--bot", bot, "selfgov", *args], env=e, cwd=self.work, capture_output=True, text=True, timeout=timeout)
+
+    def first_lines(self):
+        return [line.strip() for line in open(self.task_log, encoding="utf-8") if line.strip() and not line.startswith("[budget]")]
+
+    def board_posts(self, topic):
+        return self.h.read("Alpha", topic=topic)["posts"]
+
+    def write_text_omp(self):
+        self.write_omp("""#!/bin/sh
+prompt=""
+for last in "$@"; do prompt="$last"; done
+printf '%s\\n' "$prompt" | head -n 1 >> "$TASK_LOG"
+printf '%s\\n' "$@" > "$TASK_LOG.args"
+case "$prompt" in
+  *poison*) exit 1 ;;
+  *slow*) exec sleep 30 ;;
+esac
+text="artifact-ok"
+case "$prompt" in
+  *"[review-req]"*task-bloat*) text="SIMPLIFY: delete foo.ts" ;;
+  *"[review-req]"*) text="PASS" ;;
+esac
+printf '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"%s"}]}}\\n' "$text"
+printf '%s\\n' '{"type":"agent_end","messages":[]}'
+""")
+
+    def common(self, topic, *extra):
+        return ["--topic", topic, "--domain", "personal", "--max-tasks", "10", "--read-only", "--cwd", self.work, "--timeout", "30", *extra]
+
+    def test_selfgov_failed_units_retry_twice_then_block(self):
+        self.write_text_omp()
+        topic = "t/poison"
+        bad = self.h.post("Alpha", topic=topic, body="poison-task", root=True)["id"]
+        good = self.h.post("Alpha", topic=topic, body="task-good", root=True)["id"]
+        res = self.run_sg("Bravo", self.common(topic))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("(retry 1/2)", res.stdout)
+        self.assertIn("(retry 2/2)", res.stdout)
+        self.assertIn("(blocked)", res.stdout)
+        self.assertEqual(self.first_lines().count("poison-task"), 3)
+        self.assertEqual(self.first_lines().count("task-good"), 1)
+        results = [p for p in self.board_posts(topic) if p["body"].startswith("[selfgov]")]
+        self.assertEqual(len([p for p in results if p["reply_to"] == bad and "state=failed" in p["body"]]), 3)
+        self.assertEqual(len([p for p in results if p["reply_to"] == good and "state=done" in p["body"]]), 1)
+        claims = {c["unit"]: c for c in self.h.read("Alpha", claims=True, topic=topic)["claims"]}
+        self.assertEqual(int(claims[topic + ":" + bad]["done"]), 1)
+        self.assertEqual(int(claims[topic + ":" + good]["done"]), 1)
+        again = self.run_sg("Bravo", self.common(topic))
+        self.assertIn("completed 0 task(s)", again.stdout)
+
+    def test_selfgov_timed_out_unit_is_released_not_done(self):
+        self.write_text_omp()
+        topic = "t/slow"
+        slow = self.h.post("Alpha", topic=topic, body="slow-task", root=True)["id"]
+        res = self.run_sg("Bravo", ["--topic", topic, "--domain", "personal", "--max-tasks", "1", "--read-only", "--cwd", self.work, "--timeout", "1"])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("-> timeout (retry 1/2)", res.stdout)
+        claim = self.h.read("Alpha", claims=True, topic=topic)["claims"][0]
+        self.assertEqual(claim["unit"], topic + ":" + slow)
+        self.assertEqual(int(claim["done"]), 0)
+        self.assertEqual(int(claim["lease_until"]), 0)
+        self.assertIn("state=timeout", [p for p in self.board_posts(topic) if p["body"].startswith("[selfgov]")][0]["body"])
+
+    def test_selfgov_idle_wait_picks_late_task_then_exits(self):
+        self.write_text_omp()
+        topic = "t/idle"
+        began = time.time()
+        p = self.selfgov("Bravo", self.common(topic, "--idle-wait", "3"))
+        time.sleep(1.5)
+        self.assertIsNone(p.poll())
+        self.h.post("Alpha", topic=topic, body="task-late", root=True)
+        out, err = p.communicate(timeout=60)
+        self.assertEqual(p.returncode, 0, err)
+        self.assertIn("completed 1 task(s)", out)
+        self.assertGreaterEqual(time.time() - began, 4.5)
+        self.assertEqual(self.first_lines(), ["task-late"])
+        quick = time.time()
+        res = self.run_sg("Bravo", self.common(topic))
+        self.assertIn("completed 0 task(s)", res.stdout)
+        self.assertLess(time.time() - quick, 3)
+
+    def test_selfgov_idle_wait_holds_while_sibling_lease_active(self):
+        self.write_text_omp()
+        topic = "t/held"
+        tid = self.h.post("Alpha", topic=topic, body="task-held", root=True)["id"]
+        hid = mint_ulid()
+        held = self.h.claim("Alpha", topic=topic, unit=topic + ":" + tid, holder_id=hid, ttl_ms=60000)
+        self.assertTrue(held["acquired"])
+        p = self.selfgov("Bravo", self.common(topic, "--idle-wait", "1"))
+        time.sleep(3)
+        self.assertIsNone(p.poll())
+        self.assertTrue(self.h.release("Alpha", topic=topic, unit=topic + ":" + tid, holder_id=hid, epoch=held["epoch"], done=False)["released"])
+        out, err = p.communicate(timeout=60)
+        self.assertEqual(p.returncode, 0, err)
+        self.assertIn("completed 1 task(s)", out)
+        self.assertEqual(self.first_lines(), ["task-held"])
+
+    def test_selfgov_skips_notes_reviews_and_posts_summary(self):
+        self.write_text_omp()
+        topic = "t/notes"
+        for body in ("[note] just chatting", "[review] PASS", "  [review] SIMPLIFY: x", "[selfgov] job=x state=done"):
+            self.h.post("Alpha", topic=topic, body=body, root=True)
+        real = self.h.post("Alpha", topic=topic, body="task-real", root=True)["id"]
+        res = self.run_sg("Bravo", self.common(topic))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("completed 1 task(s)", res.stdout)
+        self.assertEqual(self.first_lines(), ["task-real"])
+        claims = self.h.read("Alpha", claims=True, topic=topic)["claims"]
+        self.assertEqual([c["unit"] for c in claims], [topic + ":" + real])
+        result = [p for p in self.board_posts(topic) if p["reply_to"] == real][0]["body"]
+        self.assertIn("\nsummary=artifact-ok\n", result)
+
+    def test_selfgov_peer_simplicity_review_transitions(self):
+        self.write_text_omp()
+        topic = "t/review"
+        bloat = self.h.post("Alpha", topic=topic, body="task-bloat [needs-review]", root=True)["id"]
+        lean = self.h.post("Alpha", topic=topic, body="task-lean [needs-review]", root=True)["id"]
+        plain = self.h.post("Alpha", topic=topic, body="task-plain", root=True)["id"]
+        author = self.run_sg("Bravo", self.common(topic))
+        self.assertEqual(author.returncode, 0, author.stderr)
+        self.assertIn("completed 3 task(s)", author.stdout)
+        reqs = [p for p in self.board_posts(topic) if p["body"].startswith("[review-req]")]
+        self.assertEqual(sorted(p["reply_to"] for p in reqs), sorted([bloat, lean]))
+        self.assertEqual(len({p["body"].split()[1] for p in reqs}), 1)
+        self.assertEqual(self.h.read("Alpha", claims=True, topic=topic)["claims"].__len__(), 3)
+        reviewer = self.run_sg("Charlie", self.common(topic, "--peer-review"))
+        self.assertEqual(reviewer.returncode, 0, reviewer.stderr)
+        self.assertIn("completed 3 task(s)", reviewer.stdout)
+        posts = self.board_posts(topic)
+        bodies = [p["body"] for p in posts]
+        self.assertEqual(len([b for b in bodies if b.startswith("[review-req]")]), 2)
+        self.assertEqual(bodies.count("[review] PASS"), 1)
+        self.assertEqual(bodies.count("[review] SIMPLIFY: delete foo.ts"), 1)
+        simplify = [b for b in bodies if b.startswith("[simplify]")]
+        self.assertEqual(len(simplify), 1)
+        self.assertIn("task=" + bloat, simplify[0])
+        self.assertIn("delete foo.ts", simplify[0])
+        ran = self.first_lines()
+        self.assertEqual(ran[:3], ["task-bloat [needs-review]", "task-lean [needs-review]", "task-plain"])
+        self.assertEqual(len([r for r in ran if r.startswith("[review-req]")]), 2)
+        self.assertEqual(len([r for r in ran if r.startswith("[simplify]")]), 1)
+        self.assertEqual(len(ran), 6)
+        claims = self.h.read("Alpha", claims=True, topic=topic)["claims"]
+        self.assertEqual(len(claims), 6)
+        self.assertTrue(all(int(c["done"]) == 1 for c in claims))
+        for bot in ("Bravo", "Charlie"):
+            again = self.run_sg(bot, self.common(topic, "--peer-review"))
+            self.assertIn("completed 0 task(s)", again.stdout)
+
+    def test_selfgov_peers_default_off_agy_unless_model_explicit(self):
+        self.write_text_omp()
+        cfg = os.path.join(self.root, "home", ".omp", "agent")
+        os.makedirs(cfg)
+        with open(os.path.join(cfg, "config.yml"), "w", encoding="utf-8") as fh:
+            fh.write('{ "advisor": { "default": "x/y" }, "modelRoles": { "advisor": "anthropic/a", "default": "agy/gemini-4-neon" } }\n')
+        topic = "t/model"
+        for want, env in (("vercel-ai-gateway/deepseek/deepseek-v4.1-flash-1214@parasail", {}), ("openai/explicit", {"OMP_BOT_HELPER_MODEL": "openai/explicit"})):
+            self.h.post("Alpha", topic=topic, body="task-model", root=True)
+            res = self.run_sg("Bravo", self.common(topic), env=env)
+            self.assertIn("completed 1 task(s)", res.stdout, res.stderr)
+            args = open(self.task_log + ".args", encoding="utf-8").read().splitlines()
+            self.assertEqual(args[args.index("--model") + 1], want)
 
     def test_selfgov_domain_isolation_fail_closed(self):
         cases = [

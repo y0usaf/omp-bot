@@ -142,7 +142,7 @@ const fail = (text: string): never => {
 };
 
 const usage =
-	"usage: omp-bot-helper [--bot NAME] start [FLAGS] NAME [TASK] | list [--json] | tail NAME | kill NAME | clean (NAME|--swarm ID) [--force] | prune | reap | watchdog [--all-bots] [--grace SEC] [--orphan-grace SEC] [--json] | daemon [--sock PATH] [--watchdog-sec SEC] | rank SWARM [--top N] [--json] | selfgov --topic TOPIC --domain personal|work --max-tasks N [START FLAGS]";
+	"usage: omp-bot-helper [--bot NAME] start [FLAGS] NAME [TASK] | list [--json] | tail NAME | kill NAME | clean (NAME|--swarm ID) [--force] | prune | reap | watchdog [--all-bots] [--grace SEC] [--orphan-grace SEC] [--json] | daemon [--sock PATH] [--watchdog-sec SEC] | rank SWARM [--top N] [--json] | selfgov --topic TOPIC --domain personal|work --max-tasks N [--idle-wait SEC] [--peer-review] [START FLAGS]";
 
 const rawArgs = process.argv.slice(2);
 let cliBot = "";
@@ -842,6 +842,8 @@ const childCleanEnv = (): Record<string, string | undefined> => {
 	delete env.OPTCHAT_DIR;
 	delete env.OPTCHAT_BOT;
 	delete env.OPTCHAT_BOTS;
+	const boardSock = `/run/user/${process.getuid?.() ?? 0}/omp-board/board.sock`;
+	if (!(env.OMP_BOARD_SOCK || "").trim() && existsSync(boardSock)) env.OMP_BOARD_SOCK = boardSock;
 	return env;
 };
 
@@ -1219,9 +1221,8 @@ if (cmd === "start") {
 	if (swarmSize > 0 && !swarm) fail("--swarm-size requires --swarm");
 
 	const checkRounds = checkRoundsExplicit !== undefined ? checkRoundsExplicit : gateUsed || maxDiffLines > 0 ? 1 : 2;
-	if (readOnly && ((checkRoundsExplicit !== undefined && checkRoundsExplicit > 0) || (Boolean(checkCmd) && checkRounds > 0))) {
-		fail("--read-only cannot be combined with --check-rounds > 0");
-	}
+	if (readOnly && ((checkRoundsExplicit !== undefined && checkRoundsExplicit > 0) || checkCmd)) fail("--read-only cannot be combined with --check/--gate or --check-rounds > 0");
+	if (readOnly && scoreCmd) fail("--read-only cannot be combined with --score-cmd");
 	if (checkCmd && !checkCmd.trim()) fail("--check command is empty");
 	if (scoreCmd && !scoreCmd.trim()) fail("--score-cmd command is empty");
 	if (scoreDirExplicit && !scoreCmd) fail("--score-dir requires --score-cmd");
@@ -1585,11 +1586,11 @@ if (cmd === "start") {
 		if (job.read_only) {
 			args.push("--no-extensions");
 			const extDir = join(homedir(), ".omp", "agent", "ext");
-			for (const extFile of ["crest-auth.ts", "crest-reroute.ts"]) {
+			for (const extFile of ["agy.ts", "board.ts", "crest-auth.ts", "crest-reroute.ts"]) {
 				const extPath = join(extDir, extFile);
 				if (existsSync(extPath)) args.push("-e", extPath);
 			}
-			args.push("--no-skills", "--no-rules", "--no-lsp", "--tools=read,grep,glob");
+			args.push("--no-skills", "--no-rules", "--no-lsp", `--tools=read,grep,glob${existsSync(join(extDir, "board.ts")) ? ",board_read" : ""}`);
 		}
 		args.push("--mode", "json", "-p", "--", prompt);
 		return args;
@@ -2263,12 +2264,20 @@ if (cmd === "start") {
 		"--class",
 		"--timeout",
 	]);
-	let jobWaitSec = 3720;
+	let budgetSec = 3600;
+	let timeoutSec = 0;
+	let jobClass = "";
+	let idleWaitSec = 0;
+	let peerReview = false;
 	for (let i = 0; i < cmdArgs.length; i++) {
 		const a = cmdArgs[i];
 		const eq = a.indexOf("=");
 		const flag = eq > 0 ? a.slice(0, eq) : a;
-		if (flag === "--topic" || flag === "--domain" || flag === "--max-tasks") {
+		if (a === "--peer-review") {
+			peerReview = true;
+			continue;
+		}
+		if (flag === "--topic" || flag === "--domain" || flag === "--max-tasks" || flag === "--idle-wait") {
 			let val = "";
 			if (eq > 0) val = a.slice(eq + 1);
 			else {
@@ -2277,6 +2286,7 @@ if (cmd === "start") {
 			}
 			if (flag === "--topic") topic = val;
 			else if (flag === "--domain") domain = val;
+			else if (flag === "--idle-wait") idleWaitSec = parseIntClamped(val, "--idle-wait", 0, 86400);
 			else {
 				maxTasks = parseIntClamped(val, "--max-tasks", 1, 100000);
 				maxTasksSet = true;
@@ -2294,10 +2304,10 @@ if (cmd === "start") {
 					val = cmdArgs[++i];
 					passthrough.push(val);
 				}
-				if (flag === "--max-time" || flag === "--timeout") {
-					const secs = Number.parseInt(val, 10);
-					if (Number.isFinite(secs) && secs > 0) jobWaitSec = secs + 120;
-				}
+				const secs = Number.parseInt(val, 10);
+				if (flag === "--max-time" && secs > 0) budgetSec = secs;
+				else if (flag === "--timeout" && secs > 0) timeoutSec = secs;
+				else if (flag === "--class") jobClass = val;
 			}
 			continue;
 		}
@@ -2307,8 +2317,20 @@ if (cmd === "start") {
 	if (domain !== "personal" && domain !== "work") fail("--domain must be personal or work");
 	if (!topicAllowedForDomain(domain, topic)) fail(`domain ${domain} may not claim tasks on topic ${topic}`);
 	if (!maxTasksSet) fail("selfgov requires --max-tasks N");
+	if (timeoutSec) budgetSec = timeoutSec;
+	else if (jobClass === "mechanical") budgetSec = 300;
+	else if (jobClass === "deep") budgetSec = 1500;
+	const jobWaitSec = budgetSec + 120;
+	const peerEnv: Record<string, string | undefined> = { ...process.env, OMP_BOT_STATE: STATE };
+	if (!(process.env.OMP_BOT_HELPER_MODEL || "").trim()) {
+		const agentCfg = read(join(homedir(), ".omp", "agent", "config.yml"));
+		const defaultModel = /modelRoles"?\s*:\s*\{?[^}]*?\bdefault"?\s*:\s*"?([^",}\s]+)/.exec(agentCfg)?.[1] || "";
+		if (defaultModel.startsWith("agy/")) peerEnv.OMP_BOT_HELPER_MODEL = "vercel-ai-gateway/deepseek/deepseek-v4.1-flash-1214@parasail";
+	}
+	const maxRetries = 2;
 	const holder = makeUlid();
 	let completed = 0;
+	let idleSince = 0;
 	const runSelfgov = async () => {
 		while (completed < maxTasks) {
 			const postsAnswer = await boardCall({ op: "read", topic, limit: 200 });
@@ -2328,12 +2350,18 @@ if (cmd === "start") {
 				.filter(p => p && p.topic === topic && typeof p.id === "string" && typeof p.body === "string")
 				.slice()
 				.sort((a, b) => Number(a.seq) - Number(b.seq));
+			const failures = new Map<string, number>();
+			for (const post of posts) {
+				if (/^\[selfgov\] .*\bstate=(?!done\b)/.test(String(post.body)) && post.reply_to) failures.set(String(post.reply_to), (failures.get(String(post.reply_to)) || 0) + 1);
+			}
 			let picked: Record<string, unknown> | undefined;
 			let pickedUnit = "";
 			let pickedEpoch = 0;
 			for (const post of posts) {
-				const body = String(post.body);
-				if (body.trimStart().startsWith("[selfgov]")) continue;
+				const body = String(post.body).trimStart();
+				if (["[selfgov]", "[note]", "[review]"].some(tag => body.startsWith(tag))) continue;
+				if (body.startsWith("[review-req]") && body.includes(`author=${holder}`)) continue;
+				if ((failures.get(String(post.id)) || 0) > maxRetries) continue;
 				const unit = `${topic}:${String(post.id)}`;
 				if (doneUnits.has(unit) || activeUnits.has(unit)) continue;
 				const claimed = await boardCall({ op: "claim", topic, unit, holder_id: holder, ttl_ms: 600000 });
@@ -2344,12 +2372,20 @@ if (cmd === "start") {
 				pickedEpoch = Number(claimed.epoch) || 0;
 				break;
 			}
-			if (!picked) break;
+			if (!picked) {
+				if (!idleSince || activeUnits.size) idleSince = Date.now();
+				if (Date.now() - idleSince >= idleWaitSec * 1000) break;
+				await sleep(500);
+				continue;
+			}
+			idleSince = 0;
+			const taskId = String(picked.id);
 			const jobName = `sg-${process.pid}-${completed + 1}`;
 			const taskBody = String(picked.body).trim();
-			const startRes = spawnSync(process.execPath, [resolve(process.argv[1]), "--bot", bot, "start", ...passthrough, jobName, taskBody], {
+			const budgetNote = `[budget] Hard limit ${budgetSec}s. At ${Math.floor(budgetSec * 0.75)}s wrap up: commit/flush deliverables and report before SIGTERM.`;
+			const startRes = spawnSync(process.execPath, [resolve(process.argv[1]), "--bot", bot, "start", ...passthrough, jobName, `${taskBody}\n\n${budgetNote}`], {
 				cwd: process.cwd(),
-				env: { ...process.env, OMP_BOT_STATE: STATE },
+				env: peerEnv,
 				encoding: "utf8",
 			});
 			if (startRes.status !== 0) throw new Error(`start failed: ${(startRes.stderr || startRes.stdout || "").trim()}`);
@@ -2378,18 +2414,39 @@ if (cmd === "start") {
 			if (!receipt) throw new Error(`helper job ${jobName} did not finish`);
 			const reasons = receipt.block_reasons?.length ? receipt.block_reasons.join(",") : "none";
 			const scoreTag = typeof receipt.score === "number" ? String(receipt.score) : "none";
-			const resultBody = [
+			const out = read(join(jh, "out"));
+			const summary = (receipt.summary || out.split("\n").filter(Boolean).pop() || "").replace(/\s+/g, " ").slice(0, 200);
+			const reply = async (body: string) => {
+				const posted = await boardCall({ op: "post", topic, body, reply_to: taskId });
+				if (!posted.ok) throw new Error(`board post failed: ${boardErr(posted)}`);
+			};
+			await reply([
 				`[selfgov] job=${jobName} state=${receipt.state} rc=${receipt.rc} promotable=${receipt.promotable ? "true" : "false"} score=${scoreTag} block=${reasons}`,
+				`summary=${summary}`,
 				`commit=${receipt.head_sha || ""}`,
 				`diff=${receipt.diff_stat || ""}`,
 				`receipt=${join(jh, "receipt.json")}`,
-			].join("\n");
-			const posted = await boardCall({ op: "post", topic, body: resultBody, reply_to: String(picked.id) });
-			if (!posted.ok) throw new Error(`board post failed: ${boardErr(posted)}`);
-			const released = await boardCall({ op: "release", topic, unit: pickedUnit, holder_id: holder, epoch: pickedEpoch, done: true });
+			].join("\n"));
+			const ok = receipt.state === "done";
+			if (ok && taskBody.startsWith("[review-req]")) {
+				const simplify = /^\s*SIMPLIFY:\s*([\s\S]+)$/m.exec(out)?.[1].trim().slice(0, 1500);
+				await reply(simplify ? `[review] SIMPLIFY: ${simplify}` : "[review] PASS");
+				if (simplify) await reply(`[simplify] ${taskBody.split("\n")[0].replace("[review-req] ", "")}\nApply only these simplifications, then commit. No new features.\n${simplify}`);
+			} else if (ok && !taskBody.startsWith("[simplify]") && (peerReview || taskBody.includes("[needs-review]"))) {
+				await reply([
+					`[review-req] author=${holder} task=${taskId}`,
+					"Simplicity review only; do not edit. Is this over-engineered? What can be deleted or simplified (least code, least deps)?",
+					"End with exactly one line: PASS or SIMPLIFY: <concrete deletions>.",
+					`commit=${receipt.head_sha || ""} diff=${receipt.diff_stat || ""}`,
+					`task: ${taskBody.slice(0, 500)}`,
+				].join("\n"));
+			}
+			const fails = (failures.get(taskId) || 0) + (ok ? 0 : 1);
+			const done = ok || fails > maxRetries;
+			const released = await boardCall({ op: "release", topic, unit: pickedUnit, holder_id: holder, epoch: pickedEpoch, done });
 			if (!released.ok) throw new Error(`board release failed: ${boardErr(released)}`);
 			completed += 1;
-			console.log(`selfgov: ${pickedUnit} -> ${receipt.state}${receipt.promotable ? "" : " (blocked)"}`);
+			console.log(`selfgov: ${pickedUnit} -> ${receipt.state}${ok ? "" : done ? " (blocked)" : ` (retry ${fails}/${maxRetries})`}`);
 		}
 		console.log(`selfgov: completed ${completed} task(s) on ${topic} (domain=${domain})`);
 	};
@@ -2920,16 +2977,30 @@ if (cmd === "start") {
 		});
 	});
 	if (watchdogSec > 0) {
+		let sweeping = false;
 		const runSweep = () => {
+			if (sweeping) return;
+			sweeping = true;
+			let out = "";
 			try {
-				const r = spawnSync(process.execPath, [resolve(process.argv[1]), "watchdog", "--all-bots"], {
+				const child = spawn(process.execPath, [resolve(process.argv[1]), "watchdog", "--all-bots"], {
 					env: { ...process.env, OMP_BOT_STATE: STATE },
-					encoding: "utf8",
-					timeout: 30000,
+					stdio: ["ignore", "pipe", "ignore"],
 				});
-				const out = (r.stdout || "").trim();
-				if (out && out !== "no helpers reaped") console.log(out);
-			} catch {}
+				const timer = setTimeout(() => child.kill("SIGKILL"), 30000);
+				child.stdout?.on("data", chunk => {
+					out += chunk.toString("utf8");
+				});
+				child.on("error", () => {});
+				child.once("close", () => {
+					clearTimeout(timer);
+					sweeping = false;
+					out = out.trim();
+					if (out && out !== "no helpers reaped") console.log(out);
+				});
+			} catch {
+				sweeping = false;
+			}
 		};
 		runSweep();
 		setInterval(runSweep, watchdogSec * 1000);

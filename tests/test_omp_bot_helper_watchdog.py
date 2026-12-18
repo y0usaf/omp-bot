@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import socket
 import subprocess
 import tempfile
 import time
@@ -263,6 +264,49 @@ class HelperWatchdogTest(unittest.TestCase):
             self.assertIn("daemon-ok", fh.read())
         with open(os.path.join(job_dir, "log"), encoding="utf-8") as fh:
             self.assertNotIn("ENOSYS", fh.read())
+
+    def test_daemon_watchdog_sweep_never_blocks_socket_and_runs_single_flight(self):
+        sock = os.path.join(self.root, "helperd.sock")
+        sweeps = os.path.join(self.root, "sweeps")
+        slow = os.path.join(self.root, "slow.mjs")
+        with open(slow, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import { appendFileSync } from 'node:fs';\n"
+                "if (process.argv.includes('watchdog') && process.argv.includes('--all-bots')) {\n"
+                "  appendFileSync(process.env.SWEEP_LOG, 'sweep\\n');\n"
+                "  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 6000);\n"
+                "}\n"
+            )
+        env = dict(self.env)
+        env["NODE_OPTIONS"] = "--import " + slow
+        env["SWEEP_LOG"] = sweeps
+        daemon = subprocess.Popen(
+            [BUN, HELPER, "daemon", "--sock", sock, "--watchdog-sec", "1"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        def stop_daemon():
+            if daemon.poll() is None:
+                daemon.kill()
+                daemon.wait(timeout=3)
+        self.addCleanup(stop_daemon)
+        deadline = time.time() + 10
+        while time.time() < deadline and not os.path.exists(sweeps):
+            time.sleep(0.05)
+        self.assertTrue(os.path.exists(sweeps))
+        for _ in range(3):
+            began = time.time()
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                conn.settimeout(5)
+                conn.connect(sock)
+                conn.sendall(b'{"bot":""}\n')
+                reply = conn.recv(4096).decode()
+            self.assertIn("bad request", reply)
+            self.assertLess(time.time() - began, 1.5)
+            time.sleep(0.8)
+        with open(sweeps, encoding="utf-8") as fh:
+            self.assertEqual(fh.read().count("sweep"), 1)
 
 
 if __name__ == "__main__":
