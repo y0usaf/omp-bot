@@ -1883,7 +1883,9 @@ local function show_faces(cx: WindowCx?, full: (boolean | number)?)
 	if soon then
 		mood_timer = tern.timer(math.max(1, math.ceil(soon - now) + 5), function(cx2)
 			mood_timer = nil
-			show_faces(cx2)
+			if cx2 then
+				pcall(show_faces, cx2)
+			end
 		end)
 	end
 	local snap = tern.json.encode(moods.snapshot(now))
@@ -2920,6 +2922,15 @@ tern.on("unload", function()
 		alert_timer:cancel()
 		alert_timer = nil
 	end
+	if pending_timer then
+		pending_timer:cancel()
+		pending_timer = nil
+	end
+	if mood_timer then
+		mood_timer:cancel()
+		mood_timer = nil
+	end
+	pending_events = {}
 end)
 alert_timer = tern.timer(1000, alert_tick)
 
@@ -2956,17 +2967,14 @@ local function mood_event(event: string, ev: any)
 	end
 end
 
-local pending_cx: WindowCx? = nil
 local pending_events: { { event: string, ev: any } } = {}
 local pending_timer: any = nil
 
 local function flush_events(cx: WindowCx?)
 	pending_timer = nil
-	local target = pending_cx or cx
-	pending_cx = nil
 	local events = pending_events
 	pending_events = {}
-	if not target then
+	if not cx then
 		return
 	end
 	ensure_ready()
@@ -2977,14 +2985,11 @@ local function flush_events(cx: WindowCx?)
 	for _, item in ipairs(events) do
 		mood_event(item.event, item.ev)
 	end
-	show_faces(target)
-	alert_poll(target)
+	pcall(show_faces, cx)
+	pcall(alert_poll, cx)
 end
 
-local function schedule(ev: any, cx: WindowCx?, event: string)
-	if cx ~= nil then
-		pending_cx = cx
-	end
+local function schedule(ev: any, event: string)
 	pending_events[#pending_events + 1] = { event = event, ev = ev }
 	if not pending_timer then
 		pending_timer = tern.timer(0, flush_events)
@@ -2992,8 +2997,8 @@ local function schedule(ev: any, cx: WindowCx?, event: string)
 end
 
 for _, event in ipairs({ "tab_created", "tab_closed", "pane_created", "pane_closed", "title", "agent_state", "agent_finished", "command_started", "command_finished" }) do
-	tern.on(event, function(ev, cx: WindowCx)
-		schedule(ev, cx, event)
+	tern.on(event, function(ev, _cx: WindowCx)
+		schedule(ev, event)
 	end)
 end
 

@@ -172,11 +172,12 @@ local function scan_surface(surf: any, on_node: (any) -> (), on_more: () -> ())
 end
 
 local function local_sets(cx: WindowCx): ({ [number]: boolean }?, { [number]: boolean }?)
-	if not cx.hosts then
-		return nil, nil
-	end
 	local ok, list = pcall(function()
-		return cx.hosts:list()
+		local hosts = cx.hosts
+		if not hosts then
+			return nil
+		end
+		return hosts:list()
 	end)
 	if not ok or type(list) ~= "table" then
 		return nil, nil
