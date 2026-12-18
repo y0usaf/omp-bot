@@ -1917,6 +1917,28 @@ local function open_names(cx: WindowCx): { [string]: number }
 	return names
 end
 
+local bin_cache: { [string]: string } = {}
+
+local function tool_bin(name: string): string
+	local cached = bin_cache[name]
+	if cached then
+		return cached
+	end
+	local found = name == "omp-bot" and tern.getenv("OMP_BOT_LAUNCHER") or nil
+	if not (found and found ~= "") then
+		found = nil
+		for dir in string.gmatch(tern.getenv("PATH") or "", "[^:]+") do
+			if dir:sub(1, 1) == "/" and tern.fs.exists(dir .. "/" .. name) then
+				found = dir .. "/" .. name
+				break
+			end
+		end
+	end
+	local path = found or ROOT .. "/bin/" .. name
+	bin_cache[name] = path
+	return path
+end
+
 local function command(name: string, tint: string?): string
 	local env = {}
 	for _, key in ipairs({ "OMP_BIN", "OMP_BOT_MODEL", "OMP_BOT_STATE", "OMP_BOT_NO_TOOLS" }) do
@@ -1927,7 +1949,7 @@ local function command(name: string, tint: string?): string
 	end
 	local prefix = #env > 0 and "env " .. table.concat(env, " ") .. " " or ""
 	local create = tint and " --create " .. quote(tint) or ""
-	return prefix .. quote(ROOT .. "/bin/omp-bot") .. " " .. quote(name) .. create
+	return prefix .. quote(tool_bin("omp-bot")) .. " " .. quote(name) .. create
 end
 
 local registered = ""
@@ -2152,7 +2174,7 @@ local function create(cx: WindowCx, bots: { Bot })
 							cx3.layout:close(pane)
 						end
 						tern.process.run(
-							{ ROOT .. "/bin/omp-bot-remove", name },
+							{ tool_bin("omp-bot-remove"), name },
 							{ env = state_env(), timeout_ms = 30000 },
 							function(result, cx4)
 								if not cx4 then
@@ -2256,7 +2278,7 @@ local function remove_bot(cx: WindowCx)
 					cx3.layout:close(pane)
 				end
 				tern.process.run(
-					{ ROOT .. "/bin/omp-bot-remove", name },
+					{ tool_bin("omp-bot-remove"), name },
 					{ env = state_env(), timeout_ms = 30000 },
 					function(result, cx4)
 						if result.status == 0 then
@@ -2306,7 +2328,7 @@ local function save_avatar(name: string, own: { [string]: any }?)
 		end
 	end
 	tern.process.run(
-		{ ROOT .. "/bin/omp-bot-avatar", name, own and ("{" .. table.concat(fields, ", ") .. "}") or "--name" },
+		{ tool_bin("omp-bot-avatar"), name, own and ("{" .. table.concat(fields, ", ") .. "}") or "--name" },
 		{ env = state_env(), timeout_ms = 10000 },
 		function(result, cx)
 			if result.status ~= 0 then
@@ -2601,6 +2623,8 @@ local function show_swarm()
 	end
 end
 
+local pending_events: { { event: string, ev: any } } = {}
+local pending_timer: any = nil
 local swarm_timer: any = nil
 local function swarm_tick()
 	pcall(show_swarm)
@@ -2655,9 +2679,6 @@ local function mood_event(event: string, ev: any)
 		moods.finish(who.name, tostring(ev.result), who.shape, now)
 	end
 end
-
-local pending_events: { { event: string, ev: any } } = {}
-local pending_timer: any = nil
 
 local function flush_events(cx: WindowCx?)
 	pending_timer = nil
