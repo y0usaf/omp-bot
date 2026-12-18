@@ -31,15 +31,15 @@ export default function(pi: ExtensionAPI): void {
 def receipt_of(result):
     text = result["content"][0]["text"]
     for line in reversed(text.splitlines()):
-        if line.startswith("[codemode ") and line.endswith("]"):
-            return json.loads(line[len("[codemode "):-1])
+        if line.startswith("[py ") and line.endswith("]"):
+            return json.loads(line[len("[py "):-1])
     return dict(result.get("details") or {})
 
 
 def body_of(result):
     text = result["content"][0]["text"]
     lines = text.splitlines()
-    if lines and lines[-1].startswith("[codemode ") and lines[-1].endswith("]"):
+    if lines and lines[-1].startswith("[py ") and lines[-1].endswith("]"):
         return "\n".join(lines[:-1])
     return text
 
@@ -235,7 +235,7 @@ class LiveCodemodeTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         results = []
         for event in events:
-            if event.get("type") == "tool_execution_end" and event.get("toolName") == "codemode":
+            if event.get("type") == "tool_execution_end" and event.get("toolName") == "py":
                 results.append(event.get("result"))
         return tmp, work, model, results
 
@@ -243,7 +243,7 @@ class LiveCodemodeTests(unittest.TestCase):
         agent_lists = [names for names in model.tool_lists if names]
         self.assertTrue(agent_lists)
         for names in agent_lists:
-            self.assertEqual(names, ["codemode"])
+            self.assertEqual(names, ["py"])
         for forbidden in ("read", "write", "edit", "grep", "bash", "find", "ls", "eval"):
             self.assertNotIn(forbidden, agent_lists[0])
 
@@ -273,13 +273,13 @@ class LiveCodemodeTests(unittest.TestCase):
             {"code": "print(s + 2)"},
             {"code": "from pathlib import Path\nimport subprocess\nPath('work.txt').write_text('old line\\n')\nPath('work.txt').write_text(Path('work.txt').read_text().replace('old','new'))\nprint(Path('work.txt').read_text().strip())\nprint(subprocess.run(['/bin/sh','-c','printf subok'], capture_output=True, text=True).stdout)"},
             {"code": "res = image('dot.png')\nprint('IMG', res['mimeType'], res['bytes'])"},
-            {"code": "print('SEARCH', [x['name'] for x in searchTools('probe')])\nd = describeTool('probe_tool')\nprint('DESC', sorted(d['input_schema']['properties'].keys()))\nprint('T1', await tools.probe_tool({'text': 'a'}))\nprint('T2', await mcp.board_post({'topic': 't'}))\nprint('FILTER', [x['name'] for x in searchTools() if x['name'] in ('read','bash','eval','codemode')])"},
+            {"code": "print('SEARCH', [x['name'] for x in searchTools('probe')])\nd = describeTool('probe_tool')\nprint('DESC', sorted(d['input_schema']['properties'].keys()))\nprint('T1', await tools.probe_tool({'text': 'a'}))\nprint('T2', await mcp.board_post({'topic': 't'}))\nprint('FILTER', [x['name'] for x in searchTools() if x['name'] in ('read','bash','eval','py')])"},
             {"code": "for i in range(800): print('x' * 30)"},
             {"code": "z = 5\nprint(z)"},
             {"code": "print('z' in globals())", "reset": True},
             {"code": "print('z' in globals())"},
         ]
-        steps = [("codemode", item) for item in script]
+        steps = [("py", item) for item in script]
         tmp, work, model, results = self.run_session("py", steps, extra_ext=PROBE_EXT, cwd_files={"dot.png": PNG})
         self.assertEqual(len(results), len(script))
         self.assert_single_tool_only(model)
@@ -311,13 +311,13 @@ class LiveCodemodeTests(unittest.TestCase):
             {"code": "console.log(s + 2)"},
             {"code": "const fs = await import('node:fs')\nconst cp = await import('node:child_process')\nfs.writeFileSync('work.txt', 'old line\\n')\nfs.writeFileSync('work.txt', fs.readFileSync('work.txt', 'utf8').replace('old','new'))\nconsole.log(fs.readFileSync('work.txt','utf8').trim())\nconsole.log(cp.execSync('/bin/sh -c \"printf subok\"').toString())"},
             {"code": "const res = image('dot.png')\nconsole.log('IMG', res.mimeType, res.bytes)"},
-            {"code": "console.log('SEARCH', JSON.stringify(searchTools('probe').map(x=>x.name)))\nconsole.log('DESC', Object.keys(describeTool('probe_tool').input_schema.properties))\nconsole.log('T1', await tools.probe_tool({ text: 'a' }))\nconsole.log('T2', await mcp.board_post({ topic: 't' }))\nconsole.log('FILTER', JSON.stringify(searchTools().filter(x => ['read','bash','eval','codemode'].includes(x.name))))"},
+            {"code": "console.log('SEARCH', JSON.stringify(searchTools('probe').map(x=>x.name)))\nconsole.log('DESC', Object.keys(describeTool('probe_tool').input_schema.properties))\nconsole.log('T1', await tools.probe_tool({ text: 'a' }))\nconsole.log('T2', await mcp.board_post({ topic: 't' }))\nconsole.log('FILTER', JSON.stringify(searchTools().filter(x => ['read','bash','eval','py'].includes(x.name))))"},
             {"code": "for (let i = 0; i < 800; i++) console.log('x'.repeat(30))"},
             {"code": "let z = 5\nconsole.log(z)"},
             {"code": "console.log(typeof z)", "reset": True},
             {"code": "console.log(typeof z)"},
         ]
-        steps = [("codemode", item) for item in script]
+        steps = [("py", item) for item in script]
         tmp, work, model, results = self.run_session("js", steps, extra_ext=PROBE_EXT, cwd_files={"dot.png": PNG})
         self.assertEqual(len(results), len(script))
         self.assert_single_tool_only(model)
@@ -347,34 +347,34 @@ class LiveCodemodeTests(unittest.TestCase):
         for language, code, expected in (("py", "print(await asyncio.sleep(0, result=40) + 2)", "42"), ("js", "console.log((await Promise.resolve(40)) + 2)", "42")):
             tmp = tempfile.mkdtemp(prefix="omp-repl-direct-")
             self.addCleanup(shutil.rmtree, tmp, True)
-            model = ScriptedModel([("codemode", {"code": code})])
+            model = ScriptedModel([("py", {"code": code})])
             self.addCleanup(model.close)
             env = isolated_env(tmp, {"OMP_REPL_MODE_LANG": language})
             prepare_session(tmp, model)
             argv = [OMP, "-p", "--no-session", "--mode", "json", "--no-extensions", "--extension", os.path.join(ROOT, "omp", "repl-mode.ts"), "--model", "fake/fake-1", "--no-lsp", "hi"]
             proc, events = run_json(argv, env, os.path.join(tmp, "work"))
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            results = [event.get("result") for event in events if event.get("type") == "tool_execution_end" and event.get("toolName") == "codemode"]
+            results = [event.get("result") for event in events if event.get("type") == "tool_execution_end" and event.get("toolName") == "py"]
             self.assertEqual(len(results), 1, proc.stderr)
             self.assertEqual(body_of(results[0]).strip(), expected)
             agent_lists = [names for names in model.tool_lists if names]
-            self.assertEqual(agent_lists[0], ["codemode"])
+            self.assertEqual(agent_lists[0], ["py"])
 
     def test_no_bridge_mode_py(self):
         tmp = tempfile.mkdtemp(prefix="omp-repl-nobridge-")
         self.addCleanup(shutil.rmtree, tmp, True)
-        model = ScriptedModel([("codemode", {"code": "print('tools' in globals(), 'mcp' in globals(), 'searchTools' in globals(), callable(image))"})])
+        model = ScriptedModel([("py", {"code": "print('tools' in globals(), 'mcp' in globals(), 'searchTools' in globals(), callable(image))"})])
         self.addCleanup(model.close)
         env = isolated_env(tmp, {"OMP_REPL_MODE_LANG": "py", "OMP_REPL_MODE_NO_BRIDGE": "1"})
         prepare_session(tmp, model)
         argv = [OMP, "-p", "--no-session", "--mode", "json", "--no-extensions", "--extension", os.path.join(ROOT, "omp", "repl-mode.ts"), "--model", "fake/fake-1", "--no-lsp", "hi"]
         proc, events = run_json(argv, env, os.path.join(tmp, "work"))
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        results = [event.get("result") for event in events if event.get("type") == "tool_execution_end" and event.get("toolName") == "codemode"]
+        results = [event.get("result") for event in events if event.get("type") == "tool_execution_end" and event.get("toolName") == "py"]
         self.assertEqual(len(results), 1, proc.stderr)
         self.assertEqual(body_of(results[0]).strip(), "False False False True")
         agent_lists = [names for names in model.tool_lists if names]
-        self.assertEqual(agent_lists[0], ["codemode"])
+        self.assertEqual(agent_lists[0], ["py"])
 
     def test_default_omp_untouched(self):
         tmp = tempfile.mkdtemp(prefix="omp-plain-")
@@ -391,7 +391,7 @@ class LiveCodemodeTests(unittest.TestCase):
         self.assertIn("bash", agent_lists[0])
         self.assertIn("edit", agent_lists[0])
         self.assertIn("eval", agent_lists[0])
-        self.assertNotEqual(agent_lists[0], ["codemode"])
+        self.assertNotEqual(agent_lists[0], ["py"])
 
 
 if __name__ == "__main__":

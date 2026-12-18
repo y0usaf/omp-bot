@@ -6,7 +6,7 @@ const TAIL_BYTES = Math.floor(INLINE_LIMIT * 0.3);
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const RUNNER = Symbol.for("omp.codemode.runner");
 const PATCHED = Symbol.for("omp.codemode.patch");
-const BRIDGE_SKIP = new Set(["read","write","edit","ast_grep","ast_edit","bash","grep","glob","find","ls","lsp","eval","codemode","debug","security_scan","checkpoint","rewind","ask","context_notes","new_context","resolve","reject","propose","report_issue"]);
+const BRIDGE_SKIP = new Set(["read","write","edit","ast_grep","ast_edit","bash","grep","glob","find","ls","lsp","eval","py","debug","security_scan","checkpoint","rewind","ask","context_notes","new_context","resolve","reject","propose","report_issue"]);
 type ContentPart = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
 type EvalResult = { content?: ContentPart[]; details?: Record<string, unknown>; isError?: boolean };
 type CallTool = (name: string, params: Record<string, unknown>, options?: { signal?: AbortSignal }) => Promise<EvalResult>;
@@ -151,11 +151,11 @@ export default async function codemode(pi: any): Promise<void> {
 	const syncActive = async () => {
 		if (!pure) return;
 		const active = pi.getActiveTools();
-		if (active.length !== 1 || active[0] !== "codemode") await pi.setActiveTools(["codemode"]);
+		if (active.length !== 1 || active[0] !== "py") await pi.setActiveTools(["py"]);
 	};
 	const runEval = async (ctx: any, code: string, timeoutSec: number, reset: boolean, signal?: AbortSignal): Promise<EvalResult> => {
 		const callTool = ctx?.callTool as CallTool | undefined;
-		if (typeof callTool !== "function") throw new Error("codemode: ctx.callTool unavailable");
+		if (typeof callTool !== "function") throw new Error("py: ctx.callTool unavailable");
 		const params: Record<string, unknown> = { language, code, timeout: timeoutSec };
 		if (reset) params.reset = true;
 		return await callTool("eval", params, { signal });
@@ -167,14 +167,14 @@ export default async function codemode(pi: any): Promise<void> {
 		const receipt: Record<string, unknown> = { ok: options.ok, exit_code: options.ok ? 0 : 1, duration_ms: Math.max(0, Math.round(performance.now() - options.started)), language, reset: options.reset };
 		if (options.reset) receipt.reset_reason = "requested";
 		if (clippedBody.spillPath) { receipt.spill_path = clippedBody.spillPath; receipt.total_bytes = clippedBody.totalBytes; }
-		const footer = `[codemode ${JSON.stringify(receipt)}]`;
+		const footer = `[py ${JSON.stringify(receipt)}]`;
 		const content: any[] = [{ type: "text", text: clippedBody.text ? `${clippedBody.text}\n${footer}` : footer }];
 		if (options.images) content.push(...options.images);
 		return { content, details: { ...(options.details || {}), ...receipt }, ...(options.ok ? {} : { isError: true }) };
 	};
 	const bridgeDoc = noBridge ? "" : " Bridge live tools with await tools.<name>(args) / await mcp.<name>(args), searchTools(query?), describeTool(name).";
 	pi.registerTool({
-		name: "codemode", label: "CodeMode",
+		name: "py", label: "Python REPL",
 		description: `Persistent ${language === "py" ? "Python" : "JavaScript"} REPL via omp eval; top-level await and declarations persist. Use stdlib for files/shell (${language === "py" ? "pathlib, os, subprocess, re, json" : "node:fs, node:child_process"}).${bridgeDoc} image(path) attaches an image. Pass reset:true to restart the kernel.`,
 		parameters: pi.typebox.Type.Object({
 			code: pi.typebox.Type.String({ description: "Source code to execute." }),
@@ -188,17 +188,17 @@ export default async function codemode(pi: any): Promise<void> {
 			const resetRequested = params?.reset === true;
 			const timeoutSec = clampTimeout(params?.timeout_sec);
 			const catalog = noBridge ? [] : catalogOf(pi);
-			const allowed = noBridge ? [] : catalog.map((entry) => String(entry.name)).filter((name) => name && name !== "codemode");
+			const allowed = noBridge ? [] : catalog.map((entry) => String(entry.name)).filter((name) => name && name !== "py");
 			const previousActive = pi.getActiveTools();
 			try {
-				if (pure && !noBridge) await pi.setActiveTools(["codemode", ...allowed]);
+				if (pure && !noBridge) await pi.setActiveTools(["py", ...allowed]);
 				if (resetRequested) {
 					const resetResult = await runEval(ctx, language === "py" ? "pass" : "0", timeoutSec, true, signal);
 					bootstrapped = false; catalogKey = "";
 					if (resetResult.isError) return finish({ ok: false, body: textOf(resetResult), reset: true, started, details: resetResult.details });
-					if (!code.trim()) return finish({ ok: true, body: "codemode: reset", reset: true, started, details: resetResult.details });
+					if (!code.trim()) return finish({ ok: true, body: "py: reset", reset: true, started, details: resetResult.details });
 				}
-				if (!code.trim()) return finish({ ok: false, body: "codemode needs code", reset: false, started });
+				if (!code.trim()) return finish({ ok: false, body: "py needs code", reset: false, started });
 				const key = noBridge ? "no-bridge" : JSON.stringify(catalog);
 				if (!bootstrapped || key !== catalogKey) {
 					const bootstrapResult = await runEval(ctx, language === "py" ? pyBootstrap(catalog, noBridge) : jsBootstrap(catalog, noBridge), Math.max(30, timeoutSec), false, signal);
@@ -209,7 +209,7 @@ export default async function codemode(pi: any): Promise<void> {
 				const images = (result.content ?? []).filter((part): part is ContentPart => part.type === "image");
 				return finish({ ok: result.isError !== true, body: textOf(result), reset: resetRequested, started, images, details: result.details });
 			} catch (error) {
-				return finish({ ok: false, body: `codemode: ${error instanceof Error ? error.message : String(error)}`, reset: resetRequested, started, details: { error: String(error) } });
+				return finish({ ok: false, body: `py: ${error instanceof Error ? error.message : String(error)}`, reset: resetRequested, started, details: { error: String(error) } });
 			} finally {
 				if (pure && !noBridge) {
 					const still = pi.getActiveTools();
