@@ -142,7 +142,7 @@ const fail = (text: string): never => {
 };
 
 const usage =
-	"usage: omp-bot-helper [--bot NAME] start [FLAGS] NAME [TASK] | list [--json] | tail NAME | kill NAME | clean (NAME|--swarm ID) [--force] | prune | reap | watchdog [--all-bots] [--grace SEC] [--orphan-grace SEC] [--json] | daemon [--sock PATH] [--watchdog-sec SEC] | rank SWARM [--top N] [--json] | selfgov --topic TOPIC --domain personal|work --max-tasks N [--idle-wait SEC] [--peer-review] [START FLAGS]";
+	"usage: omp-bot-helper [--bot NAME] start [FLAGS] NAME [TASK] | list [--json] | tail NAME | kill NAME | clean (NAME|--swarm ID) [--force] | prune | reap | watchdog [--all-bots] [--grace SEC] [--orphan-grace SEC] [--json] | daemon [--sock PATH] [--watchdog-sec SEC] | rank SWARM [--top N] [--json] | swarm --topic TOPIC --domain personal|work --max-tasks N [--idle-wait SEC] [--model MODEL] [--no-review] [START FLAGS]";
 
 const rawArgs = process.argv.slice(2);
 let cliBot = "";
@@ -2237,7 +2237,7 @@ if (cmd === "start") {
 			console.log(`- ${row.name} score=${row.score} commit=${sha} diff=${row.diff_stat || "(none)"} receipt=${row.receipt}`);
 		}
 	}
-} else if (cmd === "selfgov") {
+} else if (cmd === "swarm" || cmd === "selfgov") {
 	let topic = "";
 	let domain = "";
 	let maxTasks = 0;
@@ -2268,16 +2268,17 @@ if (cmd === "start") {
 	let timeoutSec = 0;
 	let jobClass = "";
 	let idleWaitSec = 0;
-	let peerReview = false;
+	let model = "";
+	let review = true;
 	for (let i = 0; i < cmdArgs.length; i++) {
 		const a = cmdArgs[i];
 		const eq = a.indexOf("=");
 		const flag = eq > 0 ? a.slice(0, eq) : a;
-		if (a === "--peer-review") {
-			peerReview = true;
+		if (a === "--no-review") {
+			review = false;
 			continue;
 		}
-		if (flag === "--topic" || flag === "--domain" || flag === "--max-tasks" || flag === "--idle-wait") {
+		if (flag === "--topic" || flag === "--domain" || flag === "--max-tasks" || flag === "--idle-wait" || flag === "--model") {
 			let val = "";
 			if (eq > 0) val = a.slice(eq + 1);
 			else {
@@ -2286,6 +2287,7 @@ if (cmd === "start") {
 			}
 			if (flag === "--topic") topic = val;
 			else if (flag === "--domain") domain = val;
+			else if (flag === "--model") model = val;
 			else if (flag === "--idle-wait") idleWaitSec = parseIntClamped(val, "--idle-wait", 0, 86400);
 			else {
 				maxTasks = parseIntClamped(val, "--max-tasks", 1, 100000);
@@ -2311,27 +2313,25 @@ if (cmd === "start") {
 			}
 			continue;
 		}
-		fail(`selfgov: unexpected argument "${a}"`);
+		fail(`swarm: unexpected argument "${a}"`);
 	}
-	if (!topic) fail("selfgov requires --topic");
+	if (!topic) fail("swarm requires --topic");
 	if (domain !== "personal" && domain !== "work") fail("--domain must be personal or work");
 	if (!topicAllowedForDomain(domain, topic)) fail(`domain ${domain} may not claim tasks on topic ${topic}`);
-	if (!maxTasksSet) fail("selfgov requires --max-tasks N");
+	if (!maxTasksSet) fail("swarm requires --max-tasks N");
 	if (timeoutSec) budgetSec = timeoutSec;
 	else if (jobClass === "mechanical") budgetSec = 300;
 	else if (jobClass === "deep") budgetSec = 1500;
 	const jobWaitSec = budgetSec + 120;
 	const peerEnv: Record<string, string | undefined> = { ...process.env, OMP_BOT_STATE: STATE };
-	if (!(process.env.OMP_BOT_HELPER_MODEL || "").trim()) {
-		const agentCfg = read(join(homedir(), ".omp", "agent", "config.yml"));
-		const defaultModel = /modelRoles"?\s*:\s*\{?[^}]*?\bdefault"?\s*:\s*"?([^",}\s]+)/.exec(agentCfg)?.[1] || "";
-		if (defaultModel.startsWith("agy/")) peerEnv.OMP_BOT_HELPER_MODEL = "vercel-ai-gateway/deepseek/deepseek-v4.1-flash-1214@parasail";
-	}
+	const inherited = (process.env.OMP_BOT_HELPER_MODEL || "").trim() || /modelRoles"?\s*:\s*\{?[^}]*?\bdefault"?\s*:\s*"?([^",}\s]+)/.exec(read(join(homedir(), ".omp", "agent", "config.yml")))?.[1] || "";
+	if (model) peerEnv.OMP_BOT_HELPER_MODEL = model;
+	else if (inherited.startsWith("agy/")) peerEnv.OMP_BOT_HELPER_MODEL = "vercel-ai-gateway/deepseek/deepseek-v4.1-flash-1214@parasail";
 	const maxRetries = 2;
 	const holder = makeUlid();
 	let completed = 0;
 	let idleSince = 0;
-	const runSelfgov = async () => {
+	const runSwarm = async () => {
 		while (completed < maxTasks) {
 			const postsAnswer = await boardCall({ op: "read", topic, limit: 200 });
 			if (!postsAnswer.ok) throw new Error(`board read failed: ${boardErr(postsAnswer)}`);
@@ -2352,14 +2352,14 @@ if (cmd === "start") {
 				.sort((a, b) => Number(a.seq) - Number(b.seq));
 			const failures = new Map<string, number>();
 			for (const post of posts) {
-				if (/^\[selfgov\] .*\bstate=(?!done\b)/.test(String(post.body)) && post.reply_to) failures.set(String(post.reply_to), (failures.get(String(post.reply_to)) || 0) + 1);
+				if (/^\[(swarm|selfgov)\] .*\bstate=(?!done\b)/.test(String(post.body)) && post.reply_to) failures.set(String(post.reply_to), (failures.get(String(post.reply_to)) || 0) + 1);
 			}
 			let picked: Record<string, unknown> | undefined;
 			let pickedUnit = "";
 			let pickedEpoch = 0;
 			for (const post of posts) {
 				const body = String(post.body).trimStart();
-				if (["[selfgov]", "[note]", "[review]"].some(tag => body.startsWith(tag))) continue;
+				if (["[swarm]", "[selfgov]", "[note]", "[review]"].some(tag => body.startsWith(tag))) continue;
 				if (body.startsWith("[review-req]") && body.includes(`author=${holder}`)) continue;
 				if ((failures.get(String(post.id)) || 0) > maxRetries) continue;
 				const unit = `${topic}:${String(post.id)}`;
@@ -2380,7 +2380,7 @@ if (cmd === "start") {
 			}
 			idleSince = 0;
 			const taskId = String(picked.id);
-			const jobName = `sg-${process.pid}-${completed + 1}`;
+			const jobName = `swarm-${process.pid}-${completed + 1}`;
 			const taskBody = String(picked.body).trim();
 			const budgetNote = `[budget] Hard limit ${budgetSec}s. At ${Math.floor(budgetSec * 0.75)}s wrap up: commit/flush deliverables and report before SIGTERM.`;
 			const startRes = spawnSync(process.execPath, [resolve(process.argv[1]), "--bot", bot, "start", ...passthrough, jobName, `${taskBody}\n\n${budgetNote}`], {
@@ -2405,7 +2405,7 @@ if (cmd === "start") {
 						if (!renewed.ok) throw new Error(boardErr(renewed));
 						lastRenew = Date.now();
 					} catch (err) {
-						console.error(`selfgov: lease renewal failed for ${pickedUnit}: ${err instanceof Error ? err.message : String(err)}`);
+						console.error(`swarm: lease renewal failed for ${pickedUnit}: ${err instanceof Error ? err.message : String(err)}`);
 						lastRenew = Date.now() - 25000;
 					}
 				}
@@ -2421,7 +2421,7 @@ if (cmd === "start") {
 				if (!posted.ok) throw new Error(`board post failed: ${boardErr(posted)}`);
 			};
 			await reply([
-				`[selfgov] job=${jobName} state=${receipt.state} rc=${receipt.rc} promotable=${receipt.promotable ? "true" : "false"} score=${scoreTag} block=${reasons}`,
+				`[swarm] job=${jobName} state=${receipt.state} rc=${receipt.rc} promotable=${receipt.promotable ? "true" : "false"} score=${scoreTag} block=${reasons}`,
 				`summary=${summary}`,
 				`commit=${receipt.head_sha || ""}`,
 				`diff=${receipt.diff_stat || ""}`,
@@ -2432,7 +2432,7 @@ if (cmd === "start") {
 				const simplify = /^\s*SIMPLIFY:\s*([\s\S]+)$/m.exec(out)?.[1].trim().slice(0, 1500);
 				await reply(simplify ? `[review] SIMPLIFY: ${simplify}` : "[review] PASS");
 				if (simplify) await reply(`[simplify] ${taskBody.split("\n")[0].replace("[review-req] ", "")}\nApply only these simplifications, then commit. No new features.\n${simplify}`);
-			} else if (ok && !taskBody.startsWith("[simplify]") && (peerReview || taskBody.includes("[needs-review]"))) {
+			} else if (review && receipt.commit && !taskBody.startsWith("[simplify]")) {
 				await reply([
 					`[review-req] author=${holder} task=${taskId}`,
 					"Simplicity review only; do not edit. Is this over-engineered? What can be deleted or simplified (least code, least deps)?",
@@ -2446,12 +2446,12 @@ if (cmd === "start") {
 			const released = await boardCall({ op: "release", topic, unit: pickedUnit, holder_id: holder, epoch: pickedEpoch, done });
 			if (!released.ok) throw new Error(`board release failed: ${boardErr(released)}`);
 			completed += 1;
-			console.log(`selfgov: ${pickedUnit} -> ${receipt.state}${ok ? "" : done ? " (blocked)" : ` (retry ${fails}/${maxRetries})`}`);
+			console.log(`swarm: ${pickedUnit} -> ${receipt.state}${ok ? "" : done ? " (blocked)" : ` (retry ${fails}/${maxRetries})`}`);
 		}
-		console.log(`selfgov: completed ${completed} task(s) on ${topic} (domain=${domain})`);
+		console.log(`swarm: completed ${completed} task(s) on ${topic} (domain=${domain})`);
 	};
 	try {
-		await runSelfgov();
+		await runSwarm();
 	} catch (err) {
 		fail(err instanceof Error ? err.message : String(err));
 	}
