@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, writeSync } from "node:fs";
 import { join } from "node:path";
 const INLINE_LIMIT = 16384;
@@ -126,6 +126,188 @@ globalThis.searchTools = (query) => { const q = query == null ? "" : String(quer
 globalThis.describeTool = (name, tool) => { if (name == null) return globalThis.__cm_catalog; const entry = globalThis.__cm_find(name, tool); if (!entry) throw new Error("describeTool: unknown tool " + name); return entry; };
 ` + jsImageHelper();
 }
+function luinImageBootstrap(sentinel: string): string {
+	return `image() {
+_omp_img_path="$1"
+if [ -z "$_omp_img_path" ]; then printf '%s\\n' 'image: missing path' >&2; return 2; fi
+_omp_img_json=$(python3 - "$_omp_img_path" <<'PY'
+import base64, json, os, sys
+p = os.path.abspath(os.path.expanduser(sys.argv[1]))
+try:
+    raw = open(p, "rb").read()
+except OSError as exc:
+    print("image: " + sys.argv[1] + " not accessible: " + str(exc), file=sys.stderr)
+    sys.exit(1)
+if len(raw) > ${MAX_IMAGE_BYTES}:
+    print("image: " + sys.argv[1] + " too large (" + str(len(raw)) + " bytes)", file=sys.stderr)
+    sys.exit(1)
+if raw[:8] == b"\\x89PNG\\r\\n\\x1a\\n":
+    mime = "image/png"
+elif raw[:3] == b"\\xff\\xd8\\xff":
+    mime = "image/jpeg"
+elif raw[:6] in (b"GIF87a", b"GIF89a"):
+    mime = "image/gif"
+elif raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+    mime = "image/webp"
+else:
+    print("image: unsupported image type: " + sys.argv[1], file=sys.stderr)
+    sys.exit(1)
+print(json.dumps({"mimeType": mime, "data": base64.b64encode(raw).decode(), "path": p, "bytes": len(raw)}, separators=(",", ":")))
+PY
+) || return 1
+printf '%s%s\\n' '${sentinel}' "$_omp_img_json"
+}`;
+}
+function extractLuinImages(text: string, sentinel: string): { body: string; images: ContentPart[] } {
+	const images: ContentPart[] = [];
+	let body = "";
+	let rest = text;
+	while (true) {
+		const idx = rest.indexOf(sentinel);
+		if (idx < 0) {
+			body += rest;
+			break;
+		}
+		body += rest.slice(0, idx);
+		const after = rest.slice(idx + sentinel.length);
+		const nl = after.indexOf("\n");
+		const line = nl < 0 ? after : after.slice(0, nl);
+		let parsed: any = null;
+		try { parsed = JSON.parse(line); } catch { parsed = null; }
+		if (parsed && typeof parsed.mimeType === "string" && typeof parsed.data === "string") images.push({ type: "image", mimeType: parsed.mimeType, data: parsed.data });
+		else body += rest.slice(idx, idx + sentinel.length) + line;
+		rest = nl < 0 ? "" : after.slice(nl + 1);
+	}
+	return { body, images };
+}
+function luinLineParenDelta(text: string): number {
+	let depth = 0;
+	let quote = "";
+	for (let i = 0; i < text.length; i++) {
+		const ch = text[i];
+		if (quote) {
+			if (ch === "\\" && quote !== "'") i++;
+			else if (ch === quote) quote = "";
+			continue;
+		}
+		if (ch === '"' || ch === "'") quote = ch;
+		else if (ch === "(") depth++;
+		else if (ch === ")") depth--;
+	}
+	return depth;
+}
+function shellOnlyForCheck(code: string): { code: string; error?: string } {
+	const lines = code.split("\n");
+	const out: string[] = [];
+	let luinDepth = 0;
+	for (const line of lines) {
+		if (luinDepth > 0) {
+			luinDepth = Math.max(0, luinDepth + luinLineParenDelta(line));
+			out.push("");
+			continue;
+		}
+		if (line.trimStart().startsWith(",")) {
+			luinDepth = Math.max(0, luinDepth + luinLineParenDelta(line));
+			out.push("");
+			continue;
+		}
+		out.push(line);
+	}
+	if (luinDepth > 0) return { code: out.join("\n"), error: "luin-shell: syntax error: unexpected end of input" };
+	return { code: out.join("\n") };
+}
+type ShellFrame = { kind: "shell" | "cmd" | "brace" | "double" | "single" | "backtick" | "ansic"; paren: number };
+function shellBalanceError(code: string): string | undefined {
+	const stack: ShellFrame[] = [{ kind: "shell", paren: 0 }];
+	let wordStart = true;
+	let i = 0;
+	while (i < code.length) {
+		const ch = code[i];
+		const frame = stack[stack.length - 1];
+		if (frame.kind === "single") {
+			if (ch === "'") stack.pop();
+			i++;
+			continue;
+		}
+		if (frame.kind === "ansic") {
+			if (ch === "\\") { i += 2; continue; }
+			if (ch === "'") stack.pop();
+			i++;
+			continue;
+		}
+		if (ch === "\\") {
+			if (i + 1 >= code.length) return frame.kind === "double" ? "luin-shell: syntax error: unterminated double quote" : frame.kind === "backtick" ? "luin-shell: syntax error: unterminated backquote" : "luin-shell: syntax error: unexpected end of input";
+			if (code[i + 1] === "\n" && i + 2 >= code.length) return "luin-shell: syntax error: unexpected end of input";
+			i += 2;
+			wordStart = false;
+			continue;
+		}
+		if (frame.kind === "double") {
+			if (ch === '"') { stack.pop(); i++; wordStart = false; continue; }
+			if (ch === "`") { stack.push({ kind: "backtick", paren: 0 }); i++; continue; }
+			if (ch === "$" && code[i + 1] === "(") { stack.push({ kind: "cmd", paren: 0 }); i += 2; wordStart = false; continue; }
+			if (ch === "$" && code[i + 1] === "{") { stack.push({ kind: "brace", paren: 0 }); i += 2; wordStart = false; continue; }
+			i++;
+			continue;
+		}
+		if (frame.kind === "backtick") {
+			if (ch === "`") { stack.pop(); i++; continue; }
+			if (ch === "$" && code[i + 1] === "(") { stack.push({ kind: "cmd", paren: 0 }); i += 2; continue; }
+			i++;
+			continue;
+		}
+		if (frame.kind === "brace" && ch === "}") { stack.pop(); i++; wordStart = false; continue; }
+		if (ch === "#" && wordStart) {
+			while (i < code.length && code[i] !== "\n") i++;
+			continue;
+		}
+		if (ch === "\n" || ch === " " || ch === "\t" || ch === "\r") { wordStart = true; i++; continue; }
+		if (ch === "'") { stack.push({ kind: "single", paren: 0 }); i++; wordStart = false; continue; }
+		if (ch === "$" && code[i + 1] === "'") { stack.push({ kind: "ansic", paren: 0 }); i += 2; wordStart = false; continue; }
+		if (ch === '"') { stack.push({ kind: "double", paren: 0 }); i++; wordStart = false; continue; }
+		if (ch === "`") { stack.push({ kind: "backtick", paren: 0 }); i++; wordStart = false; continue; }
+		if (ch === "$" && code[i + 1] === "(") { stack.push({ kind: "cmd", paren: 0 }); i += 2; wordStart = false; continue; }
+		if (ch === "$" && code[i + 1] === "{") { stack.push({ kind: "brace", paren: 0 }); i += 2; wordStart = false; continue; }
+		if (ch === "(") { frame.paren++; i++; wordStart = false; continue; }
+		if (ch === ")") {
+			if (frame.kind === "cmd" && frame.paren === 0) stack.pop();
+			else if (frame.paren > 0) frame.paren--;
+			i++; wordStart = false; continue;
+		}
+		if (ch === ";" || ch === "|" || ch === "&" || ch === "<" || ch === ">") { wordStart = true; i++; continue; }
+		wordStart = false;
+		i++;
+	}
+	for (let n = stack.length - 1; n >= 0; n--) {
+		const frame = stack[n];
+		if (frame.kind === "single" || frame.kind === "ansic") return "luin-shell: syntax error: unterminated single quote";
+		if (frame.kind === "double") return "luin-shell: syntax error: unterminated double quote";
+		if (frame.kind === "backtick") return "luin-shell: syntax error: unterminated backquote";
+		if (frame.kind === "cmd") return "luin-shell: syntax error: unterminated command substitution";
+	}
+	if (stack.some((frame) => frame.kind === "brace")) return "luin-shell: syntax error: unterminated parameter expansion";
+	if (stack[stack.length - 1].paren > 0) return "luin-shell: syntax error: unexpected end of input";
+	return undefined;
+}
+function luinSyntaxError(code: string): string | undefined {
+	const stripped = shellOnlyForCheck(code);
+	if (stripped.error) return stripped.error;
+	if (!stripped.code.includes("<<")) {
+		const balance = shellBalanceError(stripped.code);
+		if (balance) return balance;
+	}
+	if (!stripped.code.trim() || !existsSync("/bin/sh")) return undefined;
+	const result = spawnSync("/bin/sh", ["-n", "-c", stripped.code], { encoding: "utf8", timeout: 1500 });
+	if (result.error) return undefined;
+	const stderr = String(result.stderr || "").trim();
+	if (/here-document.*end-of-file/i.test(stderr)) return "luin-shell: syntax error: unterminated here-document";
+	if (result.status === 0) return undefined;
+	const lines = stderr.split("\n").map((line) => line.trim()).filter(Boolean);
+	const first = lines.length ? lines[lines.length - 1] : "";
+	if (/unexpected end of file/i.test(first)) return "luin-shell: syntax error: unexpected end of input";
+	const cleaned = first.replace(/^.*?: -c: line \d+: /, "").replace(/^.*?: line \d+: /, "");
+	return cleaned ? `luin-shell: syntax error: ${cleaned}` : "luin-shell: syntax error: unexpected end of input";
+}
 async function installCallTool(): Promise<void> {
 	const api = (await import("@oh-my-pi/pi-coding-agent")) as any;
 	const proto = api.ExtensionRunner?.prototype;
@@ -155,6 +337,8 @@ export default async function codemode(pi: any): Promise<void> {
 	let luinCall: any = null;
 	let luinSerial = 0;
 	let luinQueue: Promise<unknown> = Promise.resolve();
+	let luinBootstrapped = false;
+	const luinImageSentinel = `__OMP_LUIN_IMAGE_${process.pid}_${Date.now().toString(36)}_${Math.random().toString(16).slice(2, 10)}__`;
 	const luinBin = (): string => {
 		const configured = process.env.OMP_REPL_LUIN_SHELL_BIN;
 		if (configured && configured.trim()) return configured.trim();
@@ -164,6 +348,7 @@ export default async function codemode(pi: any): Promise<void> {
 	const stopLuin = (): void => {
 		const proc = luinChild;
 		luinChild = null;
+		luinBootstrapped = false;
 		if (!proc) return;
 		try { proc.stdin.end(); } catch {}
 		try {
@@ -220,14 +405,14 @@ export default async function codemode(pi: any): Promise<void> {
 		}
 	};
 	const handleLuinError = (proc: any, error: Error): void => {
-		if (luinChild === proc) luinChild = null;
+		if (luinChild === proc) { luinChild = null; luinBootstrapped = false; }
 		const call = luinCall;
 		if (!call || call.proc !== proc || call.done) return;
 		const info = buildLuinBody(call);
 		resolveLuinCall(call, { body: info.body, exitCode: null, timedOut: false, died: true, error: `luin-shell: ${error.message}` });
 	};
 	const handleLuinExit = (proc: any, code: number | null, signal: string | null): void => {
-		if (luinChild === proc) luinChild = null;
+		if (luinChild === proc) { luinChild = null; luinBootstrapped = false; }
 		const call = luinCall;
 		if (!call || call.proc !== proc || call.done) return;
 		const info = buildLuinBody(call);
@@ -243,6 +428,7 @@ export default async function codemode(pi: any): Promise<void> {
 		if (luinChild) stopLuin();
 		const proc = spawn(luinBin(), ["--repl"], { stdio: ["pipe", "pipe", "pipe"], env: process.env, cwd: process.cwd(), detached: process.platform !== "win32" });
 		luinChild = proc;
+		luinBootstrapped = false;
 		proc.stdin.on("error", () => {});
 		proc.stdout.setEncoding("utf8");
 		proc.stderr.setEncoding("utf8");
@@ -335,6 +521,15 @@ export default async function codemode(pi: any): Promise<void> {
 					const run = await enqueueLuin(async () => {
 						if (resetRequested) stopLuin();
 						if (!code.trim()) return null;
+						const syntaxError = luinSyntaxError(code);
+						if (syntaxError) return { body: syntaxError, exitCode: 2, timedOut: false, died: false, syntaxError: true };
+						if (!luinBootstrapped) {
+							const boot = await runLuinOnce(luinImageBootstrap(luinImageSentinel), Math.max(30, timeoutSec), signal);
+							if (boot.timedOut || boot.error || boot.died || boot.exitCode !== 0) {
+								return { ...boot, error: boot.error || `luin-shell: image bootstrap failed (exit ${boot.exitCode ?? "?"})${boot.body ? `: ${boot.body}` : ""}` };
+							}
+							luinBootstrapped = true;
+						}
 						return await runLuinOnce(code, timeoutSec, signal);
 					});
 					if (run === null) {
@@ -342,11 +537,17 @@ export default async function codemode(pi: any): Promise<void> {
 						return finish({ ok: false, body: "eval needs code", reset: false, started, exitCode: 1 });
 					}
 					let body = run.body;
+					let images: ContentPart[] | undefined;
+					if (!run.syntaxError) {
+						const extracted = extractLuinImages(body, luinImageSentinel);
+						body = extracted.body;
+						if (extracted.images.length) images = extracted.images;
+					}
 					if (run.timedOut) body = body ? `${body}\nluin-shell: timed out after ${timeoutSec}s` : `luin-shell: timed out after ${timeoutSec}s`;
 					else if (run.error) body = body ? `${body}\n${run.error}` : run.error;
 					const ok = !run.timedOut && !run.error && run.exitCode === 0;
 					const exitCode = run.timedOut ? 124 : typeof run.exitCode === "number" ? run.exitCode : 1;
-					return finish({ ok, body, reset: resetRequested, started, exitCode, details: { backend: "luin-shell", timed_out: run.timedOut, died: run.died, ...(run.exitCode !== null ? { shell_exit_code: run.exitCode } : {}) } });
+					return finish({ ok, body, reset: resetRequested, started, images, exitCode, details: { backend: "luin-shell", timed_out: run.timedOut, died: run.died, ...(run.syntaxError ? { syntax_error: true } : {}), ...(run.exitCode !== null ? { shell_exit_code: run.exitCode } : {}) } });
 				} catch (error) {
 					return finish({ ok: false, body: `eval: ${error instanceof Error ? error.message : String(error)}`, reset: resetRequested, started });
 				}

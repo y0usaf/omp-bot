@@ -321,10 +321,13 @@ class Board:
         conn.execute("BEGIN IMMEDIATE")
         try:
             yield conn
+            conn.execute("COMMIT")
         except BaseException:
-            conn.execute("ROLLBACK")
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
             raise
-        conn.execute("COMMIT")
 
     def _head(self, conn):
         row = conn.execute("SELECT max(seq) FROM posts").fetchone()

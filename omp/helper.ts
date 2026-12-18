@@ -1432,7 +1432,7 @@ if (cmd === "start") {
 		env.OMP_HELPER_DEPTH = String(job.depth ?? 1);
 		env.OMP_HELPER_PARENT_RUN_ID = job.run_id;
 		env.OMP_HELPER_PARENT_DEADLINE_MS = String(deadlineEpochMs);
-		if (replMode) env.OMP_REPL_MODE_LANG = "py";
+		if (replMode) env.OMP_REPL_MODE_LANG = (env.OMP_REPL_MODE_LANG || "").trim() || "luin-shell";
 		else delete env.OMP_REPL_MODE_LANG;
 		return env;
 	};
@@ -2368,10 +2368,14 @@ if (cmd === "start") {
 					break;
 				}
 				if (Date.now() - lastRenew > 30000) {
-					lastRenew = Date.now();
 					try {
-						await boardCall({ op: "claim", topic, unit: pickedUnit, holder_id: holder, epoch: pickedEpoch, ttl_ms: 600000 });
-					} catch {}
+						const renewed = await boardCall({ op: "claim", topic, unit: pickedUnit, holder_id: holder, epoch: pickedEpoch, ttl_ms: 600000 });
+						if (!renewed.ok) throw new Error(boardErr(renewed));
+						lastRenew = Date.now();
+					} catch (err) {
+						console.error(`selfgov: lease renewal failed for ${pickedUnit}: ${err instanceof Error ? err.message : String(err)}`);
+						lastRenew = Date.now() - 25000;
+					}
 				}
 				await sleep(100);
 			}

@@ -429,6 +429,37 @@ class LiveCodemodeTests(unittest.TestCase):
         self.assertIn("lx", body_of(results[10]))
 
     @unittest.skipUnless(os.path.isfile(LUIN_SHELL_BIN), "needs luin-shell")
+    def test_luin_shell_image_and_syntax_recovery(self):
+        script = [
+            {"code": "export LUIN_KEEP=ok\nmkdir -p saved\ncd saved\nmkfn() { printf 'fn:%s\\n' \"$1\"; }\n,(define luin_keep 7)"},
+            {"code": "image ../dot.png"},
+            {"code": "echo \"unterminated", "timeout_sec": 30},
+            {"code": "echo closed\nprintf '%s|%s\\n' \"$LUIN_KEEP\" \"$(pwd)\"\nmkfn yes\n,(+ luin_keep 1)"},
+            {"code": "image ../missing.png"},
+            {"code": "image ../bad.txt"},
+        ]
+        steps = [("eval", item) for item in script]
+        tmp, work, model, results = self.run_session("luin-shell", steps, env_extra={"OMP_REPL_MODE_LANG": "luin-shell"}, cwd_files={"dot.png": PNG, "bad.txt": b"not an image"})
+        self.assertEqual(len(results), len(script))
+        self.assert_single_eval_only(model)
+        self.assertTrue(results[0]["details"]["ok"])
+        self.assert_image_content(results[1])
+        self.assertEqual(body_of(results[1]).strip(), "")
+        self.assertFalse(results[2]["details"]["ok"])
+        self.assertFalse(results[2]["details"]["timed_out"])
+        self.assertLess(results[2]["details"]["duration_ms"], 1000)
+        self.assertIn("unterminated", body_of(results[2]).lower())
+        body3 = body_of(results[3]).strip().splitlines()
+        self.assertIn("closed", body3)
+        self.assertIn("ok|" + os.path.join(work, "saved"), body3)
+        self.assertIn("fn:yes", body3)
+        self.assertIn("8", body3)
+        self.assertFalse(results[4]["details"]["ok"])
+        self.assertIn("not accessible", body_of(results[4]))
+        self.assertFalse(results[5]["details"]["ok"])
+        self.assertIn("unsupported image type", body_of(results[5]))
+
+    @unittest.skipUnless(os.path.isfile(LUIN_SHELL_BIN), "needs luin-shell")
     def test_luin_shell_alias_and_bin_override(self):
         helper_tmp = tempfile.mkdtemp(prefix="omp-repl-luinbin-")
         self.addCleanup(shutil.rmtree, helper_tmp, True)

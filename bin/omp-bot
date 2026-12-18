@@ -34,15 +34,33 @@ field() { printf '%s' "$bot" | jq -r --arg k "$1" '.[$k] // empty'; }
 dir=$state/bots/$name
 mkdir -p "$dir/sessions"
 sock=${XDG_RUNTIME_DIR:-/tmp}/omp-bot/$name.sock
-if [ -z "${OMP_BOT_SERVED:-}" ] && { [ -S "$sock" ] || [ -e "$sock.served" ]; }; then
+marker=$sock.served
+if [ -e "$marker" ] && [ ! -S "$sock" ]; then
+	spid=$(cat "$marker" 2>/dev/null || true)
+	case $spid in
+	'' | *[!0-9]*) rm -f "$marker" ;;
+	*) kill -0 "$spid" 2>/dev/null || rm -f "$marker" ;;
+	esac
+fi
+if [ -z "${OMP_BOT_SERVED:-}" ] && { [ -S "$sock" ] || [ -e "$marker" ]; }; then
 	attached=
 	failed=0
 	waited=0
+	served_stale=
 	cd "$dir"
 	tern=${TERN_PANE:-${TERN_WINDOW_PANE:-}}
 	[ -n "$tern" ] || [ "${TERM_PROGRAM:-}" != tern ] || tern=1
 	[ -z "$tern" ] || printf '\033]7;file://%s%s\033\\' "$(uname -n)" "$dir"
 	while [ "$waited" -lt 30 ]; do
+		if [ ! -S "$sock" ] && [ -e "$marker" ]; then
+			spid=$(cat "$marker" 2>/dev/null || true)
+			case $spid in
+			'' | *[!0-9]*) rm -f "$marker"; served_stale=1; break ;;
+			*)
+				if ! kill -0 "$spid" 2>/dev/null; then rm -f "$marker"; served_stale=1; break; fi
+				;;
+			esac
+		fi
 		if [ -S "$sock" ]; then
 			[ -z "${TERN_PANE:-}" ] || { printf '%s\n' "$TERN_PANE" >"$dir/owner.tmp" && mv -f "$dir/owner.tmp" "$dir/owner"; }
 			[ -z "$tern" ] || printf '\033_tsp;o;{"id":"omp-bot-viewer","mode":"flow","listen":false,"closable":true}\033\\'
@@ -67,7 +85,7 @@ if [ -z "${OMP_BOT_SERVED:-}" ] && { [ -S "$sock" ] || [ -e "$sock.served" ]; };
 	[ -z "$tern" ] || printf '\033_tsp;x;{"id":"omp-bot-viewer"}\033\\'
 	case $failed in 126 | 127) echo "omp-bot: cannot attach to $name: dtach did not run (exit $failed)" >&2; exit 1 ;; esac
 	[ -z "$attached" ] || exit 0
-	echo "omp-bot: $name is served but did not come up within 30s; opening it here" >&2
+	[ -n "$served_stale" ] || echo "omp-bot: $name is served but did not come up within 30s; opening it here" >&2
 fi
 home() { case $1 in "~") printf '%s\n' "$HOME" ;; "~/"*) printf '%s\n' "$HOME/${1#"~/"}" ;; *) printf '%s\n' "$1" ;; esac; }
 paths=$(printf '%s' "$bot" | jq -r '.persist // [] | .[]' | while IFS= read -r path; do
