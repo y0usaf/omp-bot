@@ -1,10 +1,10 @@
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, writeSync } from "node:fs";
 import { join } from "node:path";
 const INLINE_LIMIT = 16384;
 const HEAD_BYTES = Math.floor(INLINE_LIMIT * 0.6);
 const TAIL_BYTES = Math.floor(INLINE_LIMIT * 0.3);
-const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const RUNNER = Symbol.for("omp.codemode.runner");
 const PATCHED = Symbol.for("omp.codemode.patch");
 const BRIDGE_SKIP = new Set(["read","write","edit","ast_grep","ast_edit","bash","grep","glob","find","ls","lsp","eval","py","debug","security_scan","checkpoint","rewind","ask","context_notes","new_context","resolve","reject","propose","report_issue"]);
@@ -131,28 +131,30 @@ function luinImageBootstrap(sentinel: string): string {
 _omp_img_path="$1"
 if [ -z "$_omp_img_path" ]; then printf '%s\\n' 'image: missing path' >&2; return 2; fi
 _omp_img_json=$(python3 - "$_omp_img_path" <<'PY'
-import base64, json, os, sys
+import json, os, sys
 p = os.path.abspath(os.path.expanduser(sys.argv[1]))
 try:
-    raw = open(p, "rb").read()
+    st = os.stat(p)
+    with open(p, "rb") as fh:
+        head = fh.read(12)
 except OSError as exc:
     print("image: " + sys.argv[1] + " not accessible: " + str(exc), file=sys.stderr)
     sys.exit(1)
-if len(raw) > ${MAX_IMAGE_BYTES}:
-    print("image: " + sys.argv[1] + " too large (" + str(len(raw)) + " bytes)", file=sys.stderr)
+if st.st_size > ${MAX_IMAGE_BYTES}:
+    print("image: " + sys.argv[1] + " too large (" + str(st.st_size) + " bytes)", file=sys.stderr)
     sys.exit(1)
-if raw[:8] == b"\\x89PNG\\r\\n\\x1a\\n":
+if head[:8] == b"\\x89PNG\\r\\n\\x1a\\n":
     mime = "image/png"
-elif raw[:3] == b"\\xff\\xd8\\xff":
+elif head[:3] == b"\\xff\\xd8\\xff":
     mime = "image/jpeg"
-elif raw[:6] in (b"GIF87a", b"GIF89a"):
+elif head[:6] in (b"GIF87a", b"GIF89a"):
     mime = "image/gif"
-elif raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+elif head[:4] == b"RIFF" and head[8:12] == b"WEBP":
     mime = "image/webp"
 else:
     print("image: unsupported image type: " + sys.argv[1], file=sys.stderr)
     sys.exit(1)
-print(json.dumps({"mimeType": mime, "data": base64.b64encode(raw).decode(), "path": p, "bytes": len(raw)}, separators=(",", ":")))
+print(json.dumps({"mimeType": mime, "path": p, "bytes": st.st_size}, separators=(",", ":")))
 PY
 ) || return 1
 printf '%s%s\\n' '${sentinel}' "$_omp_img_json"
@@ -174,8 +176,17 @@ function extractLuinImages(text: string, sentinel: string): { body: string; imag
 		const line = nl < 0 ? after : after.slice(0, nl);
 		let parsed: any = null;
 		try { parsed = JSON.parse(line); } catch { parsed = null; }
-		if (parsed && typeof parsed.mimeType === "string" && typeof parsed.data === "string") images.push({ type: "image", mimeType: parsed.mimeType, data: parsed.data });
-		else body += rest.slice(idx, idx + sentinel.length) + line;
+		if (parsed && typeof parsed.mimeType === "string" && typeof parsed.data === "string") {
+			images.push({ type: "image", mimeType: parsed.mimeType, data: parsed.data });
+		} else if (parsed && typeof parsed.mimeType === "string" && typeof parsed.path === "string") {
+			try {
+				const st = statSync(parsed.path);
+				if (st.size > MAX_IMAGE_BYTES) body += `image: ${parsed.path} too large (${st.size} bytes)\n`;
+				else images.push({ type: "image", mimeType: parsed.mimeType, data: readFileSync(parsed.path).toString("base64") });
+			} catch (error) {
+				body += `image: ${parsed.path} not accessible: ${error instanceof Error ? error.message : String(error)}\n`;
+			}
+		} else body += rest.slice(idx, idx + sentinel.length) + line;
 		rest = nl < 0 ? "" : after.slice(nl + 1);
 	}
 	return { body, images };
@@ -504,7 +515,7 @@ export default async function codemode(pi: any): Promise<void> {
 	const bridgeDoc = noBridge ? "" : " Bridge live tools with await tools.<name>(args) / await mcp.<name>(args), searchTools(query?), describeTool(name).";
 	pi.registerTool({
 		name: toolName, label: luinLang ? "Luin Shell REPL" : "Python REPL",
-		description: luinLang ? "Persistent POSIX shell with integrated Luin S-expression REPL (luin-shell --repl); cwd, environment variables, shell functions and Luin definitions persist across calls. Use standard Unix tools, luin-grep, python3, or ,(...) shorthand for Luin S-expressions (e.g. ,(+ 1 2)). Send one snippet per tool call (single tool call per step). Pass reset:true to restart the shell." : `Persistent ${language === "py" ? "Python" : "JavaScript"} REPL via omp eval; top-level await and declarations persist. Use stdlib for files/shell (${language === "py" ? "pathlib, os, subprocess, re, json" : "node:fs, node:child_process"}).${bridgeDoc} image(path) attaches an image. Pass reset:true to restart the kernel.`,
+		description: luinLang ? "Persistent POSIX shell with integrated Luin S-expression REPL (luin-shell --repl); cwd, environment variables, shell functions and Luin definitions persist across calls. Use standard Unix tools, luin-grep, python3, or ,(...) shorthand for Luin S-expressions (e.g. ,(+ 1 2)). Run `image <path>` to attach and inspect a local image (PNG/JPEG/WebP/GIF). Send one snippet per tool call (single tool call per step). Pass reset:true to restart the shell." : `Persistent ${language === "py" ? "Python" : "JavaScript"} REPL via omp eval; top-level await and declarations persist. Use stdlib for files/shell (${language === "py" ? "pathlib, os, subprocess, re, json" : "node:fs, node:child_process"}).${bridgeDoc} image(path) attaches an image. Pass reset:true to restart the kernel.`,
 		parameters: pi.typebox.Type.Object({
 			code: pi.typebox.Type.String({ description: luinLang ? "Shell and/or Luin S-expression source to execute." : "Source code to execute." }),
 			timeout_sec: pi.typebox.Type.Optional(pi.typebox.Type.Number({ description: "Timeout seconds." })),
