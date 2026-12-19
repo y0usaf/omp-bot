@@ -351,10 +351,16 @@ export default async function codemode(pi: any): Promise<void> {
 	let luinBootstrapped = false;
 	const luinImageSentinel = `__OMP_LUIN_IMAGE_${process.pid}_${Date.now().toString(36)}_${Math.random().toString(16).slice(2, 10)}__`;
 	const luinBin = (): string => {
-		const configured = process.env.OMP_REPL_LUIN_SHELL_BIN;
+		const configured = process.env.OMP_REPL_SHELL_BIN || process.env.OMP_REPL_LUIN_SHELL_BIN;
 		if (configured && configured.trim()) return configured.trim();
-		const booted = "/run/luin/booted/bin/luin-shell";
-		return existsSync(booted) ? booted : "luin-shell";
+		for (const candidate of ["/run/luin/booted/bin/lean-repl", "/bin/lean-repl", "/run/luin/booted/bin/luin-shell"]) {
+			if (existsSync(candidate)) return candidate;
+		}
+		return "luin-shell";
+	};
+	const shellBackend = (): string => {
+		const bin = luinBin();
+		return bin === "lean-repl" || bin.endsWith("/lean-repl") ? "lean-repl" : "luin-shell";
 	};
 	const stopLuin = (): void => {
 		const proc = luinChild;
@@ -515,7 +521,7 @@ export default async function codemode(pi: any): Promise<void> {
 	const bridgeDoc = noBridge ? "" : " Bridge live tools with await tools.<name>(args) / await mcp.<name>(args), searchTools(query?), describeTool(name).";
 	pi.registerTool({
 		name: toolName, label: luinLang ? "Luin Shell REPL" : "Python REPL",
-		description: luinLang ? "Persistent POSIX shell with integrated Luin S-expression REPL (luin-shell --repl); cwd, environment variables, shell functions and Luin definitions persist across calls. Use standard Unix tools, luin-grep, python3, or ,(...) shorthand for Luin S-expressions (e.g. ,(+ 1 2)). Run `image <path>` to attach and inspect a local image (PNG/JPEG/WebP/GIF). Send one snippet per tool call (single tool call per step). Pass reset:true to restart the shell." : `Persistent ${language === "py" ? "Python" : "JavaScript"} REPL via omp eval; top-level await and declarations persist. Use stdlib for files/shell (${language === "py" ? "pathlib, os, subprocess, re, json" : "node:fs, node:child_process"}).${bridgeDoc} image(path) attaches an image. Pass reset:true to restart the kernel.`,
+		description: luinLang ? "Persistent POSIX shell REPL (lean-repl --repl, luin-shell compatible); cwd, environment variables, and shell functions persist across calls. Use standard Unix tools, lean-grep/luin-grep, or python3. Run `image <path>` to attach and inspect a local image (PNG/JPEG/WebP/GIF). Send one snippet per tool call (single tool call per step). Pass reset:true to restart the shell." : `Persistent ${language === "py" ? "Python" : "JavaScript"} REPL via omp eval; top-level await and declarations persist. Use stdlib for files/shell (${language === "py" ? "pathlib, os, subprocess, re, json" : "node:fs, node:child_process"}).${bridgeDoc} image(path) attaches an image. Pass reset:true to restart the kernel.`,
 		parameters: pi.typebox.Type.Object({
 			code: pi.typebox.Type.String({ description: luinLang ? "Shell and/or Luin S-expression source to execute." : "Source code to execute." }),
 			timeout_sec: pi.typebox.Type.Optional(pi.typebox.Type.Number({ description: "Timeout seconds." })),
@@ -544,7 +550,7 @@ export default async function codemode(pi: any): Promise<void> {
 						return await runLuinOnce(code, timeoutSec, signal);
 					});
 					if (run === null) {
-						if (resetRequested) return finish({ ok: true, body: "eval: reset", reset: true, started, exitCode: 0, details: { backend: "luin-shell" } });
+						if (resetRequested) return finish({ ok: true, body: "eval: reset", reset: true, started, exitCode: 0, details: { backend: shellBackend() } });
 						return finish({ ok: false, body: "eval needs code", reset: false, started, exitCode: 1 });
 					}
 					let body = run.body;
@@ -558,7 +564,7 @@ export default async function codemode(pi: any): Promise<void> {
 					else if (run.error) body = body ? `${body}\n${run.error}` : run.error;
 					const ok = !run.timedOut && !run.error && run.exitCode === 0;
 					const exitCode = run.timedOut ? 124 : typeof run.exitCode === "number" ? run.exitCode : 1;
-					return finish({ ok, body, reset: resetRequested, started, images, exitCode, details: { backend: "luin-shell", timed_out: run.timedOut, died: run.died, ...(run.syntaxError ? { syntax_error: true } : {}), ...(run.exitCode !== null ? { shell_exit_code: run.exitCode } : {}) } });
+					return finish({ ok, body, reset: resetRequested, started, images, exitCode, details: { backend: shellBackend(), timed_out: run.timedOut, died: run.died, ...(run.syntaxError ? { syntax_error: true } : {}), ...(run.exitCode !== null ? { shell_exit_code: run.exitCode } : {}) } });
 				} catch (error) {
 					return finish({ ok: false, body: `eval: ${error instanceof Error ? error.message : String(error)}`, reset: resetRequested, started });
 				}
