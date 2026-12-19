@@ -404,6 +404,10 @@ local function init(deps: Deps)
 	local function load_pending(): { InboxItem }
 		local items: { InboxItem } = {}
 		local seen: { [string]: boolean } = {}
+		if state == "" then
+			file_cache = {}
+			return items
+		end
 		local ok_list, entries = pcall(tern.fs.list, bots_dir)
 		if not ok_list or type(entries) ~= "table" then
 			file_cache = {}

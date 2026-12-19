@@ -230,7 +230,7 @@ local function set(name: string, mood: string, shape: string, now: number, bridg
 end
 
 local function hear(name: string, path: string, shape: string, now: number): boolean
-	if not tern.fs.exists(path) then
+	if path == "" or not tern.fs.exists(path) then
 		return false
 	end
 	local ok, raw = pcall(tern.fs.read, path, 64)

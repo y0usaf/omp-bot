@@ -1,9 +1,12 @@
-local ROOT = tern.plugin.dir .. "/.."
-local STATE = tern.getenv("OMP_BOT_STATE")
-	or ((tern.getenv("XDG_STATE_HOME") or ((tern.getenv("HOME") or "") .. "/.local/state")) .. "/omp-bot")
-local ROSTER = STATE .. "/bots.json"
-local SWARM = STATE .. "/bots/Robert/swarm-status.json"
-local SERVED = (tern.getenv("XDG_RUNTIME_DIR") or "/tmp") .. "/omp-bot"
+local PLUGIN_DIR = (tern.plugin.dir:gsub("\\", "/"))
+local IS_WINDOWS = tern.getenv("OS") == "Windows_NT" or tern.plugin.dir:find("\\", 1, true) ~= nil
+local HOME = tern.getenv("HOME") or tern.getenv("USERPROFILE") or ""
+local ROOT = PLUGIN_DIR .. "/.."
+local STATE_BASE = tern.getenv("XDG_STATE_HOME") or (HOME ~= "" and (HOME .. "/.local/state") or "")
+local STATE = tern.getenv("OMP_BOT_STATE") or (STATE_BASE ~= "" and (STATE_BASE .. "/omp-bot") or "")
+local ROSTER = STATE ~= "" and (STATE .. "/bots.json") or ""
+local SWARM = STATE ~= "" and (STATE .. "/bots/Robert/swarm-status.json") or ""
+local SERVED = (tern.getenv("XDG_RUNTIME_DIR") or tern.getenv("TEMP") or "/tmp") .. "/omp-bot"
 local TINTS = { "purple", "teal", "orange", "pink", "blue", "green", "yellow", "red" }
 local avatar_cache: any = nil
 local function get_avatar(): any
@@ -13,8 +16,8 @@ local function get_avatar(): any
 	return avatar_cache
 end
 local PARTS = { "shape", "tint", "shading" }
-local LOOKS_PATH = (tern.getenv("XDG_CONFIG_HOME") or ((tern.getenv("HOME") or "") .. "/.config"))
-	.. "/omp-bot/looks.json"
+local CONFIG_BASE = tern.getenv("XDG_CONFIG_HOME") or (HOME ~= "" and (HOME .. "/.config") or "")
+local LOOKS_PATH = CONFIG_BASE ~= "" and (CONFIG_BASE .. "/omp-bot/looks.json") or ""
 local LOOK_ZOOM = "200.124%"
 local LOOK_EDGE =
 	"drop-shadow(0.75px 0 0 rgba(30, 34, 43, 0.85)) drop-shadow(-0.75px 0 0 rgba(30, 34, 43, 0.85)) drop-shadow(0 0.75px 0 rgba(30, 34, 43, 0.85)) drop-shadow(0 -0.75px 0 rgba(30, 34, 43, 0.85))"
@@ -149,7 +152,7 @@ local function url(svg: string): string
 end
 
 local function read_looks(): { default: string?, bots: { [string]: string } }?
-	if not tern.fs.exists(LOOKS_PATH) then
+	if LOOKS_PATH == "" or not tern.fs.exists(LOOKS_PATH) then
 		return nil
 	end
 	local ok, looks = pcall(function()
@@ -355,7 +358,16 @@ local roster_raw = ""
 local roster_cache: { Bot } = {}
 
 local function roster(): { Bot }
-	local path = tern.fs.exists(ROSTER) and ROSTER or ROOT .. "/bots.json"
+	local path: string? = nil
+	for _, candidate in ipairs({ ROSTER, PLUGIN_DIR .. "/bots.json", ROOT .. "/bots.json" }) do
+		if candidate ~= "" and tern.fs.exists(candidate) then
+			path = candidate
+			break
+		end
+	end
+	if not path then
+		return roster_cache
+	end
 	local raw = tern.fs.read(path)
 	if raw ~= roster_raw then
 		roster_raw = raw
@@ -365,12 +377,15 @@ local function roster(): { Bot }
 end
 
 local function owner_file(name: string): string
+	if STATE == "" then
+		return ""
+	end
 	return STATE .. "/bots/" .. name .. "/owner"
 end
 
 local function owner_id(name: string): number?
 	local path = owner_file(name)
-	if tern.fs.exists(path) then
+	if path ~= "" and tern.fs.exists(path) then
 		return tonumber((tern.fs.read(path):match("^%s*(%d+)")))
 	end
 	return nil
@@ -966,7 +981,7 @@ end
 
 local PLUGINS = (
 	tern.getenv("TERN_CONFIG_DIR")
-	or ((tern.getenv("XDG_CONFIG_HOME") or ((tern.getenv("HOME") or "") .. "/.config")) .. "/tern")
+	or (CONFIG_BASE ~= "" and (CONFIG_BASE .. "/tern") or "")
 ) .. "/plugins"
 local REMOTE = tern.plugin.data .. "/remote"
 local REMOTE_TOML =
@@ -1023,6 +1038,9 @@ local function tern_cli(args: { string }, done: (result: any) -> ())
 end
 
 local function sync_remote(want: { [string]: string })
+	if IS_WINDOWS then
+		return
+	end
 	tern_cli({ "plugin", "list", "--json" }, function(result: any)
 		local ok, list = pcall(tern.json.decode, result.stdout)
 		if result.status ~= 0 or not ok or type(list) ~= "table" then
@@ -1458,6 +1476,9 @@ local marks_run = 0
 local marks_built: { [string]: string | false } = {}
 
 local function show_remote_marks(bots: { Bot })
+	if IS_WINDOWS then
+		return
+	end
 	local groups: { [string]: { Bot } } = {}
 	local shapes: { string } = {}
 	for _, bot in ipairs(bots) do
@@ -1551,6 +1572,9 @@ local function show_remote_marks(bots: { Bot })
 end
 
 local function show_remote(bots: { Bot })
+	if IS_WINDOWS then
+		return
+	end
 	local rules = {}
 	for _, bot in ipairs(bots) do
 		local card = phone_card(bot.name)
@@ -1693,6 +1717,9 @@ local mood_timer: any = nil
 local mood_snap = ""
 
 local function mood_path(name: string): string
+	if STATE == "" then
+		return ""
+	end
 	return STATE .. "/bots/" .. name .. "/mood"
 end
 
@@ -1711,7 +1738,7 @@ local function show_faces(cx: WindowCx?, full: (boolean | number)?)
 	end
 	local owner: { [number]: Bot } = {}
 	for _, tab in ipairs(cx.session:tabs()) do
-		if is_local_tab(tab, local_sessions, local_panes) then
+		if IS_WINDOWS or is_local_tab(tab, local_sessions, local_panes) then
 			local bot = tab.name and by_name[tab.name]
 			if bot then
 				owner[tab.id] = bot
@@ -1737,8 +1764,7 @@ local function show_faces(cx: WindowCx?, full: (boolean | number)?)
 			.. "; left: 0 !important; filter: var(--omp-look-edge, none) !important; }"
 	end
 	for _, pane in ipairs(cx.session:panes()) do
-		local bot = is_local_pane(pane, local_panes) and ((pane.tab and owner[pane.tab]) or pane_owner[pane.pane])
-			or nil
+		local bot = (pane.tab and owner[pane.tab]) or (is_local_pane(pane, local_panes) and pane_owner[pane.pane] or nil)
 		if bot then
 			local card = "[data-pane='" .. pane.pane .. "']"
 			cards[#cards + 1] = card
@@ -1927,9 +1953,14 @@ local function tool_bin(name: string): string
 	local found = name == "omp-bot" and tern.getenv("OMP_BOT_LAUNCHER") or nil
 	if not (found and found ~= "") then
 		found = nil
-		for dir in string.gmatch(tern.getenv("PATH") or "", "[^:]+") do
-			if dir:sub(1, 1) == "/" and tern.fs.exists(dir .. "/" .. name) then
-				found = dir .. "/" .. name
+		local sep = IS_WINDOWS and "[^;]+" or "[^:]+"
+		for dir in string.gmatch(tern.getenv("PATH") or "", sep) do
+			local abs = if IS_WINDOWS
+				then (dir:match("^%a:[/\\]") ~= nil or dir:sub(1, 2) == "\\\\")
+				else dir:sub(1, 1) == "/"
+			local candidate = dir:gsub("\\", "/") .. "/" .. name
+			if abs and tern.fs.exists(candidate) then
+				found = candidate
 				break
 			end
 		end
@@ -1969,11 +2000,14 @@ local function parked_pane(cx: WindowCx, name: string): number?
 end
 
 local function served(name: string): boolean
-	return tern.fs.exists(STATE .. "/bots/" .. name .. "/served")
+	return (STATE ~= "" and tern.fs.exists(STATE .. "/bots/" .. name .. "/served"))
 		or tern.fs.exists(SERVED .. "/" .. name .. ".sock.served")
 end
 
 local function register(bots: { Bot })
+	if IS_WINDOWS then
+		return
+	end
 	local tabs = {}
 	for _, bot in ipairs(bots) do
 		if not served(bot.name) then
@@ -2016,6 +2050,9 @@ local function show(bots: { Bot })
 	if not HOST then
 		show_avatars(drawn)
 		register(bots)
+		return
+	end
+	if IS_WINDOWS then
 		return
 	end
 	if not remote_queued then
@@ -2496,6 +2533,9 @@ local function changed(_data: string, cx: WindowCx?)
 end
 
 local function watch()
+	if IS_WINDOWS then
+		return
+	end
 	local ok, child = pcall(
 		tern.process.spawn,
 		{ "sh", "-c", 'exec tail -n 1 -F --pid="$PPID" -- "$0" "$1"', ROSTER, tern.plugin.data .. "/kv.json" },
@@ -2532,18 +2572,42 @@ if HOST then
 	return
 end
 
-tern.command({ id = "new", title = "Bots: Open bot", icon = "sparkle", run = new_bot })
-tern.command({ id = "remove", title = "Bots: Remove bot", icon = "trash", run = remove_bot })
+tern.command({
+	id = "new",
+	title = "Bots: Open bot",
+	icon = "sparkle",
+	available = function()
+		return not IS_WINDOWS
+	end,
+	run = new_bot,
+})
+tern.command({
+	id = "remove",
+	title = "Bots: Remove bot",
+	icon = "trash",
+	available = function()
+		return not IS_WINDOWS
+	end,
+	run = remove_bot,
+})
 tern.command({
 	id = "avatar",
 	title = "Bots: Change avatar",
 	icon = "sparkle",
 	available = function()
-		return default_image() == nil
+		return not IS_WINDOWS and default_image() == nil
 	end,
 	run = change_avatar,
 })
-tern.command({ id = "open_all", title = "Bots: Open all", icon = "sparkle", run = open_all })
+tern.command({
+	id = "open_all",
+	title = "Bots: Open all",
+	icon = "sparkle",
+	available = function()
+		return not IS_WINDOWS
+	end,
+	run = open_all,
+})
 tern.command({
 	id = "stage",
 	title = "Bots: Stage demo",
@@ -2592,7 +2656,7 @@ local swarm_running = -1
 local swarm_css = ""
 local function show_swarm()
 	local running = 0
-	if tern.fs.exists(SWARM) then
+	if SWARM ~= "" and tern.fs.exists(SWARM) then
 		local ok, raw = pcall(tern.fs.read, SWARM, 262144)
 		if ok and type(raw) == "string" and raw ~= "" then
 			local ok_j, data = pcall(tern.json.decode, raw)
