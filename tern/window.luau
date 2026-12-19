@@ -1739,7 +1739,8 @@ local function show_faces(cx: WindowCx?, full: (boolean | number)?)
 	local owner: { [number]: Bot } = {}
 	for _, tab in ipairs(cx.session:tabs()) do
 		if IS_WINDOWS or is_local_tab(tab, local_sessions, local_panes) then
-			local bot = tab.name and by_name[tab.name]
+			local label = tab.name or (IS_WINDOWS and tab.title or nil)
+			local bot = label and by_name[label]
 			if bot then
 				owner[tab.id] = bot
 			end
@@ -1764,7 +1765,9 @@ local function show_faces(cx: WindowCx?, full: (boolean | number)?)
 			.. "; left: 0 !important; filter: var(--omp-look-edge, none) !important; }"
 	end
 	for _, pane in ipairs(cx.session:panes()) do
-		local bot = (pane.tab and owner[pane.tab]) or (is_local_pane(pane, local_panes) and pane_owner[pane.pane] or nil)
+		local bot = (pane.tab and owner[pane.tab])
+			or (IS_WINDOWS and pane.title and by_name[pane.title] or nil)
+			or (is_local_pane(pane, local_panes) and pane_owner[pane.pane] or nil)
 		if bot then
 			local card = "[data-pane='" .. pane.pane .. "']"
 			cards[#cards + 1] = card
