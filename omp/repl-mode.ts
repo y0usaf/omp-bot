@@ -1,7 +1,9 @@
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, writeSync } from "node:fs";
 import { join } from "node:path";
+import { shapeOutput, type ShapeResult } from "./spotlight.ts";
 const INLINE_LIMIT = 16384;
+const FOOTER_RESERVE = 768;
 const HEAD_BYTES = Math.floor(INLINE_LIMIT * 0.6);
 const TAIL_BYTES = Math.floor(INLINE_LIMIT * 0.3);
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -25,15 +27,26 @@ function spill(bytes: Buffer): string {
 	try { for (let offset = 0; offset < bytes.length; ) offset += writeSync(fd, bytes, offset, bytes.length - offset); } finally { closeSync(fd); }
 	return path;
 }
-function clipped(body: string): { text: string; spillPath?: string; totalBytes?: number } {
-	const bytes = Buffer.from(body, "utf8");
-	if (bytes.length <= INLINE_LIMIT) return { text: body };
+function plainSlice(bytes: Buffer, body: string, spillPath: string): { text: string; spillPath: string; totalBytes: number; spotlight: ShapeResult } {
 	let headEnd = Math.min(bytes.length, HEAD_BYTES);
 	while (headEnd > 0 && (bytes[headEnd] & 0xc0) === 0x80) headEnd--;
 	let tailStart = Math.max(0, bytes.length - TAIL_BYTES);
 	while (tailStart < bytes.length && (bytes[tailStart] & 0xc0) === 0x80) tailStart++;
-	const text = `${bytes.subarray(0, headEnd).toString("utf8")}\n...[omitted ${Math.max(0, tailStart - headEnd)} bytes]...\n${bytes.subarray(tailStart).toString("utf8")}`;
-	return { text, spillPath: spill(bytes), totalBytes: bytes.length };
+	const omitted = Math.max(0, tailStart - headEnd);
+	const text = `${bytes.subarray(0, headEnd).toString("utf8")}\n...[omitted ${omitted} bytes]...\n${bytes.subarray(tailStart).toString("utf8")}\n[spotlight:spill full=${bytes.length}B spill=${spillPath}]`;
+	return { text, spillPath, totalBytes: bytes.length, spotlight: { text, tier: "spill", omittedBytes: omitted, omittedLines: body.split("\n").length, ms: 0 } };
+}
+async function clipped(body: string, source?: string, signal?: AbortSignal): Promise<{ text: string; spillPath?: string; totalBytes?: number; spotlight?: ShapeResult }> {
+	const bytes = Buffer.from(body, "utf8");
+	if (bytes.length <= INLINE_LIMIT) return { text: body };
+	const spillPath = spill(bytes);
+	try {
+		const maxBytes = Math.max(256, INLINE_LIMIT - FOOTER_RESERVE);
+		const spotlight = await shapeOutput({ body, spillPath, totalBytes: bytes.length, source, maxBytes, signal });
+		return { text: spotlight.text, spillPath, totalBytes: bytes.length, spotlight };
+	} catch {
+		return plainSlice(bytes, body, spillPath);
+	}
 }
 function schemaOf(runner: any, name: string): Record<string, unknown> | undefined {
 	const params = runner?.getRegisteredTool?.(name)?.definition?.parameters;
@@ -508,11 +521,19 @@ export default async function codemode(pi: any): Promise<void> {
 	};
 	const textOf = (result: EvalResult): string =>
 		(result.content ?? []).filter((part): part is { type: "text"; text: string } => part.type === "text").map((part) => part.text).join("\n");
-	const finish = (options: { ok: boolean; body: string; reset: boolean; started: number; images?: ContentPart[]; details?: Record<string, unknown>; exitCode?: number }) => {
-		const clippedBody = clipped(options.body.replace(/\n$/, ""));
+	const finish = async (options: { ok: boolean; body: string; reset: boolean; started: number; images?: ContentPart[]; details?: Record<string, unknown>; exitCode?: number; source?: string; signal?: AbortSignal }) => {
+		const clippedBody = await clipped(options.body.replace(/\n$/, ""), options.source, options.signal);
 		const receipt: Record<string, unknown> = { ok: options.ok, exit_code: options.exitCode !== undefined ? options.exitCode : options.ok ? 0 : 1, duration_ms: Math.max(0, Math.round(performance.now() - options.started)), language, reset: options.reset };
 		if (options.reset) receipt.reset_reason = "requested";
-		if (clippedBody.spillPath) { receipt.spill_path = clippedBody.spillPath; receipt.total_bytes = clippedBody.totalBytes; }
+		if (clippedBody.spillPath) {
+			receipt.spill_path = clippedBody.spillPath;
+			receipt.total_bytes = clippedBody.totalBytes;
+			if (clippedBody.spotlight) {
+				receipt.spotlight_tier = clippedBody.spotlight.tier;
+				if (clippedBody.spotlight.model) receipt.spotlight_model = clippedBody.spotlight.model;
+				if (clippedBody.spotlight.fallbackReason) receipt.spotlight_fallback = clippedBody.spotlight.fallbackReason;
+			}
+		}
 		const footer = `[py ${JSON.stringify(receipt)}]`;
 		const content: any[] = [{ type: "text", text: clippedBody.text ? `${clippedBody.text}\n${footer}` : footer }];
 		if (options.images) content.push(...options.images);
@@ -550,8 +571,8 @@ export default async function codemode(pi: any): Promise<void> {
 						return await runLuinOnce(code, timeoutSec, signal);
 					});
 					if (run === null) {
-						if (resetRequested) return finish({ ok: true, body: "eval: reset", reset: true, started, exitCode: 0, details: { backend: shellBackend() } });
-						return finish({ ok: false, body: "eval needs code", reset: false, started, exitCode: 1 });
+						if (resetRequested) return await finish({ ok: true, body: "eval: reset", reset: true, started, exitCode: 0, details: { backend: shellBackend() } });
+						return await finish({ ok: false, body: "eval needs code", reset: false, started, exitCode: 1 });
 					}
 					let body = run.body;
 					let images: ContentPart[] | undefined;
@@ -564,9 +585,9 @@ export default async function codemode(pi: any): Promise<void> {
 					else if (run.error) body = body ? `${body}\n${run.error}` : run.error;
 					const ok = !run.timedOut && !run.error && run.exitCode === 0;
 					const exitCode = run.timedOut ? 124 : typeof run.exitCode === "number" ? run.exitCode : 1;
-					return finish({ ok, body, reset: resetRequested, started, images, exitCode, details: { backend: shellBackend(), timed_out: run.timedOut, died: run.died, ...(run.syntaxError ? { syntax_error: true } : {}), ...(run.exitCode !== null ? { shell_exit_code: run.exitCode } : {}) } });
+					return await finish({ ok, body, reset: resetRequested, started, images, exitCode, source: code, signal, details: { backend: shellBackend(), timed_out: run.timedOut, died: run.died, ...(run.syntaxError ? { syntax_error: true } : {}), ...(run.exitCode !== null ? { shell_exit_code: run.exitCode } : {}) } });
 				} catch (error) {
-					return finish({ ok: false, body: `eval: ${error instanceof Error ? error.message : String(error)}`, reset: resetRequested, started });
+					return await finish({ ok: false, body: `eval: ${error instanceof Error ? error.message : String(error)}`, reset: resetRequested, started });
 				}
 			}
 			const catalog = noBridge ? [] : catalogOf(pi);
@@ -577,21 +598,21 @@ export default async function codemode(pi: any): Promise<void> {
 				if (resetRequested) {
 					const resetResult = await runEval(ctx, language === "py" ? "pass" : "0", timeoutSec, true, signal);
 					bootstrapped = false; catalogKey = "";
-					if (resetResult.isError) return finish({ ok: false, body: textOf(resetResult), reset: true, started, details: resetResult.details });
-					if (!code.trim()) return finish({ ok: true, body: "py: reset", reset: true, started, details: resetResult.details });
+					if (resetResult.isError) return await finish({ ok: false, body: textOf(resetResult), reset: true, started, details: resetResult.details });
+					if (!code.trim()) return await finish({ ok: true, body: "py: reset", reset: true, started, details: resetResult.details });
 				}
-				if (!code.trim()) return finish({ ok: false, body: "py needs code", reset: false, started });
+				if (!code.trim()) return await finish({ ok: false, body: "py needs code", reset: false, started });
 				const key = noBridge ? "no-bridge" : JSON.stringify(catalog);
 				if (!bootstrapped || key !== catalogKey) {
 					const bootstrapResult = await runEval(ctx, language === "py" ? pyBootstrap(catalog, noBridge) : jsBootstrap(catalog, noBridge), Math.max(30, timeoutSec), false, signal);
-					if (bootstrapResult.isError) return finish({ ok: false, body: textOf(bootstrapResult), reset: resetRequested, started, details: bootstrapResult.details });
+					if (bootstrapResult.isError) return await finish({ ok: false, body: textOf(bootstrapResult), reset: resetRequested, started, details: bootstrapResult.details });
 					bootstrapped = true; catalogKey = key;
 				}
 				const result = await runEval(ctx, code, timeoutSec, false, signal);
 				const images = (result.content ?? []).filter((part): part is ContentPart => part.type === "image");
-				return finish({ ok: result.isError !== true, body: textOf(result), reset: resetRequested, started, images, details: result.details });
+				return await finish({ ok: result.isError !== true, body: textOf(result), reset: resetRequested, started, images, source: code, signal, details: result.details });
 			} catch (error) {
-				return finish({ ok: false, body: `py: ${error instanceof Error ? error.message : String(error)}`, reset: resetRequested, started, details: { error: String(error) } });
+				return await finish({ ok: false, body: `py: ${error instanceof Error ? error.message : String(error)}`, reset: resetRequested, started, details: { error: String(error) } });
 			} finally {
 				if (pure && !noBridge) {
 					const still = pi.getActiveTools();
