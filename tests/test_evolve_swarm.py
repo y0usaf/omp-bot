@@ -593,6 +593,87 @@ printf '%s\\n' '{"type":"agent_end","messages":[]}'
             jd = os.path.join(jobs_root, bot, "helper-jobs")
             self.assertFalse(os.path.isdir(jd) and os.listdir(jd))
 
+    def test_swarm_deepseek_stencil_backup_and_work_guard(self):
+        self.write_text_omp()
+        cfg_dir = os.path.join(self.root, "home", ".omp", "agent")
+        os.makedirs(cfg_dir, exist_ok=True)
+        with open(os.path.join(cfg_dir, "config.yml"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "disabledProviders": ["ollama"],
+                "modelRoles": {"default": "agy/gemini-4-neon"},
+                "retry": {
+                    "fallbackChains": {
+                        "custom": ["stencil/deepseek/deepseek-v4.1-flash", "openai/gpt-6-luna"],
+                    }
+                },
+            }) + "\n")
+        primary = "vercel-ai-gateway/deepseek/deepseek-v4.1-flash-1214@parasail"
+        primary_base = "vercel-ai-gateway/deepseek/deepseek-v4.1-flash-1214"
+        backup = "stencil/deepseek/deepseek-v4.1-flash"
+        gw_fallbacks = [
+            "vercel-ai-gateway/deepseek/deepseek-v4.1-flash@fireworks",
+            "vercel-ai-gateway/deepseek/deepseek-v4.1-flash@baseten",
+        ]
+
+        self.h.post("Alpha", topic="t/personal-ds", body="task-personal", root=True)
+        res = self.run_sg("Bravo", self.common("t/personal-ds"))
+        self.assertIn("completed 1 task(s)", res.stdout, res.stderr)
+        bravo_jobs = os.path.join(self.root, "state", "bots", "Bravo", "helper-jobs")
+        job_dir = sorted(d for d in os.listdir(bravo_jobs) if d.startswith("swarm-"))[-1]
+        personal_cfg = json.loads(open(os.path.join(bravo_jobs, job_dir, "config.yml"), encoding="utf-8").read())
+        self.assertTrue(personal_cfg["retry"]["modelFallback"])
+        self.assertEqual(personal_cfg["retry"]["fallbackOn"], "any")
+        self.assertTrue(personal_cfg["retry"]["rateLimitWalksChain"])
+        self.assertEqual(personal_cfg["retry"]["fallbackChains"][primary], [backup, *gw_fallbacks])
+        self.assertEqual(personal_cfg["retry"]["fallbackChains"][primary_base], [backup, *gw_fallbacks])
+        self.assertNotIn("stencil", personal_cfg.get("disabledProviders", []))
+
+        self.h.post("Alpha", topic="t/work-ds", body="task-work", root=True)
+        res_work = self.run_sg(
+            "Bravo",
+            ["--topic", "t/work-ds", "--domain", "work", "--max-tasks", "1", "--read-only", "--cwd", self.work],
+            env={"OMP_BOT_HELPER_MODEL": backup},
+        )
+        self.assertIn("completed 1 task(s)", res_work.stdout, res_work.stderr)
+        work_args = open(self.task_log + ".args", encoding="utf-8").read().splitlines()
+        self.assertEqual(work_args[work_args.index("--model") + 1], primary)
+        work_job = sorted(d for d in os.listdir(bravo_jobs) if d.startswith("swarm-"))[-1]
+        work_cfg = json.loads(open(os.path.join(bravo_jobs, work_job, "config.yml"), encoding="utf-8").read())
+        self.assertEqual(work_cfg["retry"]["fallbackChains"][primary], gw_fallbacks)
+        self.assertEqual(work_cfg["retry"]["fallbackChains"][primary_base], gw_fallbacks)
+        self.assertEqual(work_cfg["retry"]["fallbackChains"]["custom"], ["openai/gpt-6-luna"])
+        self.assertIn("stencil", work_cfg["disabledProviders"])
+        self.assertIn("ollama", work_cfg["disabledProviders"])
+
+        denied_swarm = self.run_sg(
+            "Bravo",
+            ["--topic", "t/work-ds", "--domain", "work", "--max-tasks", "1", "--model", backup, "--read-only", "--cwd", self.work],
+        )
+        self.assertEqual(denied_swarm.returncode, 2)
+        self.assertIn("may not use stencil", denied_swarm.stderr)
+
+        for bot_name in ("CU-Bot", "cu-bot"):
+            denied_start = subprocess.run(
+                [NODE, HELPER, "--bot", bot_name, "start", "--read-only", "--cwd", self.work, "no-stencil", "hi"],
+                env={**self.env, "OMP_BOT_HELPER_MODEL": backup},
+                cwd=self.work, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(denied_start.returncode, 2, denied_start.stdout + denied_start.stderr)
+            self.assertIn("may not use stencil", denied_start.stderr)
+
+            ok_start = subprocess.run(
+                [NODE, HELPER, "--bot", bot_name, "start", "--read-only", "--cwd", self.work, "ok-ds", "hi"],
+                env={**self.env, "OMP_BOT_HELPER_MODEL": primary},
+                cwd=self.work, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(ok_start.returncode, 0, ok_start.stdout + ok_start.stderr)
+            cu_cfg_path = os.path.join(self.root, "state", "bots", bot_name, "helper-jobs", "ok-ds", "config.yml")
+            cu_cfg = json.loads(open(cu_cfg_path, encoding="utf-8").read())
+            self.assertNotIn(backup, cu_cfg["retry"]["fallbackChains"][primary])
+            self.assertNotIn(backup, cu_cfg["retry"]["fallbackChains"][primary_base])
+            self.assertNotIn(backup, cu_cfg["retry"]["fallbackChains"]["custom"])
+            self.assertIn("stencil", cu_cfg["disabledProviders"])
+
 
 if __name__ == "__main__":
     unittest.main()

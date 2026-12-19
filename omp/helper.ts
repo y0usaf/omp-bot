@@ -1064,6 +1064,92 @@ const topicAllowedForDomain = (domain: "personal" | "work", topic: string): bool
 	return !matches(["dispatch", "bot/Robert", "bot/Lloyd"]);
 };
 
+const DEEPSEEK_SWARM_PRIMARY = "vercel-ai-gateway/deepseek/deepseek-v4.1-flash-1214@parasail";
+const DEEPSEEK_SWARM_PRIMARY_BASE = "vercel-ai-gateway/deepseek/deepseek-v4.1-flash-1214";
+const DEEPSEEK_SWARM_BACKUP = "stencil/deepseek/deepseek-v4.1-flash";
+const DEEPSEEK_SWARM_GW_FALLBACKS = [
+	"vercel-ai-gateway/deepseek/deepseek-v4.1-flash@fireworks",
+	"vercel-ai-gateway/deepseek/deepseek-v4.1-flash@baseten",
+];
+
+const isWorkDomain = (botName: string, domain = ""): boolean => {
+	return domain.trim().toLowerCase() === "work" || botName.trim().toLowerCase() === "cu-bot";
+};
+
+const isStencilModel = (model: string): boolean => {
+	return model.trim().toLowerCase().startsWith("stencil/");
+};
+
+const deepSeekFallbackChain = (botName: string, domain = ""): string[] => {
+	return isWorkDomain(botName, domain)
+		? [...DEEPSEEK_SWARM_GW_FALLBACKS]
+		: [DEEPSEEK_SWARM_BACKUP, ...DEEPSEEK_SWARM_GW_FALLBACKS];
+};
+
+const readConfigDisabledProviders = (configPath: string): string[] => {
+	const raw = read(configPath);
+	if (!raw) return [];
+	try {
+		const parsed = JSON.parse(raw) as { disabledProviders?: unknown };
+		if (Array.isArray(parsed?.disabledProviders)) return parsed.disabledProviders.map(String);
+	} catch {}
+	const m = /"disabledProviders"\s*:\s*\[([^\]]*)\]/.exec(raw);
+	if (!m) return [];
+	return Array.from(m[1].matchAll(/"([^"]+)"/g), x => x[1]);
+};
+
+const helperOmpConfig = (botName: string, domain: string, readOnly: boolean): Record<string, unknown> => {
+	const work = isWorkDomain(botName, domain);
+	const chain = deepSeekFallbackChain(botName, domain);
+	const fallbackChains: Record<string, string[]> = {
+		[DEEPSEEK_SWARM_PRIMARY]: chain,
+		[DEEPSEEK_SWARM_PRIMARY_BASE]: chain,
+	};
+	const configPaths = [join(homedir(), ".omp", "agent", "config.yml")];
+	const extraCfg = (process.env.OMP_BOT_HELPER_CONFIG || "").trim();
+	if (extraCfg && existsSync(extraCfg)) configPaths.push(extraCfg);
+	if (work) {
+		for (const configPath of configPaths) {
+			const raw = read(configPath);
+			const fm = /"fallbackChains"\s*:\s*(\{[\s\S]*?\})\s*(?:,|\})/.exec(raw);
+			if (!fm) continue;
+			try {
+				const existing = JSON.parse(fm[1]) as Record<string, unknown>;
+				for (const [k, v] of Object.entries(existing)) {
+					if (Array.isArray(v) && v.some(x => typeof x === "string" && isStencilModel(x))) {
+						fallbackChains[k] = v.filter((x): x is string => typeof x === "string" && !isStencilModel(x));
+					}
+				}
+			} catch {}
+		}
+	}
+	const cfg: Record<string, unknown> = {
+		advisor: { enabled: false },
+		retry: {
+			modelFallback: true,
+			fallbackOn: "any",
+			rateLimitWalksChain: true,
+			fallbackChains,
+		},
+	};
+	if (work) {
+		const disabled = new Set<string>();
+		for (const configPath of configPaths) {
+			for (const p of readConfigDisabledProviders(configPath)) disabled.add(p);
+		}
+		disabled.add("stencil");
+		cfg.disabledProviders = Array.from(disabled);
+	}
+	if (readOnly) {
+		cfg.tools = { xdev: false };
+		cfg.mcp = { enableProjectConfig: false };
+		cfg.grep = { enabled: true };
+		cfg.glob = { enabled: true };
+		cfg.find = { enabled: "on" };
+	}
+	return cfg;
+};
+
 if (cmd === "start") {
 	const rawDepth = (process.env.OMP_HELPER_DEPTH || "0").trim();
 	const parentDepth = /^\d+$/.test(rawDepth) ? Number.parseInt(rawDepth, 10) : 0;
@@ -1078,6 +1164,7 @@ if (cmd === "start") {
 	let worktreeRef = "";
 	let swarm = "";
 	let swarmSize = 0;
+	let domainFlag = "";
 	let force = false;
 	let readOnly = false;
 	let checkCmd = "";
@@ -1104,6 +1191,7 @@ if (cmd === "start") {
 		"--ref",
 		"--swarm",
 		"--swarm-size",
+		"--domain",
 		"--check",
 		"--check-rounds",
 		"--check-timeout",
@@ -1150,6 +1238,7 @@ if (cmd === "start") {
 					if (!/^[A-Za-z0-9._-]+$/.test(val) || val.startsWith(".")) fail(`bad swarm id "${val}"`);
 					swarm = val;
 				} else if (flag === "--swarm-size") swarmSize = parseIntClamped(val, "--swarm-size", 1, 1000);
+				else if (flag === "--domain") domainFlag = val;
 				else if (flag === "--check") checkCmd = val;
 				else if (flag === "--check-rounds") checkRoundsExplicit = parseIntClamped(val, "--check-rounds", 0, 5);
 				else if (flag === "--gate") {
@@ -1187,6 +1276,10 @@ if (cmd === "start") {
 	}
 
 	if (!name) fail(usage);
+	const jobDomain = (domainFlag || process.env.OMP_BOT_HELPER_DOMAIN || "").trim().toLowerCase();
+	if (jobDomain && jobDomain !== "personal" && jobDomain !== "work") fail("--domain must be personal or work");
+	const requestedModel = (process.env.OMP_BOT_HELPER_MODEL || "").trim();
+	if (isWorkDomain(bot, jobDomain) && isStencilModel(requestedModel)) fail(`domain work / CU-Bot may not use stencil model "${requestedModel}"`);
 	if (timeoutExplicit !== undefined) maxTime = timeoutExplicit;
 	else if (timeoutClass === "mechanical") maxTime = 300;
 	else if (timeoutClass === "deep") maxTime = 1500;
@@ -1315,16 +1408,7 @@ if (cmd === "start") {
 	writeFileSync(join(h, "task"), task);
 	writeFileSync(join(h, "cwd"), cwd);
 
-	const cfg: Record<string, unknown> = {
-		advisor: { enabled: false },
-	};
-	if (readOnly) {
-		cfg.tools = { xdev: false };
-		cfg.mcp = { enableProjectConfig: false };
-		cfg.grep = { enabled: true };
-		cfg.glob = { enabled: true };
-		cfg.find = { enabled: "on" };
-	}
+	const cfg = helperOmpConfig(bot, jobDomain, readOnly);
 	writeFileSync(join(h, "config.yml"), JSON.stringify(cfg));
 
 	const jobSpec: JobSpec = {
@@ -1375,7 +1459,7 @@ if (cmd === "start") {
 	};
 	writeStatus(h, initialStatus);
 
-	const envToPass: Record<string, string | undefined> = { ...process.env, OMP_BOT_STATE: STATE };
+	const envToPass: Record<string, string | undefined> = { ...process.env, OMP_BOT_STATE: STATE, ...(jobDomain ? { OMP_BOT_HELPER_DOMAIN: jobDomain } : {}) };
 	let launchedPid = await spawnViaDaemon(daemonSockPath(), { bot, name, run_id: runId, cwd, env: envToPass });
 	if (launchedPid <= 0) {
 		launchedPid = spawnRunnerLocal(bot, name, runId, cwd, envToPass);
@@ -1422,6 +1506,7 @@ if (cmd === "start") {
 			: 0;
 	const spinLimitForJob = () => (typeof job.spin_limit === "number" ? job.spin_limit : defaultSpinLimit);
 	const helperModel = (process.env.OMP_BOT_HELPER_MODEL || "").trim();
+	const helperDomain = (process.env.OMP_BOT_HELPER_DOMAIN || "").trim().toLowerCase();
 	const replMode = process.env.OMP_HELPER_REPL_MODE !== "0" && !helperModel.startsWith("agy/") && !job.read_only;
 	const jobOmpEnv = () => {
 		const env = childCleanEnv();
@@ -2043,6 +2128,10 @@ if (cmd === "start") {
 			finalize("timeout", "124", { summary: `Exceeded --max-time ${job.max_time}s` });
 			process.exit(0);
 		}
+		if (isWorkDomain(bot, helperDomain) && isStencilModel(helperModel)) {
+			finalize("failed", "2", { summary: `domain work / CU-Bot may not use stencil model "${helperModel}"` });
+			process.exit(0);
+		}
 
 		const initRes = await runOmpPass(job.task, "initial");
 		if (stopping) {
@@ -2322,10 +2411,14 @@ if (cmd === "start") {
 	else if (jobClass === "mechanical") budgetSec = 300;
 	else if (jobClass === "deep") budgetSec = 1500;
 	const jobWaitSec = budgetSec + 120;
-	const peerEnv: Record<string, string | undefined> = { ...process.env, OMP_BOT_STATE: STATE };
+	const peerEnv: Record<string, string | undefined> = { ...process.env, OMP_BOT_STATE: STATE, OMP_BOT_HELPER_DOMAIN: domain };
 	const inherited = (process.env.OMP_BOT_HELPER_MODEL || "").trim() || /modelRoles"?\s*:\s*\{?[^}]*?\bdefault"?\s*:\s*"?([^",}\s]+)/.exec(read(join(homedir(), ".omp", "agent", "config.yml")))?.[1] || "";
-	if (model) peerEnv.OMP_BOT_HELPER_MODEL = model;
-	else if (inherited.startsWith("agy/")) peerEnv.OMP_BOT_HELPER_MODEL = "vercel-ai-gateway/deepseek/deepseek-v4.1-flash-1214@parasail";
+	if (model) {
+		if (isWorkDomain(bot, domain) && isStencilModel(model)) fail(`domain work / CU-Bot may not use stencil model "${model}"`);
+		peerEnv.OMP_BOT_HELPER_MODEL = model;
+	} else if (inherited.startsWith("agy/") || (isWorkDomain(bot, domain) && isStencilModel(inherited))) {
+		peerEnv.OMP_BOT_HELPER_MODEL = DEEPSEEK_SWARM_PRIMARY;
+	}
 	const maxRetries = 2;
 	const holder = makeUlid();
 	let completed = 0;
