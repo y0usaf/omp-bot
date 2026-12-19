@@ -14,15 +14,44 @@ run=${XDG_RUNTIME_DIR:-/tmp}/omp-bot
 dir=$state/bots/$name
 mkdir -p "$dir" "$run"
 chmod 700 "$run"
-marker=$run/$name.sock.served
-printf '%s\n' "$$" >"$marker"
-trap 'rm -f "$marker"' EXIT HUP INT TERM
+sock=$run/$name.sock
+marker=$sock.served
+serve_lock=$run/$name.serve.lock
+sock_live() {
+	[ -r /proc/net/unix ] || return 0
+	real=$(cd -P "$(dirname "$1")" 2>/dev/null && printf '%s/%s\n' "$(pwd)" "$(basename "$1")") || real=$1
+	awk -v p="$real" 'NR > 1 && $4 == "00010000" && $5 == "0001" && $6 == "01" { s = $0; sub(/^[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+/, "", s); if (s == p) { found = 1; exit 0 } } END { exit !found }' /proc/net/unix
+}
+exec 8>"$serve_lock"
+if ! flock -n 8; then
+	echo "omp-bot-serve: $name is already served" >&2
+	exit 75
+fi
+if sock_live "$sock"; then
+	echo "omp-bot-serve: $name already has a live socket at $sock" >&2
+	exit 75
+fi
+tmp_marker=
+cleanup_marker() {
+	[ -z "$tmp_marker" ] || rm -f "$tmp_marker"
+	[ "$(cat "$marker" 2>/dev/null || true)" != "$$" ] || rm -f "$marker"
+}
+trap cleanup_marker EXIT HUP INT TERM
+tmp_marker=$(mktemp "$marker.XXXXXX")
+printf '%s\n' "$$" >"$tmp_marker"
+mv -f "$tmp_marker" "$marker"
+tmp_marker=
+: >"$dir/served"
 said=
 until flock -n "$dir/lock" true 2>/dev/null; do
 	[ -n "$said" ] || { echo "omp-bot-serve: $name is open in a terminal; serving it once that ends"; said=1; }
 	sleep 1
 done
-rm -f "$run/$name.sock"
-echo "omp-bot-serve: serving $name on $run/$name.sock"
+if sock_live "$sock"; then
+	echo "omp-bot-serve: $name already has a live socket at $sock" >&2
+	exit 75
+fi
+rm -f "$sock"
+echo "omp-bot-serve: serving $name on $sock"
 export OMP_BOT_SERVED=1 TERM="${TERM:-xterm-256color}"
-exec dtach -N "$run/$name.sock" -E -z sh -c 'marker=$1; shift; rc=0; "$@" || rc=$?; rm -f "$marker"; exit $rc' _ "$marker" "$launch" "$name"
+exec dtach -N "$sock" -E -z sh -c 'marker=$1; mypid=$2; shift 2; exec 8>&-; rc=0; "$@" || rc=$?; [ "$(cat "$marker" 2>/dev/null || true)" != "$mypid" ] || rm -f "$marker"; exit $rc' _ "$marker" "$$" "$launch" "$name"
