@@ -13,11 +13,23 @@ const BRIDGE_SKIP = new Set(["read","write","edit","ast_grep","ast_edit","bash",
 type ContentPart = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
 type EvalResult = { content?: ContentPart[]; details?: Record<string, unknown>; isError?: boolean };
 type CallTool = (name: string, params: Record<string, unknown>, options?: { signal?: AbortSignal }) => Promise<EvalResult>;
-const normalizeLang = (value: unknown): "py" | "js" | "luin-shell" | undefined => {
+const normalizeLang = (value: unknown): "py" | "js" | "leash" | "luin-shell" | undefined => {
 	const text = String(value ?? "").trim().toLowerCase();
-	return text === "py" || text === "python" ? "py" : text === "js" || text === "node" || text === "javascript" ? "js" : text === "luin-shell" || text === "luin" || text === "luinshell" ? "luin-shell" : undefined;
+	return text === "py" || text === "python" ? "py" : text === "js" || text === "node" || text === "javascript" ? "js" : text === "leash" || text === "lean-repl" || text === "leanrepl" ? "leash" : text === "luin-shell" || text === "luin" || text === "luinshell" ? "luin-shell" : undefined;
 };
 const LANGUAGE = normalizeLang(process.env.OMP_REPL_MODE_LANG) ?? "py";
+const luinBin = (): string => {
+	const configured = process.env.OMP_REPL_SHELL_BIN || process.env.OMP_REPL_LUIN_SHELL_BIN;
+	if (configured && configured.trim()) return configured.trim();
+	for (const candidate of ["/run/luin/booted/bin/leash", "/bin/leash", "/run/luin/booted/bin/lean-repl", "/bin/lean-repl", "/run/luin/booted/bin/luin-shell"]) {
+		if (existsSync(candidate)) return candidate;
+	}
+	return "luin-shell";
+};
+const shellBackend = (): string => {
+	const bin = luinBin();
+	return bin === "leash" || bin.endsWith("/leash") ? "leash" : bin === "lean-repl" || bin.endsWith("/lean-repl") ? "lean-repl" : "luin-shell";
+};
 const clampTimeout = (value: unknown): number => { const n = typeof value === "number" ? value : Number(value); return Number.isFinite(n) ? Math.min(3600, Math.max(0.05, n)) : 120; };
 function spill(bytes: Buffer): string {
 	const dir = join(process.env.XDG_RUNTIME_DIR || `/run/user/${process.getuid?.() ?? 0}`, "omp-repl-mode");
@@ -237,7 +249,7 @@ function shellOnlyForCheck(code: string): { code: string; error?: string } {
 		}
 		out.push(line);
 	}
-	if (luinDepth > 0) return { code: out.join("\n"), error: "luin-shell: syntax error: unexpected end of input" };
+	if (luinDepth > 0) return { code: out.join("\n"), error: `${shellBackend()}: syntax error: unexpected end of input` };
 	return { code: out.join("\n") };
 }
 type ShellFrame = { kind: "shell" | "cmd" | "brace" | "double" | "single" | "backtick" | "ansic"; paren: number };
@@ -260,8 +272,8 @@ function shellBalanceError(code: string): string | undefined {
 			continue;
 		}
 		if (ch === "\\") {
-			if (i + 1 >= code.length) return frame.kind === "double" ? "luin-shell: syntax error: unterminated double quote" : frame.kind === "backtick" ? "luin-shell: syntax error: unterminated backquote" : "luin-shell: syntax error: unexpected end of input";
-			if (code[i + 1] === "\n" && i + 2 >= code.length) return "luin-shell: syntax error: unexpected end of input";
+			if (i + 1 >= code.length) return frame.kind === "double" ? `${shellBackend()}: syntax error: unterminated double quote` : frame.kind === "backtick" ? `${shellBackend()}: syntax error: unterminated backquote` : `${shellBackend()}: syntax error: unexpected end of input`;
+			if (code[i + 1] === "\n" && i + 2 >= code.length) return `${shellBackend()}: syntax error: unexpected end of input`;
 			i += 2;
 			wordStart = false;
 			continue;
@@ -304,13 +316,13 @@ function shellBalanceError(code: string): string | undefined {
 	}
 	for (let n = stack.length - 1; n >= 0; n--) {
 		const frame = stack[n];
-		if (frame.kind === "single" || frame.kind === "ansic") return "luin-shell: syntax error: unterminated single quote";
-		if (frame.kind === "double") return "luin-shell: syntax error: unterminated double quote";
-		if (frame.kind === "backtick") return "luin-shell: syntax error: unterminated backquote";
-		if (frame.kind === "cmd") return "luin-shell: syntax error: unterminated command substitution";
+		if (frame.kind === "single" || frame.kind === "ansic") return `${shellBackend()}: syntax error: unterminated single quote`;
+		if (frame.kind === "double") return `${shellBackend()}: syntax error: unterminated double quote`;
+		if (frame.kind === "backtick") return `${shellBackend()}: syntax error: unterminated backquote`;
+		if (frame.kind === "cmd") return `${shellBackend()}: syntax error: unterminated command substitution`;
 	}
-	if (stack.some((frame) => frame.kind === "brace")) return "luin-shell: syntax error: unterminated parameter expansion";
-	if (stack[stack.length - 1].paren > 0) return "luin-shell: syntax error: unexpected end of input";
+	if (stack.some((frame) => frame.kind === "brace")) return `${shellBackend()}: syntax error: unterminated parameter expansion`;
+	if (stack[stack.length - 1].paren > 0) return `${shellBackend()}: syntax error: unexpected end of input`;
 	return undefined;
 }
 function luinSyntaxError(code: string): string | undefined {
@@ -320,17 +332,19 @@ function luinSyntaxError(code: string): string | undefined {
 		const balance = shellBalanceError(stripped.code);
 		if (balance) return balance;
 	}
-	if (!stripped.code.trim() || !existsSync("/bin/sh")) return undefined;
-	const result = spawnSync("/bin/sh", ["-n", "-c", stripped.code], { encoding: "utf8", timeout: 1500 });
+	const bashCheck = shellBackend() === "leash" || existsSync("/run/luin/booted/bin/bash");
+	const sh = (bashCheck ? ["/run/luin/booted/bin/bash", "/bin/bash", "/bin/sh"] : ["/bin/sh"]).find((candidate) => existsSync(candidate));
+	if (!stripped.code.trim() || !sh) return undefined;
+	const result = spawnSync(sh, ["-n", "-c", stripped.code], { encoding: "utf8", timeout: 1500 });
 	if (result.error) return undefined;
 	const stderr = String(result.stderr || "").trim();
-	if (/here-document.*end-of-file/i.test(stderr)) return "luin-shell: syntax error: unterminated here-document";
+	if (/here-document.*end-of-file/i.test(stderr)) return `${shellBackend()}: syntax error: unterminated here-document`;
 	if (result.status === 0) return undefined;
 	const lines = stderr.split("\n").map((line) => line.trim()).filter(Boolean);
 	const first = lines.length ? lines[lines.length - 1] : "";
-	if (/unexpected end of file/i.test(first)) return "luin-shell: syntax error: unexpected end of input";
+	if (/unexpected end of file/i.test(first)) return `${shellBackend()}: syntax error: unexpected end of input`;
 	const cleaned = first.replace(/^.*?: -c: line \d+: /, "").replace(/^.*?: line \d+: /, "");
-	return cleaned ? `luin-shell: syntax error: ${cleaned}` : "luin-shell: syntax error: unexpected end of input";
+	return cleaned ? `${shellBackend()}: syntax error: ${cleaned}` : `${shellBackend()}: syntax error: unexpected end of input`;
 }
 async function installCallTool(): Promise<void> {
 	const api = (await import("@oh-my-pi/pi-coding-agent")) as any;
@@ -353,7 +367,7 @@ export default async function codemode(pi: any): Promise<void> {
 	let bootstrapped = false;
 	let catalogKey = "";
 	const language = normalizeLang(process.env.OMP_REPL_MODE_LANG) ?? LANGUAGE;
-	const luinLang = language === "luin-shell";
+	const luinLang = language === "luin-shell" || language === "leash";
 	const toolName = luinLang ? "eval" : "py";
 	const noBridge = process.env.OMP_REPL_MODE_NO_BRIDGE === "1";
 	const pure = process.env.OMP_REPL_MODE_PURE !== "0";
@@ -363,18 +377,6 @@ export default async function codemode(pi: any): Promise<void> {
 	let luinQueue: Promise<unknown> = Promise.resolve();
 	let luinBootstrapped = false;
 	const luinImageSentinel = `__OMP_LUIN_IMAGE_${process.pid}_${Date.now().toString(36)}_${Math.random().toString(16).slice(2, 10)}__`;
-	const luinBin = (): string => {
-		const configured = process.env.OMP_REPL_SHELL_BIN || process.env.OMP_REPL_LUIN_SHELL_BIN;
-		if (configured && configured.trim()) return configured.trim();
-		for (const candidate of ["/run/luin/booted/bin/lean-repl", "/bin/lean-repl", "/run/luin/booted/bin/luin-shell"]) {
-			if (existsSync(candidate)) return candidate;
-		}
-		return "luin-shell";
-	};
-	const shellBackend = (): string => {
-		const bin = luinBin();
-		return bin === "lean-repl" || bin.endsWith("/lean-repl") ? "lean-repl" : "luin-shell";
-	};
 	const stopLuin = (): void => {
 		const proc = luinChild;
 		luinChild = null;
@@ -439,7 +441,7 @@ export default async function codemode(pi: any): Promise<void> {
 		const call = luinCall;
 		if (!call || call.proc !== proc || call.done) return;
 		const info = buildLuinBody(call);
-		resolveLuinCall(call, { body: info.body, exitCode: null, timedOut: false, died: true, error: `luin-shell: ${error.message}` });
+		resolveLuinCall(call, { body: info.body, exitCode: null, timedOut: false, died: true, error: `${shellBackend()}: ${error.message}` });
 	};
 	const handleLuinExit = (proc: any, code: number | null, signal: string | null): void => {
 		if (luinChild === proc) { luinChild = null; luinBootstrapped = false; }
@@ -450,7 +452,7 @@ export default async function codemode(pi: any): Promise<void> {
 			resolveLuinCall(call, { body: info.body, exitCode: info.status, timedOut: false, died: false });
 			return;
 		}
-		const reason = signal ? `luin-shell exited (${signal})` : code !== null ? `luin-shell exited (code ${code})` : "luin-shell exited";
+		const reason = signal ? `${shellBackend()} exited (${signal})` : code !== null ? `${shellBackend()} exited (code ${code})` : `${shellBackend()} exited`;
 		resolveLuinCall(call, { body: info.body, exitCode: code, timedOut: false, died: true, error: reason });
 	};
 	const ensureLuin = (): any => {
@@ -471,7 +473,7 @@ export default async function codemode(pi: any): Promise<void> {
 	const runLuinOnce = (code: string, timeoutSec: number, signal?: AbortSignal): Promise<any> => new Promise((resolve) => {
 		let proc: any;
 		try { proc = ensureLuin(); } catch (error) {
-			resolve({ body: "", exitCode: null, timedOut: false, died: true, error: `luin-shell: ${error instanceof Error ? error.message : String(error)}` });
+			resolve({ body: "", exitCode: null, timedOut: false, died: true, error: `${shellBackend()}: ${error instanceof Error ? error.message : String(error)}` });
 			return;
 		}
 		const marker = `__OMP_LUIN_${process.pid}_${++luinSerial}_${Math.random().toString(16).slice(2, 10)}__`;
@@ -498,7 +500,7 @@ export default async function codemode(pi: any): Promise<void> {
 		const payload = `${code.endsWith("\n") ? code : `${code}\n`}printf '%s:%s\\n' '${marker}' "$?"\n`;
 		try { proc.stdin.write(payload); } catch (error) {
 			const info = buildLuinBody(call);
-			resolveLuinCall(call, { body: info.body, exitCode: null, timedOut: false, died: true, error: `luin-shell: ${error instanceof Error ? error.message : String(error)}` });
+			resolveLuinCall(call, { body: info.body, exitCode: null, timedOut: false, died: true, error: `${shellBackend()}: ${error instanceof Error ? error.message : String(error)}` });
 			stopLuin();
 		}
 	});
@@ -523,7 +525,7 @@ export default async function codemode(pi: any): Promise<void> {
 		(result.content ?? []).filter((part): part is { type: "text"; text: string } => part.type === "text").map((part) => part.text).join("\n");
 	const finish = async (options: { ok: boolean; body: string; reset: boolean; started: number; images?: ContentPart[]; details?: Record<string, unknown>; exitCode?: number; source?: string; signal?: AbortSignal }) => {
 		const clippedBody = await clipped(options.body.replace(/\n$/, ""), options.source, options.signal);
-		const receipt: Record<string, unknown> = { ok: options.ok, exit_code: options.exitCode !== undefined ? options.exitCode : options.ok ? 0 : 1, duration_ms: Math.max(0, Math.round(performance.now() - options.started)), language, reset: options.reset };
+		const receipt: Record<string, unknown> = { ok: options.ok, exit_code: options.exitCode !== undefined ? options.exitCode : options.ok ? 0 : 1, duration_ms: Math.max(0, Math.round(performance.now() - options.started)), language: luinLang ? shellBackend() : language, reset: options.reset };
 		if (options.reset) receipt.reset_reason = "requested";
 		if (clippedBody.spillPath) {
 			receipt.spill_path = clippedBody.spillPath;
@@ -542,7 +544,7 @@ export default async function codemode(pi: any): Promise<void> {
 	const bridgeDoc = noBridge ? "" : " Bridge live tools with await tools.<name>(args) / await mcp.<name>(args), searchTools(query?), describeTool(name).";
 	pi.registerTool({
 		name: toolName, label: luinLang ? "Luin Shell REPL" : "Python REPL",
-		description: luinLang ? "Persistent POSIX shell REPL (lean-repl --repl, luin-shell compatible); cwd, environment variables, and shell functions persist across calls. Use standard Unix tools, lean-grep/luin-grep, or python3. Run `image <path>` to attach and inspect a local image (PNG/JPEG/WebP/GIF). Send one snippet per tool call (single tool call per step). Pass reset:true to restart the shell." : `Persistent ${language === "py" ? "Python" : "JavaScript"} REPL via omp eval; top-level await and declarations persist. Use stdlib for files/shell (${language === "py" ? "pathlib, os, subprocess, re, json" : "node:fs, node:child_process"}).${bridgeDoc} image(path) attaches an image. Pass reset:true to restart the kernel.`,
+		description: luinLang ? "Persistent leash shell REPL (leash --repl, lean-repl/luin-shell compatible); cwd, environment variables, and shell functions persist across calls. Use standard Unix tools, lean-grep/luin-grep, or python3. Run `image <path>` to attach and inspect a local image (PNG/JPEG/WebP/GIF). Send one snippet per tool call (single tool call per step). Pass reset:true to restart the shell." : `Persistent ${language === "py" ? "Python" : "JavaScript"} REPL via omp eval; top-level await and declarations persist. Use stdlib for files/shell (${language === "py" ? "pathlib, os, subprocess, re, json" : "node:fs, node:child_process"}).${bridgeDoc} image(path) attaches an image. Pass reset:true to restart the kernel.`,
 		parameters: pi.typebox.Type.Object({
 			code: pi.typebox.Type.String({ description: luinLang ? "Shell and/or Luin S-expression source to execute." : "Source code to execute." }),
 			timeout_sec: pi.typebox.Type.Optional(pi.typebox.Type.Number({ description: "Timeout seconds." })),
@@ -564,7 +566,7 @@ export default async function codemode(pi: any): Promise<void> {
 						if (!luinBootstrapped) {
 							const boot = await runLuinOnce(luinImageBootstrap(luinImageSentinel), Math.max(30, timeoutSec), signal);
 							if (boot.timedOut || boot.error || boot.died || boot.exitCode !== 0) {
-								return { ...boot, error: boot.error || `luin-shell: image bootstrap failed (exit ${boot.exitCode ?? "?"})${boot.body ? `: ${boot.body}` : ""}` };
+								return { ...boot, error: boot.error || `${shellBackend()}: image bootstrap failed (exit ${boot.exitCode ?? "?"})${boot.body ? `: ${boot.body}` : ""}` };
 							}
 							luinBootstrapped = true;
 						}
@@ -581,7 +583,7 @@ export default async function codemode(pi: any): Promise<void> {
 						body = extracted.body;
 						if (extracted.images.length) images = extracted.images;
 					}
-					if (run.timedOut) body = body ? `${body}\nluin-shell: timed out after ${timeoutSec}s` : `luin-shell: timed out after ${timeoutSec}s`;
+					if (run.timedOut) body = body ? `${body}\n${shellBackend()}: timed out after ${timeoutSec}s` : `${shellBackend()}: timed out after ${timeoutSec}s`;
 					else if (run.error) body = body ? `${body}\n${run.error}` : run.error;
 					const ok = !run.timedOut && !run.error && run.exitCode === 0;
 					const exitCode = run.timedOut ? 124 : typeof run.exitCode === "number" ? run.exitCode : 1;
