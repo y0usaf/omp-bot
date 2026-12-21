@@ -356,6 +356,39 @@ const scenarios = {
 		await settle();
 		return { heldAfterErr, sentBeforeBackoff, sentAfterBackoff, heldAfterOk: existsSync(held) };
 	},
+	async wakeResumedTurn() {
+		const { default: wake } = await import(join(ROOT, "omp/wake.ts"));
+		const botDir = join(process.env.OMP_BOT_STATE, "bots", process.env.OMP_BOT_NAME);
+		const held = join(botDir, "wake.json");
+		mkdirSync(join(botDir, "wake"), { recursive: true });
+		const queued = now - 60000;
+		const note = { type: "message", message: { role: "user", timestamp: queued + 1000, content: [{ type: "text", text: "helper done" }] } };
+		const other = { type: "message", message: { role: "user", timestamp: queued + 2000, content: "something else" } };
+		const reply = (stopReason, content = []) => ({ type: "message", message: { role: "assistant", stopReason, content } });
+		const self = { type: "custom_message", customType: "self-note", details: { id: `${queued}-abcd` } };
+		const run = async (branch, user = true) => {
+			writeFileSync(held, JSON.stringify({ id: `${queued}-abcd`, text: "helper done", hop: 1, user }));
+			const bot = api();
+			const ctx = context("main", { sessionManager: { getBranch: () => branch } });
+			wake(bot);
+			await bot.handlers.session_start({}, ctx);
+			ctx.timers[0]();
+			ctx.timers[1]();
+			await settle();
+			return { sent: bot.user.length + bot.sent.length, held: existsSync(held) };
+		};
+		const old = { type: "message", message: { ...note.message, timestamp: queued - 5000 } };
+		return {
+			resumed: await run([note, reply("aborted"), reply("toolUse"), reply("stop")]),
+			steered: await run([note, reply("toolUse"), other, reply("stop")]),
+			selfNote: await run([self, reply("aborted"), reply("stop")], false),
+			unfinished: await run([note, reply("aborted")]),
+			midTurn: await run([note, reply("stop", [{ type: "toolCall" }])]),
+			failedThenOther: await run([note, reply("error"), other, reply("stop")]),
+			olderSameText: await run([old, reply("stop")]),
+			neverSent: await run([]),
+		};
+	},
 	async wakeDelivery() {
 		const { default: wake } = await import(join(ROOT, "omp/wake.ts"));
 		const dir = join(process.env.OMP_BOT_STATE, "bots", process.env.OMP_BOT_NAME, "wake");

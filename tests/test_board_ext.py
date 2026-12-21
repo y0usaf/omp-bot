@@ -264,6 +264,13 @@ class BoardExtensionTests(unittest.TestCase):
         self.assertEqual(out["sentAfterBackoff"], 2)
         self.assertFalse(out["heldAfterOk"])
 
+    def test_note_finished_by_a_resumed_turn_is_not_sent_again(self):
+        out = self.run_scenario("wakeResumedTurn")
+        for name in ("resumed", "steered", "selfNote"):
+            self.assertEqual(out[name], {"sent": 0, "held": False}, name)
+        for name in ("unfinished", "midTurn", "failedThenOther", "olderSameText", "neverSent"):
+            self.assertEqual(out[name], {"sent": 1, "held": True}, name)
+
     def test_scheduled_wake_goes_as_user_message(self):
         env = self.h.env()
         env.update(

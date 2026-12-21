@@ -51,6 +51,34 @@ function ownPrompt(dir: string) {
 	}
 }
 
+function finished(branch, entry): boolean {
+	const queued = Number.parseInt(String(entry.id ?? ""), 10) || 0;
+	let seen = false;
+	let failed = false;
+	for (const item of branch ?? []) {
+		if (item?.type === "custom_message" && item.customType === "self-note") {
+			if (entry.id && item.details?.id === entry.id) {
+				seen = true;
+				failed = false;
+			}
+			continue;
+		}
+		const message = item?.type === "message" ? item.message : undefined;
+		const blocks = Array.isArray(message?.content) ? message.content : [];
+		if (message?.role === "user") {
+			const text = typeof message.content === "string" ? message.content : blocks.map(block => block?.text ?? "").join("");
+			if (entry.user && queued && (message.timestamp ?? 0) >= queued && text.trim() === entry.text.trim()) {
+				seen = true;
+				failed = false;
+			} else if (failed) seen = false;
+		} else if (message?.role === "assistant") {
+			failed = ["error", "aborted", "length"].includes(message.stopReason);
+			if (seen && message.stopReason === "stop" && !blocks.some(block => block?.type === "toolCall")) return true;
+		}
+	}
+	return false;
+}
+
 export default function wake(pi) {
 	const name = process.env.OMP_BOT_NAME;
 	if (!name) return;
@@ -195,6 +223,10 @@ export default function wake(pi) {
 			if (Date.now() < retryAt) return;
 			const entry = next();
 			if (!entry) return;
+			if (finished(ctx.sessionManager?.getBranch?.(), entry)) {
+				rmSync(held, { force: true });
+				return;
+			}
 			current = entry;
 			ended = false;
 			if (entry.user) {
