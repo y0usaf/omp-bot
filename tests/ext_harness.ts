@@ -9,7 +9,8 @@ plugin({
 });
 
 const ROOT = join(import.meta.dir, "..");
-let now = Date.now();
+const realNow = Date.now.bind(Date);
+let now = realNow();
 Date.now = () => now;
 
 function api() {
@@ -534,6 +535,67 @@ const scenarios = {
 		const failedEntry = { type: "message", message: { role: "assistant", stopReason: "error", errorId: 0x21000, errorMessage: "429" } };
 		const { main, mainCtx } = await delivered([safeguardEntry, failedEntry, safeguardEntry, failedEntry]);
 		return { main: main.sent.length, status: mainCtx.status ?? null };
+	},
+	async board_read_default_max_bytes() {
+		const { main, mainCtx } = await delivered();
+		const defRes = await main.tools.board_read.execute("r1", { topic: "t/cap" }, undefined, undefined, mainCtx);
+		const bigRes = await main.tools.board_read.execute("r2", { topic: "t/cap", max_bytes: 32768 }, undefined, undefined, mainCtx);
+		const defText = defRes.content[0]?.text ?? "";
+		const bigText = bigRes.content[0]?.text ?? "";
+		return {
+			defaultTruncated: Boolean(defRes.details?.truncated),
+			defaultPosts: Array.isArray(defRes.details?.posts) ? defRes.details.posts.length : 0,
+			defaultBytes: Buffer.byteLength(defText, "utf8"),
+			bigTruncated: Boolean(bigRes.details?.truncated),
+			bigPosts: Array.isArray(bigRes.details?.posts) ? bigRes.details.posts.length : 0,
+			bigBytes: Buffer.byteLength(bigText, "utf8"),
+		};
+	},
+	async board_claim_auto_renew() {
+		Date.now = realNow;
+		const { main, mainCtx } = await delivered();
+		const readClaim = async (unit: string) => {
+			const r = await main.tools.board_read.execute("rc", { topic: "t/ext", claims: true }, undefined, undefined, mainCtx);
+			const rows = Array.isArray(r.details?.claims) ? r.details.claims : [];
+			return rows.find((row: any) => row.unit === unit) ?? null;
+		};
+		main.handlers.agent_start({}, mainCtx);
+		const c1 = await main.tools.board_claim.execute("c1", { unit: "t/ext:auto1", ttl_ms: 1000 }, undefined, undefined, mainCtx);
+		const c1Start = Number(c1.details?.lease_until) || 0;
+		await Bun.sleep(750);
+		const c1Mid = await readClaim("t/ext:auto1");
+		const c1RenewedUntil = Number(c1Mid?.lease_until) || 0;
+		await main.tools.board_release.execute("rel1", { unit: "t/ext:auto1", done: true }, undefined, undefined, mainCtx);
+		await Bun.sleep(700);
+		const c1AfterRelease = await readClaim("t/ext:auto1");
+
+		const c2 = await main.tools.board_claim.execute("c2", { unit: "t/ext:auto2", ttl_ms: 1000 }, undefined, undefined, mainCtx);
+		const c2Start = Number(c2.details?.lease_until) || 0;
+		await Bun.sleep(750);
+		const c2Mid = await readClaim("t/ext:auto2");
+		const c2RenewedUntil = Number(c2Mid?.lease_until) || 0;
+		await main.handlers.agent_end(ended("stop"), mainCtx);
+		const c2AtIdle = await readClaim("t/ext:auto2");
+		const c2IdleUntil = Number(c2AtIdle?.lease_until) || 0;
+		await Bun.sleep(900);
+		const c2AfterIdle = await readClaim("t/ext:auto2");
+		const c2PostIdleUntil = Number(c2AfterIdle?.lease_until) || 0;
+
+		main.handlers.agent_start({}, mainCtx);
+		const c3 = await main.tools.board_claim.execute("c3", { unit: "t/ext:auto3", ttl_ms: 1000 }, undefined, undefined, mainCtx);
+		const c3Start = Number(c3.details?.lease_until) || 0;
+		main.handlers.session_shutdown({}, mainCtx);
+		await Bun.sleep(800);
+		const c3AfterShutdown = await readClaim("t/ext:auto3");
+		const c3ShutdownUntil = Number(c3AfterShutdown?.lease_until) || 0;
+
+		return {
+			c1Renewed: c1RenewedUntil > c1Start,
+			c1DoneAfterRelease: Boolean(c1AfterRelease?.done),
+			c2Renewed: c2RenewedUntil > c2Start,
+			c2StoppedOnIdle: c2PostIdleUntil <= c2IdleUntil,
+			c3StoppedOnShutdown: c3ShutdownUntil <= c3Start,
+		};
 	},
 };
 

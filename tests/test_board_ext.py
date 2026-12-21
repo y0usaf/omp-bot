@@ -278,6 +278,25 @@ class BoardExtensionTests(unittest.TestCase):
         self.assertEqual(res["self"], 1)
         self.assertEqual(res["users"], 1)
 
+    def test_board_read_default_max_bytes_is_8192_and_override_preserved(self):
+        for i in range(6):
+            self.h.post("Alpha", topic="t/cap", body=f"post-{i}-" + ("a" * 3000))
+        res = self.run_scenario("board_read_default_max_bytes")
+        self.assertTrue(res["defaultTruncated"])
+        self.assertLessEqual(res["defaultPosts"], 3)
+        self.assertLess(res["defaultBytes"], 9216)
+        self.assertFalse(res["bigTruncated"])
+        self.assertEqual(res["bigPosts"], 6)
+        self.assertGreater(res["bigBytes"], 15000)
+
+    def test_board_claim_auto_renews_while_active_and_stops_on_release_idle_shutdown(self):
+        res = self.run_scenario("board_claim_auto_renew")
+        self.assertTrue(res["c1Renewed"], res)
+        self.assertTrue(res["c1DoneAfterRelease"], res)
+        self.assertTrue(res["c2Renewed"], res)
+        self.assertTrue(res["c2StoppedOnIdle"], res)
+        self.assertTrue(res["c3StoppedOnShutdown"], res)
+
 
 class RelaunchTests(unittest.TestCase):
     def test_relaunch_execs_configured_launcher(self):

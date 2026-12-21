@@ -274,7 +274,7 @@ class LiveCodemodeTests(unittest.TestCase):
         self.assertGreater(os.path.getsize(spill_path), 16384)
         self.assertGreater(receipt.get("total_bytes", 0), 16384)
         self.assertIn("...[omitted", result["content"][0]["text"])
-        self.assertLess(len(result["content"][0]["text"].encode()), 16384)
+        self.assertLessEqual(len(result["content"][0]["text"].encode()), 9216)
 
     def test_python_codemode_live(self):
         script = [
@@ -491,6 +491,22 @@ class LiveCodemodeTests(unittest.TestCase):
         self.assertIn("edit", agent_lists[0])
         self.assertIn("eval", agent_lists[0])
         self.assertNotEqual(agent_lists[0], ["py"])
+
+    def test_inline_limit_default_and_env_override(self):
+        steps = [("py", {"code": "for i in range(400): print('y' * 30)"})]
+        _, _, _, default_results = self.run_session("py", steps, env_extra={"OMP_SPOTLIGHT_DISABLED": "1"})
+        default_receipt = receipt_of(default_results[0])
+        self.assertTrue(default_receipt.get("spill_path"), default_receipt)
+        self.assertLessEqual(len(default_results[0]["content"][0]["text"].encode()), 9216)
+
+        _, _, _, override_results = self.run_session(
+            "py",
+            steps,
+            env_extra={"OMP_SPOTLIGHT_DISABLED": "1", "OMP_REPL_MODE_INLINE_LIMIT": "20000"},
+        )
+        override_receipt = receipt_of(override_results[0])
+        self.assertIsNone(override_receipt.get("spill_path"))
+        self.assertGreater(len(override_results[0]["content"][0]["text"].encode()), 9216)
 
 
 if __name__ == "__main__":

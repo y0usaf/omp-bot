@@ -2,10 +2,14 @@ import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { shapeOutput, type ShapeResult } from "./spotlight.ts";
-const INLINE_LIMIT = 16384;
+export const DEFAULT_INLINE_LIMIT = 9216;
 const FOOTER_RESERVE = 768;
-const HEAD_BYTES = Math.floor(INLINE_LIMIT * 0.6);
-const TAIL_BYTES = Math.floor(INLINE_LIMIT * 0.3);
+export function inlineLimit(): number {
+	const raw = process.env.OMP_REPL_MODE_INLINE_LIMIT;
+	if (raw === undefined || raw === "") return DEFAULT_INLINE_LIMIT;
+	const parsed = Number(raw);
+	return Number.isFinite(parsed) && parsed > 0 ? Math.max(256, Math.floor(parsed)) : DEFAULT_INLINE_LIMIT;
+}
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const RUNNER = Symbol.for("omp.codemode.runner");
 const PATCHED = Symbol.for("omp.codemode.patch");
@@ -39,25 +43,31 @@ function spill(bytes: Buffer): string {
 	try { for (let offset = 0; offset < bytes.length; ) offset += writeSync(fd, bytes, offset, bytes.length - offset); } finally { closeSync(fd); }
 	return path;
 }
-function plainSlice(bytes: Buffer, body: string, spillPath: string): { text: string; spillPath: string; totalBytes: number; spotlight: ShapeResult } {
-	let headEnd = Math.min(bytes.length, HEAD_BYTES);
+function plainSlice(bytes: Buffer, body: string, spillPath: string, limit: number, reserve: number): { text: string; spillPath: string; totalBytes: number; spotlight: ShapeResult } {
+	const footer = `[spotlight:spill full=${bytes.length}B spill=${spillPath}]`;
+	const budget = Math.max(64, limit - reserve - Buffer.byteLength(footer, "utf8") - 48);
+	const headBudget = Math.floor(budget * 0.65);
+	const tailBudget = Math.max(0, budget - headBudget);
+	let headEnd = Math.min(bytes.length, headBudget);
 	while (headEnd > 0 && (bytes[headEnd] & 0xc0) === 0x80) headEnd--;
-	let tailStart = Math.max(0, bytes.length - TAIL_BYTES);
+	let tailStart = Math.max(headEnd, bytes.length - tailBudget);
 	while (tailStart < bytes.length && (bytes[tailStart] & 0xc0) === 0x80) tailStart++;
 	const omitted = Math.max(0, tailStart - headEnd);
-	const text = `${bytes.subarray(0, headEnd).toString("utf8")}\n...[omitted ${omitted} bytes]...\n${bytes.subarray(tailStart).toString("utf8")}\n[spotlight:spill full=${bytes.length}B spill=${spillPath}]`;
+	const text = `${bytes.subarray(0, headEnd).toString("utf8")}\n...[omitted ${omitted} bytes]...\n${bytes.subarray(tailStart).toString("utf8")}\n${footer}`;
 	return { text, spillPath, totalBytes: bytes.length, spotlight: { text, tier: "spill", omittedBytes: omitted, omittedLines: body.split("\n").length, ms: 0 } };
 }
-async function clipped(body: string, source?: string, signal?: AbortSignal): Promise<{ text: string; spillPath?: string; totalBytes?: number; spotlight?: ShapeResult }> {
+export async function clipped(body: string, source?: string, signal?: AbortSignal): Promise<{ text: string; spillPath?: string; totalBytes?: number; spotlight?: ShapeResult }> {
+	const limit = inlineLimit();
 	const bytes = Buffer.from(body, "utf8");
-	if (bytes.length <= INLINE_LIMIT) return { text: body };
+	if (bytes.length <= limit) return { text: body };
 	const spillPath = spill(bytes);
+	const reserve = Math.min(FOOTER_RESERVE, Math.max(256, Math.floor(limit * 0.35)));
 	try {
-		const maxBytes = Math.max(256, INLINE_LIMIT - FOOTER_RESERVE);
+		const maxBytes = Math.max(128, limit - reserve);
 		const spotlight = await shapeOutput({ body, spillPath, totalBytes: bytes.length, source, maxBytes, signal });
 		return { text: spotlight.text, spillPath, totalBytes: bytes.length, spotlight };
 	} catch {
-		return plainSlice(bytes, body, spillPath);
+		return plainSlice(bytes, body, spillPath, limit, reserve);
 	}
 }
 function schemaOf(runner: any, name: string): Record<string, unknown> | undefined {
