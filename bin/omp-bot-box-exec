@@ -269,7 +269,9 @@ cwd=$(map_path "${bot_cwd:-$HOME}")
 mapped_dir=$(map_path "$dir")
 mapped_state=$(map_path "$state")
 tools=$(map "$root")/tools/$name/bin
+board_token=$(printf %q "$ghome/.config/omp-board/tokens/$name")
 cmd="umask 000; { cd $(printf %q "$cwd") 2>/dev/null || { mkdir -p $(printf %q "$cwd") && cd $(printf %q "$cwd"); }; } && export PATH=$(printf %q "$tools:$(map "$root")/bin${OMP_BOT_BOX_PATH:+:$OMP_BOT_BOX_PATH}"):\"\$PATH\""
+cmd+=" && { [ ! -r $board_token ] || export OMP_BOARD_TOKEN_FILE=$board_token; }"
 exec_prefix="exec"
 if [ -n "$lock_name" ]; then
 	cmd+=" && if [ -d \"\$HOME/.omp/run\" ]; then _omp_lockdir=\"\$HOME/.omp/run/omp-locks\"; else _omp_lockdir=$(printf %q "$mapped_dir/locks"); fi && mkdir -p \"\$_omp_lockdir\""
