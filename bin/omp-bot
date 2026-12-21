@@ -226,7 +226,7 @@ again() {
 	[ -x "$next" ] || next=$root/bin/omp-bot
 	exec "$next" "$name" "$@"
 }
-set -- -e "$root/omp/core.ts" -e "$root/omp/wake.ts" -e "$root/omp/monitor.ts" -e "$root/omp/cwd.ts" -e "$root/omp/done.ts" -e "$root/omp/supervise.ts" --config "$root/omp/demo.yml" --session-dir "$dir/sessions" "$@"
+set -- -e "$root/omp/core.ts" -e "$root/omp/wake.ts" -e "$root/omp/cwd.ts" -e "$root/omp/done.ts" -e "$root/omp/supervise.ts" --config "$root/omp/demo.yml" --session-dir "$dir/sessions" "$@"
 export OMP_BOT_RELAUNCH="$dir/relaunch.$$"
 rm -f "$OMP_BOT_RELAUNCH"
 starts=0
