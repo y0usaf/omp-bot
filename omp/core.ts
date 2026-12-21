@@ -81,7 +81,7 @@ export default function core(pi) {
 		if (c.agent?.kind === "sub") return;
 		const relaunch = (why?: string) => {
 			if (why) c.ui?.notify?.(why, "warning");
-			if (process.env.OMP_BOT_RELAUNCH) writeFileSync(process.env.OMP_BOT_RELAUNCH, "");
+			if (process.env.OMP_BOT_RELAUNCH) { try { writeFileSync(process.env.OMP_BOT_RELAUNCH, ""); } catch {} }
 			c.shutdown();
 		};
 		const genAtStart = genFingerprint(name);

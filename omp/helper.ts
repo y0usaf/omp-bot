@@ -512,7 +512,7 @@ const stateLabel = (h: string) => {
 		return `failed (exit ${st.rc || "1"})`;
 	}
 	const rc = read(join(h, "rc"));
-	if (rc) return rcLabel(rc);
+	if (rc) return rc === "0" ? "done" : rc === "killed" ? "stopped by kill" : rc === "timeout" ? "timed out" : `failed (exit ${rc})`;
 	return live(h) ? "running" : "lost (no exit recorded; killed by a reboot or crash)";
 };
 

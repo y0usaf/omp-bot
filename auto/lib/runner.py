@@ -184,7 +184,7 @@ def _build_argv(root, state, job):
     command = list(job.get("command") or [])
     env_pairs = job.get("env") or {}
     if job.get("boxed"):
-        exe = os.environ.get("OMP_BOT_BOX_EXEC_BIN") or os.path.join(root, "bin", "omp-bot-box-exec")
+        exe = os.environ.get("OMP_BOT_BOX_EXEC_BIN") or ("/run/luin/booted/bin/omp-bot-box-exec" if os.path.exists("/run/luin/booted/bin/omp-bot-box-exec") else os.path.join(root, "bin", "omp-bot-box-exec"))
         exe = os.path.expanduser(exe)
         argv = [
             exe,

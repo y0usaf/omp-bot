@@ -44,7 +44,7 @@ def deliver_wake(state, target_bot, text):
         os.makedirs(queue, exist_ok=True)
         tmp = os.path.join(queue, "." + ident)
         with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump({"id": ident, "text": str(text), "hop": hop}, fh)
+            json.dump({"id": ident, "text": str(text), "hop": hop, "user": True}, fh)
         os.replace(tmp, os.path.join(queue, ident + ".json"))
     except OSError as exc:
         return False, f"could not write the note: {exc}"
