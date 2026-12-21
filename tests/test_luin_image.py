@@ -66,11 +66,11 @@ const pi: any = {{
 }};
 await ext(pi);
 const t0 = performance.now();
-const r1 = await tool.execute("c1", {{ code: "image {png_path}" }});
+const r1 = await tool.execute("c1", {{ command: "image {png_path}" }});
 const dt1 = performance.now() - t0;
-const r2 = await tool.execute("c2", {{ code: "image {txt_path}" }});
-const r3 = await tool.execute("c3", {{ code: "image {td_path / 'missing.png'}" }});
-await tool.execute("c4", {{ code: "", reset: true }});
+const r2 = await tool.execute("c2", {{ command: "image {txt_path}" }});
+const r3 = await tool.execute("c3", {{ command: "image {td_path / 'missing.png'}" }});
+await tool.execute("c4", {{ command: "", reset: true }});
 console.log(JSON.stringify({{
   description: tool.description,
   dt1,
@@ -91,7 +91,7 @@ process.exit(0);
                 "HOME": td,
                 "XDG_RUNTIME_DIR": td,
                 "OMP_REPL_MODE_LANG": "luin-shell",
-                "OMP_REPL_MODE_TOOL": "eval",
+                "OMP_REPL_MODE_TOOL": "bash",
                 "OMP_REPL_MODE_NO_BRIDGE": "1",
             }
             t0 = time.monotonic()

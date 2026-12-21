@@ -235,18 +235,18 @@ class LiveCodemodeTests(unittest.TestCase):
         argv.append("hi")
         proc, events = run_json(argv, env, work)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        tool_name = "eval" if language in ("luin-shell", "luin") else "py"
+        tool_name = "bash" if language in ("luin-shell", "luin", "leash") else "py"
         results = []
         for event in events:
             if event.get("type") == "tool_execution_end" and event.get("toolName") == tool_name:
                 results.append(event.get("result"))
         return tmp, work, model, results
 
-    def assert_single_eval_only(self, model):
+    def assert_single_bash_only(self, model):
         agent_lists = [names for names in model.tool_lists if names]
         self.assertTrue(agent_lists)
         for names in agent_lists:
-            self.assertEqual(names, ["eval"])
+            self.assertEqual(names, ["bash"])
 
     def assert_single_tool_only(self, model):
         agent_lists = [names for names in model.tool_lists if names]
@@ -388,22 +388,22 @@ class LiveCodemodeTests(unittest.TestCase):
     @unittest.skipUnless(os.path.isfile(LUIN_SHELL_BIN), "needs luin-shell")
     def test_luin_shell_repl_live(self):
         script = [
-            {"code": "export LUIN_TOKEN=abc123\ncd work\nmkdir -p sub\ncd sub\n,(define lx 41)\necho $LUIN_TOKEN\npwd"},
-            {"code": "echo $LUIN_TOKEN\npwd\n,(+ lx 1)"},
-            {"code": "echo old > note.txt\ncat note.txt"},
-            {"code": "python3 -c \"from pathlib import Path; p=Path('note.txt'); p.write_text(p.read_text().replace('old','new')); print(p.read_text().strip())\""},
-            {"code": "test -f note.txt && cat note.txt"},
-            {"code": "python3 -c \"print('x'*30); [print('x'*30) for _ in range(900)]\""},
-            {"code": "sleep 5", "timeout_sec": 0.5},
-            {"code": "echo recovered"},
-            {"code": "", "reset": True},
-            {"code": "printf '%s|%s\\n' \"${LUIN_TOKEN:-unset}\" \"$(pwd)\""},
-            {"code": ",lx"},
+            {"command": "export LUIN_TOKEN=abc123\ncd work\nmkdir -p sub\ncd sub\n,(define lx 41)\necho $LUIN_TOKEN\npwd"},
+            {"command": "echo $LUIN_TOKEN\npwd\n,(+ lx 1)"},
+            {"command": "echo old > note.txt\ncat note.txt"},
+            {"command": "python3 -c \"from pathlib import Path; p=Path('note.txt'); p.write_text(p.read_text().replace('old','new')); print(p.read_text().strip())\""},
+            {"command": "test -f note.txt && cat note.txt"},
+            {"command": "python3 -c \"print('x'*30); [print('x'*30) for _ in range(900)]\""},
+            {"command": "sleep 5", "timeout_sec": 0.5},
+            {"command": "echo recovered"},
+            {"command": "", "reset": True},
+            {"command": "printf '%s|%s\\n' \"${LUIN_TOKEN:-unset}\" \"$(pwd)\""},
+            {"command": ",lx"},
         ]
-        steps = [("eval", item) for item in script]
+        steps = [("bash", item) for item in script]
         tmp, work, model, results = self.run_session("luin-shell", steps, env_extra={"OMP_REPL_MODE_LANG": "luin-shell"})
         self.assertEqual(len(results), len(script))
-        self.assert_single_eval_only(model)
+        self.assert_single_bash_only(model)
         sub = os.path.join(work, "sub")
         body0 = body_of(results[0])
         self.assertIn("abc123", body0)
@@ -423,7 +423,7 @@ class LiveCodemodeTests(unittest.TestCase):
         self.assertEqual(body_of(results[7]).strip(), "recovered")
         self.assertEqual(results[8]["details"]["reset"], True)
         self.assertEqual(results[8]["details"]["reset_reason"], "requested")
-        self.assertEqual(body_of(results[8]).strip(), "eval: reset")
+        self.assertEqual(body_of(results[8]).strip(), "bash: reset")
         self.assertIn("unset|" + work, body_of(results[9]).strip())
         self.assertIn("unbound variable", body_of(results[10]))
         self.assertIn("lx", body_of(results[10]))
@@ -431,17 +431,17 @@ class LiveCodemodeTests(unittest.TestCase):
     @unittest.skipUnless(os.path.isfile(LUIN_SHELL_BIN), "needs luin-shell")
     def test_luin_shell_image_and_syntax_recovery(self):
         script = [
-            {"code": "export LUIN_KEEP=ok\nmkdir -p saved\ncd saved\nmkfn() { printf 'fn:%s\\n' \"$1\"; }\n,(define luin_keep 7)"},
-            {"code": "image ../dot.png"},
-            {"code": "echo \"unterminated", "timeout_sec": 30},
-            {"code": "echo closed\nprintf '%s|%s\\n' \"$LUIN_KEEP\" \"$(pwd)\"\nmkfn yes\n,(+ luin_keep 1)"},
-            {"code": "image ../missing.png"},
-            {"code": "image ../bad.txt"},
+            {"command": "export LUIN_KEEP=ok\nmkdir -p saved\ncd saved\nmkfn() { printf 'fn:%s\\n' \"$1\"; }\n,(define luin_keep 7)"},
+            {"command": "image ../dot.png"},
+            {"command": "echo \"unterminated", "timeout_sec": 30},
+            {"command": "echo closed\nprintf '%s|%s\\n' \"$LUIN_KEEP\" \"$(pwd)\"\nmkfn yes\n,(+ luin_keep 1)"},
+            {"command": "image ../missing.png"},
+            {"command": "image ../bad.txt"},
         ]
-        steps = [("eval", item) for item in script]
+        steps = [("bash", item) for item in script]
         tmp, work, model, results = self.run_session("luin-shell", steps, env_extra={"OMP_REPL_MODE_LANG": "luin-shell"}, cwd_files={"dot.png": PNG, "bad.txt": b"not an image"})
         self.assertEqual(len(results), len(script))
-        self.assert_single_eval_only(model)
+        self.assert_single_bash_only(model)
         self.assertTrue(results[0]["details"]["ok"])
         self.assert_image_content(results[1])
         self.assertEqual(body_of(results[1]).strip(), "")
@@ -468,9 +468,9 @@ class LiveCodemodeTests(unittest.TestCase):
         with open(wrapper, "w", encoding="utf-8") as fh:
             fh.write(f"#!/bin/sh\nprintf '%s\\n' \"$*\" > {shlex.quote(log)}\nexec {shlex.quote(LUIN_SHELL_BIN)} \"$@\"\n")
         os.chmod(wrapper, 0o755)
-        tmp, work, model, results = self.run_session("luin", [("eval", {"code": "echo alias-ok"})], env_extra={"OMP_REPL_MODE_LANG": "luin", "OMP_REPL_LUIN_SHELL_BIN": wrapper})
+        tmp, work, model, results = self.run_session("luin", [("bash", {"command": "echo alias-ok"})], env_extra={"OMP_REPL_MODE_LANG": "luin", "OMP_REPL_LUIN_SHELL_BIN": wrapper})
         self.assertEqual(len(results), 1)
-        self.assert_single_eval_only(model)
+        self.assert_single_bash_only(model)
         self.assertEqual(body_of(results[0]).strip(), "alias-ok")
         with open(log, encoding="utf-8") as fh:
             self.assertEqual(fh.read().strip(), "--repl")
@@ -492,21 +492,12 @@ class LiveCodemodeTests(unittest.TestCase):
         self.assertIn("eval", agent_lists[0])
         self.assertNotEqual(agent_lists[0], ["py"])
 
-    def test_inline_limit_default_and_env_override(self):
+    def test_inline_limit_default_cap(self):
         steps = [("py", {"code": "for i in range(400): print('y' * 30)"})]
         _, _, _, default_results = self.run_session("py", steps, env_extra={"OMP_SPOTLIGHT_DISABLED": "1"})
         default_receipt = receipt_of(default_results[0])
         self.assertTrue(default_receipt.get("spill_path"), default_receipt)
         self.assertLessEqual(len(default_results[0]["content"][0]["text"].encode()), 9216)
-
-        _, _, _, override_results = self.run_session(
-            "py",
-            steps,
-            env_extra={"OMP_SPOTLIGHT_DISABLED": "1", "OMP_REPL_MODE_INLINE_LIMIT": "20000"},
-        )
-        override_receipt = receipt_of(override_results[0])
-        self.assertIsNone(override_receipt.get("spill_path"))
-        self.assertGreater(len(override_results[0]["content"][0]["text"].encode()), 9216)
 
 
 if __name__ == "__main__":

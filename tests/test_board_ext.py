@@ -289,13 +289,11 @@ class BoardExtensionTests(unittest.TestCase):
         self.assertEqual(res["bigPosts"], 6)
         self.assertGreater(res["bigBytes"], 15000)
 
-    def test_board_claim_auto_renews_while_active_and_stops_on_release_idle_shutdown(self):
-        res = self.run_scenario("board_claim_auto_renew")
-        self.assertTrue(res["c1Renewed"], res)
-        self.assertTrue(res["c1DoneAfterRelease"], res)
-        self.assertTrue(res["c2Renewed"], res)
-        self.assertTrue(res["c2StoppedOnIdle"], res)
-        self.assertTrue(res["c3StoppedOnShutdown"], res)
+    def test_board_claim_default_ttl_is_600s(self):
+        res = self.run_scenario("board_claim_default_ttl")
+        self.assertTrue(res["ok"], res)
+        self.assertGreaterEqual(res["ttlMs"], 590000)
+        self.assertLessEqual(res["ttlMs"], 610000)
 
 
 class RelaunchTests(unittest.TestCase):

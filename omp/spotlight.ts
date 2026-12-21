@@ -782,7 +782,7 @@ async function tryWhiskers(options: ShapeOptions): Promise<{ result?: ShapeResul
 	const payload = JSON.stringify({
 		model,
 		state,
-		source: clampField(options.source) ?? "eval",
+		source: clampField(options.source) ?? "bash",
 		items,
 		questions: { keep: { probe } },
 		thinking: "low",

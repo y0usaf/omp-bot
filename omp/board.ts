@@ -18,9 +18,7 @@ const WAKE_FIRST_MS = 5000;
 const RETRY_MIN_MS = 30000;
 const RETRY_MAX_MS = 30 * 60000;
 const TIMEOUT_MS = 10000;
-const TTL_MS = 180000;
-const RENEW_MIN_MS = 250;
-const RENEW_RETRY_MAX_MS = 5000;
+const TTL_MS = 600_000;
 const TRIES = 3;
 
 const value = input => (typeof input === "string" ? input : input === undefined || input === null ? "" : String(input));
@@ -79,18 +77,7 @@ function ulid() {
 	return timed(mintedAt) + random(entropy);
 }
 
-type Lease = {
-	topic: string;
-	epoch: number;
-	until: number;
-	ttlMs: number;
-	timer?: ReturnType<typeof setTimeout>;
-	renewing?: boolean;
-};
-
-type AgentState = { holder: string; leases: Map<string, Lease> };
-
-const agents = new Map<string, AgentState>();
+const agents = new Map<string, { holder: string; leases: Map<string, { epoch: number; until: number }> }>();
 
 function agent(ctx) {
 	const id = value(ctx?.agent?.id) || "main";
@@ -410,84 +397,6 @@ const warn = (what, error) => host?.logger?.warn?.(`board: ${what}`, { error: er
 
 let claimTimer: { unref?: () => void } | undefined;
 
-function stopRenewal(lease: Lease | undefined) {
-	if (!lease?.timer) return;
-	clearTimeout(lease.timer);
-	lease.timer = undefined;
-}
-
-function stopAllRenewals() {
-	for (const state of agents.values()) {
-		for (const lease of state.leases.values()) stopRenewal(lease);
-	}
-}
-
-function scheduleRenewal(state: AgentState, unit: string, delayOverride?: number) {
-	const lease = state.leases.get(unit);
-	if (!lease) return;
-	stopRenewal(lease);
-	if (!active) return;
-	const remaining = lease.until - Date.now();
-	if (remaining <= 0) return;
-	const delay = delayOverride ?? Math.max(RENEW_MIN_MS, Math.min(Math.floor(lease.ttlMs * 0.5), Math.floor(remaining * 0.5)));
-	const handle = setTimeout(() => {
-		lease.timer = undefined;
-		void renewLease(state, unit, lease);
-	}, delay);
-	handle.unref?.();
-	lease.timer = handle;
-}
-
-function scheduleAllRenewals() {
-	if (!active) return;
-	for (const state of agents.values()) {
-		for (const unit of state.leases.keys()) scheduleRenewal(state, unit);
-	}
-}
-
-async function renewLease(state: AgentState, unit: string, lease: Lease) {
-	if (!active || state.leases.get(unit) !== lease || lease.renewing) return;
-	lease.renewing = true;
-	try {
-		const answer = await call({
-			op: "claim",
-			topic: lease.topic,
-			unit,
-			holder_id: state.holder,
-			ttl_ms: lease.ttlMs,
-			epoch: lease.epoch,
-		});
-		if (state.leases.get(unit) !== lease) return;
-		if (!answer.ok) {
-			warn("lease renew failed", new Error(failure(answer)));
-			const remaining = lease.until - Date.now();
-			if (active && remaining > RENEW_MIN_MS * 2) {
-				scheduleRenewal(state, unit, Math.max(RENEW_MIN_MS, Math.min(RENEW_RETRY_MAX_MS, Math.floor(remaining * 0.5))));
-			}
-			return;
-		}
-		const refused = answer.acquired === false || answer.renewed === false || answer.reopened === false;
-		if (refused) {
-			stopRenewal(lease);
-			state.leases.delete(unit);
-			return;
-		}
-		lease.epoch = Number(answer.epoch) || lease.epoch;
-		lease.until = Number(answer.lease_until) || lease.until;
-		if (active && state.leases.get(unit) === lease) scheduleRenewal(state, unit);
-	} catch (error) {
-		warn("lease renew failed", error);
-		if (active && state.leases.get(unit) === lease) {
-			const remaining = lease.until - Date.now();
-			if (remaining > RENEW_MIN_MS * 2) {
-				scheduleRenewal(state, unit, Math.max(RENEW_MIN_MS, Math.min(RENEW_RETRY_MAX_MS, Math.floor(remaining * 0.5))));
-			}
-		}
-	} finally {
-		lease.renewing = false;
-	}
-}
-
 const SAFEGUARD = 0x1200;
 
 function overflow(message) {
@@ -605,7 +514,7 @@ const CLAIM_SCHEMA = {
 	required: ["unit"],
 	properties: {
 		unit: { type: "string", description: "Work unit, e.g. swarm/luin:item3 or swarm/luin/run=r7:item3." },
-		ttl_ms: { type: "integer", minimum: 1000, maximum: 600000, description: "Lease length in ms (default 180000)." },
+		ttl_ms: { type: "integer", minimum: 1000, maximum: 600000, description: "Lease length in ms (default 600000)." },
 		reopen: { type: "boolean", description: "Reopen a unit you finished, instead of acquiring it." },
 	},
 };
@@ -719,25 +628,19 @@ function register(pi) {
 				const topic = topicOf(unit);
 				const state = agent(ctx);
 				const held = state.leases.get(unit);
-				const ttlMs = clamp(params?.ttl_ms, 1000, 600000, TTL_MS);
-				const request: Record<string, unknown> = { op: "claim", topic, unit, holder_id: holderId(ctx), ttl_ms: ttlMs };
+				const request: Record<string, unknown> = { op: "claim", topic, unit, holder_id: holderId(ctx), ttl_ms: clamp(params?.ttl_ms, 1000, 600000, TTL_MS) };
 				if (params?.reopen === true) request.reopen = true;
 				else if (held && held.until > Date.now()) request.epoch = held.epoch;
 				const answer = await call(request, signal);
 				if (!answer.ok) return { content: [{ type: "text", text: `not claimed: ${failure(answer)}` }], details: answer };
 				const refused = answer.acquired === false || answer.renewed === false || answer.reopened === false;
 				if (refused) {
-					stopRenewal(state.leases.get(unit));
 					state.leases.delete(unit);
 					return { content: [{ type: "text", text: `not claimed: ${denied(answer)}` }], details: answer };
 				}
 				const epoch = Number(answer.epoch) || Number(held?.epoch) || 0;
 				const until = Number(answer.lease_until) || Number(held?.until) || 0;
-				if (epoch) {
-					stopRenewal(state.leases.get(unit));
-					state.leases.set(unit, { topic, epoch, until, ttlMs });
-					scheduleRenewal(state, unit);
-				}
+				if (epoch) state.leases.set(unit, { epoch, until });
 				const lines = [`holding ${unit} (${topic}) epoch ${epoch}, lease until ${clock(until)}`, "Renew with board_claim before the lease runs out; board_release with done:true when the work is finished."];
 				return { content: [{ type: "text", text: withHint(lines, answer).join("\n") }], details: answer };
 			} catch (error) {
@@ -763,16 +666,15 @@ function register(pi) {
 				if (!held) {
 					const row = await lookup(topic, unit, signal, ctx);
 					if (row && row.mine && Number(row.epoch)) {
-						held = { topic, epoch: Number(row.epoch), until: Number(row.lease_until) || 0, ttlMs: TTL_MS };
+						held = { epoch: Number(row.epoch), until: Number(row.lease_until) || 0 };
 					} else if (row && !row.done && row.holder === process.env.OMP_BOT_NAME) {
 						return { content: [{ type: "text", text: `not released: another session of this bot holds ${unit} at epoch ${Number(row.epoch) || 1}` }], details: { ok: false, error: "other_session", holder: row.holder, epoch: row.epoch } };
 					} else {
 						return { content: [{ type: "text", text: `you hold no lease on ${unit} in this session, so there is nothing to release` }], details: { ok: false, error: "missing" } };
 					}
 				}
-				stopRenewal(held);
-				state.leases.delete(unit);
 				const answer = await call({ op: "release", topic, unit, holder_id: holderId(ctx), epoch: held.epoch, done: params?.done === true }, signal);
+				state.leases.delete(unit);
 				if (!answer.ok) return { content: [{ type: "text", text: `not released: ${failure(answer)}` }], details: answer };
 				if (answer.released === false) {
 					if (answer.reason === "missing") return { content: [{ type: "text", text: `not released: no claim row for ${unit} any more` }], details: answer };
@@ -798,7 +700,6 @@ export default function board(api) {
 		if (!process.env.OMP_BOT_NAME || ctx.agent?.kind === "sub") return;
 		session = ctx;
 		host = api;
-		stopAllRenewals();
 		agents.clear();
 		mayRoot = true;
 		clearStaleHalt();
@@ -810,27 +711,19 @@ export default function board(api) {
 		timer?.unref?.();
 	});
 	api.on("session_switch", (_event, ctx) => {
-		if (ctx.agent?.kind === "sub") return;
-		active = false;
-		stopAllRenewals();
-		if (!session) return;
+		if (!session || ctx.agent?.kind === "sub") return;
 		session = ctx;
+		active = false;
 		unacked = [];
 		fresh = [];
 		answering = "";
 		awaiting = 0;
 		clearStaleHalt();
 	});
-	api.on("session_shutdown", (_event, ctx) => {
-		if (ctx?.agent?.kind === "sub") return;
-		active = false;
-		stopAllRenewals();
-	});
 	api.on("agent_start", (_event, ctx) => {
 		if (ctx.agent?.kind === "sub") return;
 		active = true;
 		awaiting = 0;
-		scheduleAllRenewals();
 	});
 	api.on("before_agent_start", (event, ctx) => {
 		if (ctx.agent?.kind === "sub") return;
@@ -845,27 +738,19 @@ export default function board(api) {
 		answering = mention && fresh.length === 1 ? value(fresh[0]?.id) : "";
 	});
 	api.on("agent_end", async (event, ctx) => {
-		if (ctx.agent?.kind === "sub") return;
-		const continuing = Boolean(event.willContinue && !event.awaitingAsyncWork);
-		if (!session) {
-			if (!continuing) {
-				active = false;
-				stopAllRenewals();
-			}
-			return;
-		}
+		if (!session || ctx.agent?.kind === "sub") return;
 		awaiting = 0;
 		const final = event.messages?.findLast(message => message.role === "assistant");
 		const stop = final?.stopReason;
 		const failed = stop === "aborted" || stop === "error" || stop === "length";
 		const over = overflow(final);
+		const continuing = Boolean(event.willContinue && !event.awaitingAsyncWork);
 		const handoff = safeguard(final);
 		if (continuing) {
 			if (failed && !handoff) backoff();
 			return;
 		}
 		active = false;
-		stopAllRenewals();
 		fresh = [];
 		answering = "";
 		if (over) {

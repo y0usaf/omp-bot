@@ -2,14 +2,8 @@ import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { shapeOutput, type ShapeResult } from "./spotlight.ts";
-export const DEFAULT_INLINE_LIMIT = 9216;
+const INLINE_LIMIT = 9216;
 const FOOTER_RESERVE = 768;
-export function inlineLimit(): number {
-	const raw = process.env.OMP_REPL_MODE_INLINE_LIMIT;
-	if (raw === undefined || raw === "") return DEFAULT_INLINE_LIMIT;
-	const parsed = Number(raw);
-	return Number.isFinite(parsed) && parsed > 0 ? Math.max(256, Math.floor(parsed)) : DEFAULT_INLINE_LIMIT;
-}
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const RUNNER = Symbol.for("omp.codemode.runner");
 const PATCHED = Symbol.for("omp.codemode.patch");
@@ -43,9 +37,9 @@ function spill(bytes: Buffer): string {
 	try { for (let offset = 0; offset < bytes.length; ) offset += writeSync(fd, bytes, offset, bytes.length - offset); } finally { closeSync(fd); }
 	return path;
 }
-function plainSlice(bytes: Buffer, body: string, spillPath: string, limit: number, reserve: number): { text: string; spillPath: string; totalBytes: number; spotlight: ShapeResult } {
+function plainSlice(bytes: Buffer, body: string, spillPath: string): { text: string; spillPath: string; totalBytes: number; spotlight: ShapeResult } {
 	const footer = `[spotlight:spill full=${bytes.length}B spill=${spillPath}]`;
-	const budget = Math.max(64, limit - reserve - Buffer.byteLength(footer, "utf8") - 48);
+	const budget = Math.max(64, INLINE_LIMIT - FOOTER_RESERVE - Buffer.byteLength(footer, "utf8") - 48);
 	const headBudget = Math.floor(budget * 0.65);
 	const tailBudget = Math.max(0, budget - headBudget);
 	let headEnd = Math.min(bytes.length, headBudget);
@@ -56,18 +50,15 @@ function plainSlice(bytes: Buffer, body: string, spillPath: string, limit: numbe
 	const text = `${bytes.subarray(0, headEnd).toString("utf8")}\n...[omitted ${omitted} bytes]...\n${bytes.subarray(tailStart).toString("utf8")}\n${footer}`;
 	return { text, spillPath, totalBytes: bytes.length, spotlight: { text, tier: "spill", omittedBytes: omitted, omittedLines: body.split("\n").length, ms: 0 } };
 }
-export async function clipped(body: string, source?: string, signal?: AbortSignal): Promise<{ text: string; spillPath?: string; totalBytes?: number; spotlight?: ShapeResult }> {
-	const limit = inlineLimit();
+async function clipped(body: string, source?: string, signal?: AbortSignal): Promise<{ text: string; spillPath?: string; totalBytes?: number; spotlight?: ShapeResult }> {
 	const bytes = Buffer.from(body, "utf8");
-	if (bytes.length <= limit) return { text: body };
+	if (bytes.length <= INLINE_LIMIT) return { text: body };
 	const spillPath = spill(bytes);
-	const reserve = Math.min(FOOTER_RESERVE, Math.max(256, Math.floor(limit * 0.35)));
 	try {
-		const maxBytes = Math.max(128, limit - reserve);
-		const spotlight = await shapeOutput({ body, spillPath, totalBytes: bytes.length, source, maxBytes, signal });
+		const spotlight = await shapeOutput({ body, spillPath, totalBytes: bytes.length, source, maxBytes: INLINE_LIMIT - FOOTER_RESERVE, signal });
 		return { text: spotlight.text, spillPath, totalBytes: bytes.length, spotlight };
 	} catch {
-		return plainSlice(bytes, body, spillPath, limit, reserve);
+		return plainSlice(bytes, body, spillPath);
 	}
 }
 function schemaOf(runner: any, name: string): Record<string, unknown> | undefined {
@@ -378,7 +369,7 @@ export default async function codemode(pi: any): Promise<void> {
 	let catalogKey = "";
 	const language = normalizeLang(process.env.OMP_REPL_MODE_LANG) ?? LANGUAGE;
 	const luinLang = language === "luin-shell" || language === "leash";
-	const toolName = luinLang ? "eval" : "py";
+	const toolName = luinLang ? "bash" : "py";
 	const noBridge = process.env.OMP_REPL_MODE_NO_BRIDGE === "1";
 	const pure = process.env.OMP_REPL_MODE_PURE !== "0";
 	let luinChild: any = null;
@@ -553,17 +544,24 @@ export default async function codemode(pi: any): Promise<void> {
 	};
 	const bridgeDoc = noBridge ? "" : " Bridge live tools with await tools.<name>(args) / await mcp.<name>(args), searchTools(query?), describeTool(name).";
 	pi.registerTool({
-		name: toolName, label: luinLang ? "Luin Shell REPL" : "Python REPL",
-		description: luinLang ? "Persistent leash shell REPL (leash --repl, lean-repl/luin-shell compatible); cwd, environment variables, and shell functions persist across calls. Use standard Unix tools, lean-grep/luin-grep, or python3. Run `image <path>` to attach and inspect a local image (PNG/JPEG/WebP/GIF). Send one snippet per tool call (single tool call per step). Pass reset:true to restart the shell." : `Persistent ${language === "py" ? "Python" : "JavaScript"} REPL via omp eval; top-level await and declarations persist. Use stdlib for files/shell (${language === "py" ? "pathlib, os, subprocess, re, json" : "node:fs, node:child_process"}).${bridgeDoc} image(path) attaches an image. Pass reset:true to restart the kernel.`,
-		parameters: pi.typebox.Type.Object({
-			code: pi.typebox.Type.String({ description: luinLang ? "Shell and/or Luin S-expression source to execute." : "Source code to execute." }),
-			timeout_sec: pi.typebox.Type.Optional(pi.typebox.Type.Number({ description: "Timeout seconds." })),
-			reset: pi.typebox.Type.Optional(pi.typebox.Type.Boolean({ description: luinLang ? "Restart the shell before running." : "Reset the kernel before running." })),
-		}),
+		name: toolName, label: luinLang ? "Bash (leash REPL)" : "Python REPL",
+		description: luinLang ? "Persistent leash shell REPL (leash --repl, lean-repl/luin-shell compatible); cwd, environment variables, and shell functions persist across calls. Use standard Unix tools, lean-grep/luin-grep, python3, or `secret run` for credentials. Run `image <path>` to attach and inspect a local image (PNG/JPEG/WebP/GIF). Send one command per tool call. Pass reset:true to restart the shell." : `Persistent ${language === "py" ? "Python" : "JavaScript"} REPL via omp eval; top-level await and declarations persist. Use stdlib for files/shell (${language === "py" ? "pathlib, os, subprocess, re, json" : "node:fs, node:child_process"}).${bridgeDoc} image(path) attaches an image. Pass reset:true to restart the kernel.`,
+		parameters: luinLang
+			? pi.typebox.Type.Object({
+				command: pi.typebox.Type.String({ description: "Shell command or snippet to execute." }),
+				timeout_sec: pi.typebox.Type.Optional(pi.typebox.Type.Number({ description: "Timeout seconds." })),
+				reset: pi.typebox.Type.Optional(pi.typebox.Type.Boolean({ description: "Restart the shell before running." })),
+			})
+			: pi.typebox.Type.Object({
+				code: pi.typebox.Type.String({ description: "Source code to execute." }),
+				timeout_sec: pi.typebox.Type.Optional(pi.typebox.Type.Number({ description: "Timeout seconds." })),
+				reset: pi.typebox.Type.Optional(pi.typebox.Type.Boolean({ description: "Reset the kernel before running." })),
+			}),
 		loadMode: "essential", approval: "write",
 		async execute(_callId: string, params: any, signal?: AbortSignal, _onUpdate?: any, ctx?: any) {
 			const started = performance.now();
-			const code = typeof params?.code === "string" ? params.code : "";
+			const raw = luinLang ? params?.command : params?.code;
+			const code = typeof raw === "string" ? raw : "";
 			const resetRequested = params?.reset === true;
 			const timeoutSec = clampTimeout(params?.timeout_sec);
 			if (luinLang) {
@@ -583,8 +581,8 @@ export default async function codemode(pi: any): Promise<void> {
 						return await runLuinOnce(code, timeoutSec, signal);
 					});
 					if (run === null) {
-						if (resetRequested) return await finish({ ok: true, body: "eval: reset", reset: true, started, exitCode: 0, details: { backend: shellBackend() } });
-						return await finish({ ok: false, body: "eval needs code", reset: false, started, exitCode: 1 });
+						if (resetRequested) return await finish({ ok: true, body: "bash: reset", reset: true, started, exitCode: 0, details: { backend: shellBackend() } });
+						return await finish({ ok: false, body: "bash needs command", reset: false, started, exitCode: 1 });
 					}
 					let body = run.body;
 					let images: ContentPart[] | undefined;
@@ -599,7 +597,7 @@ export default async function codemode(pi: any): Promise<void> {
 					const exitCode = run.timedOut ? 124 : typeof run.exitCode === "number" ? run.exitCode : 1;
 					return await finish({ ok, body, reset: resetRequested, started, images, exitCode, source: code, signal, details: { backend: shellBackend(), timed_out: run.timedOut, died: run.died, ...(run.syntaxError ? { syntax_error: true } : {}), ...(run.exitCode !== null ? { shell_exit_code: run.exitCode } : {}) } });
 				} catch (error) {
-					return await finish({ ok: false, body: `eval: ${error instanceof Error ? error.message : String(error)}`, reset: resetRequested, started });
+					return await finish({ ok: false, body: `bash: ${error instanceof Error ? error.message : String(error)}`, reset: resetRequested, started });
 				}
 			}
 			const catalog = noBridge ? [] : catalogOf(pi);

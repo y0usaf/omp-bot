@@ -9,8 +9,7 @@ plugin({
 });
 
 const ROOT = join(import.meta.dir, "..");
-const realNow = Date.now.bind(Date);
-let now = realNow();
+let now = Date.now();
 Date.now = () => now;
 
 function api() {
@@ -551,51 +550,10 @@ const scenarios = {
 			bigBytes: Buffer.byteLength(bigText, "utf8"),
 		};
 	},
-	async board_claim_auto_renew() {
-		Date.now = realNow;
+	async board_claim_default_ttl() {
 		const { main, mainCtx } = await delivered();
-		const readClaim = async (unit: string) => {
-			const r = await main.tools.board_read.execute("rc", { topic: "t/ext", claims: true }, undefined, undefined, mainCtx);
-			const rows = Array.isArray(r.details?.claims) ? r.details.claims : [];
-			return rows.find((row: any) => row.unit === unit) ?? null;
-		};
-		main.handlers.agent_start({}, mainCtx);
-		const c1 = await main.tools.board_claim.execute("c1", { unit: "t/ext:auto1", ttl_ms: 1000 }, undefined, undefined, mainCtx);
-		const c1Start = Number(c1.details?.lease_until) || 0;
-		await Bun.sleep(750);
-		const c1Mid = await readClaim("t/ext:auto1");
-		const c1RenewedUntil = Number(c1Mid?.lease_until) || 0;
-		await main.tools.board_release.execute("rel1", { unit: "t/ext:auto1", done: true }, undefined, undefined, mainCtx);
-		await Bun.sleep(700);
-		const c1AfterRelease = await readClaim("t/ext:auto1");
-
-		const c2 = await main.tools.board_claim.execute("c2", { unit: "t/ext:auto2", ttl_ms: 1000 }, undefined, undefined, mainCtx);
-		const c2Start = Number(c2.details?.lease_until) || 0;
-		await Bun.sleep(750);
-		const c2Mid = await readClaim("t/ext:auto2");
-		const c2RenewedUntil = Number(c2Mid?.lease_until) || 0;
-		await main.handlers.agent_end(ended("stop"), mainCtx);
-		const c2AtIdle = await readClaim("t/ext:auto2");
-		const c2IdleUntil = Number(c2AtIdle?.lease_until) || 0;
-		await Bun.sleep(900);
-		const c2AfterIdle = await readClaim("t/ext:auto2");
-		const c2PostIdleUntil = Number(c2AfterIdle?.lease_until) || 0;
-
-		main.handlers.agent_start({}, mainCtx);
-		const c3 = await main.tools.board_claim.execute("c3", { unit: "t/ext:auto3", ttl_ms: 1000 }, undefined, undefined, mainCtx);
-		const c3Start = Number(c3.details?.lease_until) || 0;
-		main.handlers.session_shutdown({}, mainCtx);
-		await Bun.sleep(800);
-		const c3AfterShutdown = await readClaim("t/ext:auto3");
-		const c3ShutdownUntil = Number(c3AfterShutdown?.lease_until) || 0;
-
-		return {
-			c1Renewed: c1RenewedUntil > c1Start,
-			c1DoneAfterRelease: Boolean(c1AfterRelease?.done),
-			c2Renewed: c2RenewedUntil > c2Start,
-			c2StoppedOnIdle: c2PostIdleUntil <= c2IdleUntil,
-			c3StoppedOnShutdown: c3ShutdownUntil <= c3Start,
-		};
+		const c = await main.tools.board_claim.execute("c1", { unit: "t/ext:ttl" }, undefined, undefined, mainCtx);
+		return { ok: Boolean(c.details?.ok), ttlMs: (Number(c.details?.lease_until) || 0) - now };
 	},
 };
 
