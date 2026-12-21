@@ -42,7 +42,13 @@ if [ -e "$marker" ] && [ ! -S "$sock" ]; then
 	*) kill -0 "$spid" 2>/dev/null || rm -f "$marker" ;;
 	esac
 fi
-if [ -z "${OMP_BOT_SERVED:-}" ] && { [ -S "$sock" ] || [ -e "$marker" ]; }; then
+service() { { luinit-ctl status || /run/luin/booted/bin/luinit-ctl status; } 2>/dev/null | awk -v c="omp-bot-$name" 'index($0, c " ") == 1 { s = substr($0, length(c) + 2); m = s ~ / manual=1( |$)/; sub(/ .*/, "", s); print (m && s != "running") ? "off" : s; exit }'; }
+svc=
+[ -n "${OMP_BOT_SERVED:-}" ] || svc=$(service) || svc=
+if [ -z "${OMP_BOT_SERVED:-}" ] && { [ -n "$svc" ] || [ -S "$sock" ] || [ -e "$marker" ]; }; then
+	limit=30
+	[ -z "$svc" ] || limit=60
+	said=
 	attached=
 	failed=0
 	waited=0
@@ -51,8 +57,9 @@ if [ -z "${OMP_BOT_SERVED:-}" ] && { [ -S "$sock" ] || [ -e "$marker" ]; }; then
 	tern=${TERN_PANE:-${TERN_WINDOW_PANE:-}}
 	[ -n "$tern" ] || [ "${TERM_PROGRAM:-}" != tern ] || tern=1
 	[ -z "$tern" ] || printf '\033]7;file://%s%s\033\\' "$(uname -n)" "$dir"
-	while [ "$waited" -lt 30 ]; do
-		if [ ! -S "$sock" ] && [ -e "$marker" ]; then
+	while [ "$waited" -lt "$limit" ]; do
+		up=
+		if [ -z "$svc" ] && [ ! -S "$sock" ] && [ -e "$marker" ]; then
 			spid=$(cat "$marker" 2>/dev/null || true)
 			case $spid in
 			'' | *[!0-9]*) rm -f "$marker"; served_stale=1; break ;;
@@ -75,15 +82,30 @@ if [ -z "${OMP_BOT_SERVED:-}" ] && { [ -S "$sock" ] || [ -e "$marker" ]; }; then
 			case $failed in 126 | 127) break ;; esac
 			if [ "$failed" -eq 0 ] || [ $(($(date +%s) - began)) -ge 2 ]; then
 				attached=1
+				up=1
 				waited=0
+				said=
 				printf '\r\nomp-bot: %s ended; attaching again once it is back\r\n' "$name"
 			fi
+		fi
+		if [ -n "$svc" ] && [ -z "$up" ]; then
+			now=$(service) || now=
+			svc=${now:-$svc}
+			[ "$svc" != off ] || break
+			[ -n "$said" ] || { echo "omp-bot: $name is not up yet (service omp-bot-$name is $svc); waiting for it" >&2; said=1; }
 		fi
 		sleep 1
 		waited=$((waited + 1))
 	done
 	[ -z "$tern" ] || printf '\033_tsp;x;{"id":"omp-bot-viewer"}\033\\'
 	case $failed in 126 | 127) echo "omp-bot: cannot attach to $name: dtach did not run (exit $failed)" >&2; exit 1 ;; esac
+	if [ "$svc" = off ]; then
+		echo "omp-bot: $name is down: its service omp-bot-$name was stopped on purpose. Start it with: sudo luin svc start omp-bot-$name" >&2
+		exit 1
+	elif [ -n "$svc" ]; then
+		echo "omp-bot: $name is down: its service omp-bot-$name is $svc but $name did not come up within ${limit}s. See: luin svc status omp-bot-$name" >&2
+		exit 1
+	fi
 	[ -z "$attached" ] || exit 0
 	[ -n "$served_stale" ] || echo "omp-bot: $name is served but did not come up within 30s; opening it here" >&2
 fi
