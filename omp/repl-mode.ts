@@ -1,12 +1,15 @@
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, writeSync } from "node:fs";
 import { join } from "node:path";
+import { MCPCliBridge } from "./cli-bridge.ts";
 import { shapeOutput, type ShapeResult } from "./spotlight.ts";
 const INLINE_LIMIT = 9216;
 const FOOTER_RESERVE = 768;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const RUNNER = Symbol.for("omp.codemode.runner");
 const PATCHED = Symbol.for("omp.codemode.patch");
+const SESSION = Symbol.for("omp.codemode.session");
+const SESSION_PATCHED = Symbol.for("omp.codemode.session.patch");
 const BRIDGE_SKIP = new Set(["read","write","edit","ast_grep","ast_edit","bash","grep","glob","find","ls","lsp","eval","py","debug","security_scan","checkpoint","rewind","ask","context_notes","new_context","resolve","reject","propose","report_issue"]);
 type ContentPart = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
 type EvalResult = { content?: ContentPart[]; details?: Record<string, unknown>; isError?: boolean };
@@ -348,20 +351,34 @@ function luinSyntaxError(code: string): string | undefined {
 	return cleaned ? `${shellBackend()}: syntax error: ${cleaned}` : `${shellBackend()}: syntax error: unexpected end of input`;
 }
 async function installCallTool(): Promise<void> {
-	const api = (await import("@oh-my-pi/pi-coding-agent")) as any;
+	const raw = (await import("@oh-my-pi/pi-coding-agent")) as any;
+	const api = raw.ExtensionRunner || raw.AgentSession ? raw : raw.default ?? raw;
 	const proto = api.ExtensionRunner?.prototype;
-	if (!proto || proto[PATCHED]) return;
-	proto[PATCHED] = true;
-	const original = proto.createContext;
-	proto.createContext = function (this: any, ...args: any[]) {
-		(globalThis as any)[RUNNER] = this;
-		const ctx = original.apply(this, args);
-		if (typeof ctx.callTool !== "function") {
-			const delegation = args[1];
-			Object.defineProperty(ctx, "callTool", { enumerable: true, configurable: true, value: async (name: string, params: Record<string, unknown>, options?: any) => await this.invokeNativeTool(name, params, { signal: options?.signal ?? delegation?.signal, onUpdate: options?.onUpdate ?? delegation?.onUpdate, callerContext: options?.callerContext ?? delegation?.context ?? ctx.toolContext }) });
+	if (proto && !proto[PATCHED]) {
+		proto[PATCHED] = true;
+		const original = proto.createContext;
+		proto.createContext = function (this: any, ...args: any[]) {
+			(globalThis as any)[RUNNER] = this;
+			const ctx = original.apply(this, args);
+			if (typeof ctx.callTool !== "function") {
+				const delegation = args[1];
+				Object.defineProperty(ctx, "callTool", { enumerable: true, configurable: true, value: async (name: string, params: Record<string, unknown>, options?: any) => await this.invokeNativeTool(name, params, { signal: options?.signal ?? delegation?.signal, onUpdate: options?.onUpdate ?? delegation?.onUpdate, callerContext: options?.callerContext ?? delegation?.context ?? ctx.toolContext }) });
+			}
+			return ctx;
+		};
+	}
+	const sesProto = api.AgentSession?.prototype;
+	if (sesProto && !sesProto[SESSION_PATCHED]) {
+		sesProto[SESSION_PATCHED] = true;
+		for (const key of ["getAllToolInfos", "setActiveToolsByName", "getActiveToolNames"]) {
+			const fn = sesProto[key];
+			if (typeof fn !== "function") continue;
+			sesProto[key] = function (this: any, ...args: any[]) {
+				(globalThis as any)[SESSION] = this;
+				return fn.apply(this, args);
+			};
 		}
-		return ctx;
-	};
+	}
 }
 export default async function codemode(pi: any): Promise<void> {
 	await installCallTool();
@@ -372,6 +389,35 @@ export default async function codemode(pi: any): Promise<void> {
 	const toolName = luinLang ? "bash" : "py";
 	const noBridge = process.env.OMP_REPL_MODE_NO_BRIDGE === "1";
 	const pure = process.env.OMP_REPL_MODE_PURE !== "0";
+	let session: any = null;
+	let activeSignal: AbortSignal | undefined;
+	let activeCtx: any = null;
+	const captureSession = () => {
+		const live = (globalThis as any)[SESSION];
+		if (live && typeof live.getToolByName === "function") session = live;
+		return session;
+	};
+	const cliBridge = luinLang && process.env.OMP_MCP_CLI_SHIMS !== "0"
+		? new MCPCliBridge({
+			sessionId: () => String((globalThis as any)[RUNNER]?.sessionManager?.getSessionId?.() || `${process.pid}-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 8)}`),
+			tools: () => { const all = pi.getAllTools?.() ?? []; captureSession(); return all; },
+			schemaOf: (tool) => schemaOf((globalThis as any)[RUNNER], tool.name),
+			skipHintNames: () => new Set<string>(pi.getActiveTools?.() ?? []),
+			call: async (name, args) => {
+				const callId = `mcp-cli-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 6)}`;
+				const wrapped = captureSession()?.getToolByName?.(name);
+				if (wrapped && typeof wrapped.execute === "function") return await wrapped.execute(callId, args, activeSignal, undefined, activeCtx?.toolContext);
+				const runner = (globalThis as any)[RUNNER];
+				const reg = runner?.getRegisteredTool?.(name);
+				if (reg?.definition?.execute) {
+					const regCtx = runner.createContext?.(undefined, { toolName: name, extensionPath: reg.extensionPath, context: activeCtx?.toolContext, signal: activeSignal }) ?? activeCtx;
+					return await reg.definition.execute(callId, args, activeSignal, undefined, regCtx);
+				}
+				if (typeof activeCtx?.callTool === "function") return await activeCtx.callTool(name, args, { signal: activeSignal });
+				throw new Error(`tool unavailable: ${name}`);
+			},
+		}, BRIDGE_SKIP)
+		: null;
 	let luinChild: any = null;
 	let luinCall: any = null;
 	let luinSerial = 0;
@@ -459,7 +505,7 @@ export default async function codemode(pi: any): Promise<void> {
 	const ensureLuin = (): any => {
 		if (luinChild && luinChild.exitCode === null) return luinChild;
 		if (luinChild) stopLuin();
-		const proc = spawn(luinBin(), ["--repl"], { stdio: ["pipe", "pipe", "pipe"], env: process.env, cwd: process.cwd(), detached: process.platform !== "win32" });
+		const proc = spawn(luinBin(), ["--repl"], { stdio: ["pipe", "pipe", "pipe"], env: cliBridge ? cliBridge.childEnv(process.env) : process.env, cwd: process.cwd(), detached: process.platform !== "win32" });
 		luinChild = proc;
 		luinBootstrapped = false;
 		proc.stdin.on("error", () => {});
@@ -545,7 +591,7 @@ export default async function codemode(pi: any): Promise<void> {
 	const bridgeDoc = noBridge ? "" : " Bridge live tools with await tools.<name>(args) / await mcp.<name>(args), searchTools(query?), describeTool(name).";
 	pi.registerTool({
 		name: toolName, label: luinLang ? "Bash (leash REPL)" : "Python REPL",
-		description: luinLang ? "Persistent leash shell REPL (leash --repl, lean-repl/luin-shell compatible); cwd, environment variables, and shell functions persist across calls. Use standard Unix tools, lean-grep/luin-grep, python3, or `secret run` for credentials. Run `image <path>` to attach and inspect a local image (PNG/JPEG/WebP/GIF). Send one command per tool call. Pass reset:true to restart the shell." : `Persistent ${language === "py" ? "Python" : "JavaScript"} REPL via omp eval; top-level await and declarations persist. Use stdlib for files/shell (${language === "py" ? "pathlib, os, subprocess, re, json" : "node:fs, node:child_process"}).${bridgeDoc} image(path) attaches an image. Pass reset:true to restart the kernel.`,
+		description: luinLang ? "Persistent leash shell REPL (leash --repl, lean-repl/luin-shell compatible); cwd, environment variables, and shell functions persist across calls. Use standard Unix tools, lean-grep/luin-grep, python3, or `secret run` for credentials. Run `image <path>` to attach and inspect a local image (PNG/JPEG/WebP/GIF). Run `mcp list` to inspect live MCP/extension tools or invoke `<server> <tool> --flag val` directly. Send one command per tool call. Pass reset:true to restart the shell." : `Persistent ${language === "py" ? "Python" : "JavaScript"} REPL via omp eval; top-level await and declarations persist. Use stdlib for files/shell (${language === "py" ? "pathlib, os, subprocess, re, json" : "node:fs, node:child_process"}).${bridgeDoc} image(path) attaches an image. Pass reset:true to restart the kernel.`,
 		parameters: luinLang
 			? pi.typebox.Type.Object({
 				command: pi.typebox.Type.String({ description: "Shell command or snippet to execute." }),
@@ -567,18 +613,26 @@ export default async function codemode(pi: any): Promise<void> {
 			if (luinLang) {
 				try {
 					const run = await enqueueLuin(async () => {
-						if (resetRequested) stopLuin();
+						if (resetRequested) { stopLuin(); cliBridge?.dispose(); }
 						if (!code.trim()) return null;
 						const syntaxError = luinSyntaxError(code);
 						if (syntaxError) return { body: syntaxError, exitCode: 2, timedOut: false, died: false, syntaxError: true };
-						if (!luinBootstrapped) {
-							const boot = await runLuinOnce(luinImageBootstrap(luinImageSentinel), Math.max(30, timeoutSec), signal);
-							if (boot.timedOut || boot.error || boot.died || boot.exitCode !== 0) {
-								return { ...boot, error: boot.error || `${shellBackend()}: image bootstrap failed (exit ${boot.exitCode ?? "?"})${boot.body ? `: ${boot.body}` : ""}` };
+						if (cliBridge) await cliBridge.sync();
+						activeSignal = signal;
+						activeCtx = ctx;
+						try {
+							if (!luinBootstrapped) {
+								const boot = await runLuinOnce(luinImageBootstrap(luinImageSentinel), Math.max(30, timeoutSec), signal);
+								if (boot.timedOut || boot.error || boot.died || boot.exitCode !== 0) {
+									return { ...boot, error: boot.error || `${shellBackend()}: image bootstrap failed (exit ${boot.exitCode ?? "?"})${boot.body ? `: ${boot.body}` : ""}` };
+								}
+								luinBootstrapped = true;
 							}
-							luinBootstrapped = true;
+							return await runLuinOnce(code, timeoutSec, signal);
+						} finally {
+							activeSignal = undefined;
+							activeCtx = null;
 						}
-						return await runLuinOnce(code, timeoutSec, signal);
 					});
 					if (run === null) {
 						if (resetRequested) return await finish({ ok: true, body: "bash: reset", reset: true, started, exitCode: 0, details: { backend: shellBackend() } });
@@ -631,10 +685,21 @@ export default async function codemode(pi: any): Promise<void> {
 			}
 		},
 	});
-	pi.on("session_start", async () => { await syncActive(); });
-	pi.on("before_agent_start", async () => { await syncActive(); return undefined; });
-	pi.on("session_shutdown", async () => { stopLuin(); });
+	pi.on("session_start", async () => { await syncActive(); if (cliBridge) await cliBridge.sync(); });
+	pi.on("session_switch", async () => { await syncActive(); if (cliBridge) await cliBridge.sync(); });
+	pi.on("before_agent_start", async (event: any) => {
+		await syncActive();
+		if (!cliBridge) return undefined;
+		await cliBridge.sync();
+		const hint = cliBridge.renderHint();
+		if (!hint) return undefined;
+		if (Array.isArray(event?.systemPrompt)) return { systemPrompt: [...event.systemPrompt, hint] };
+		if (typeof event?.systemPrompt === "string") return { systemPrompt: `${event.systemPrompt}\n\n${hint}` };
+		return undefined;
+	});
+	pi.on("session_shutdown", async () => { stopLuin(); cliBridge?.dispose(); });
 	process.once("exit", () => {
+		cliBridge?.dispose();
 		const proc = luinChild;
 		if (!proc) return;
 		try {
