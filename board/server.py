@@ -446,7 +446,11 @@ class Server:
                 self._threads = [thread for thread in self._threads if thread.is_alive()]
                 thread = threading.Thread(target=self._run_conn, args=(conn,), daemon=True)
                 self._threads.append(thread)
-            thread.start()
+            try:
+                thread.start()
+            except RuntimeError as exc:
+                log(f"cannot serve connections, exiting: {exc}")
+                os._exit(1)
 
     def _run_conn(self, conn):
         try:

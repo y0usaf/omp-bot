@@ -1,5 +1,6 @@
 import json
 import os
+import resource
 import signal
 import secrets
 import shutil
@@ -237,6 +238,23 @@ class Harness:
             return int(row[0])
         finally:
             conn.close()
+
+
+class ThreadLimitTests(unittest.TestCase):
+    def setUp(self):
+        self.h = Harness()
+
+    def tearDown(self):
+        self.h.close()
+
+    def test_exits_when_no_thread_can_start(self):
+        time.sleep(0.3)
+        resource.prlimit(self.h.proc.pid, resource.RLIMIT_NPROC, (1, 1))
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.connect(self.h.sock)
+            self.assertEqual(self.h.proc.wait(timeout=5), 1)
+        self.h.restart()
+        self.assertTrue(self.h.post("Alpha", topic="t/limit", body="back")["ok"])
 
 
 class PostReplayTests(unittest.TestCase):
