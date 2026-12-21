@@ -178,10 +178,11 @@ def serve_env(base):
 class Serve:
     def __init__(self, base, fixtures=ROOT, env=None):
         self.base = base
-        for sub in ("cfg", "cfg/plugins", "state", "run", "xdg/state", "xdg/cache", "xdg/data", "xdg/config", "tmp", "out", "fx/tern", "fx/plugins"):
+        for sub in ("cfg", "cfg/plugins", "state", "run", "xdg/state", "xdg/cache", "xdg/data", "xdg/config", "tmp", "out", "fx/tern", "fx/plugins", "fx/tern-plugins"):
             os.makedirs(os.path.join(base, sub), exist_ok=True)
-        if not os.path.lexists(os.path.join(base, "fx/plugins/fixtures")):
-            os.symlink(fixtures, os.path.join(base, "fx/plugins/fixtures"))
+        for link in ("fx/plugins/fixtures", "fx/tern-plugins/fixtures"):
+            if not os.path.lexists(os.path.join(base, link)):
+                os.symlink(fixtures, os.path.join(base, link))
         with open(os.path.join(base, "cfg/settings.json"), "w", encoding="utf-8") as fh:
             json.dump({"plugins_disabled": ["chime", "agent-tabs"], "tabs": "Vertical", "tabs_autohide": False, "layout": "Dock", "ui_font_size": 18, "font_size": 22}, fh)
         with open(os.path.join(base, "state/bots.json"), "w", encoding="utf-8") as fh:
@@ -415,7 +416,7 @@ while :; do
 done
 """
 MOODS = ("thinking", "streaming", "working", "searching", "writing", "sending", "pending", "blocked", "stumbled", "failed", "finished", "sleepy", "poke-nod")
-BODIES = ("streaming", "working", "blocked", "failed", "finished", "sleepy")
+BODIES = ("streaming", "working", "blocked", "failed", "finished")
 
 
 class Driven(Serve):
@@ -609,7 +610,7 @@ class MoodTest(unittest.TestCase):
         self.assertEqual(serve.lloyd()["base"], "blocked")
         self.assertFalse(serve.shot("react", "blocked"), "a bot that needs you reacted instead")
 
-    def test_idle_fidgets_by_name_and_holds_still_in_still_mode(self):
+    def test_idle_and_settled_sleepy_hold_still_while_working_moves(self):
         serve = self.serve("light", roster=["Lloyd", "Robert"])
         serve.ctl("tab", "new")
         serve.ctl("rename", "Robert")
@@ -618,34 +619,33 @@ class MoodTest(unittest.TestCase):
         serve.say("mood idle", "idle")
         seen = serve.moods()
         self.assertIn("Robert", seen)
-        self.assertNotEqual(seen["Lloyd"]["fidget"], seen["Robert"]["fidget"], "two bots fidget alike")
-        period = seen["Lloyd"]["fidget"]["period"]
-        samples = []
-        for ms in range(0, period * 1000, 250):
+        self.assertNotIn("fidget", seen["Lloyd"])
+        idle_poses = set()
+        for ms in range(0, 30000, 1000):
             serve.ctl("motion-at", str(ms))
             pose, found = serve.look("idle-" + str(ms))
             self.assertEqual(found, 1, "idle shows " + str(found) + " sprite tiles")
-            samples.append((ms, pose))
-        poses = {pose for _, pose in samples}
-        self.assertGreaterEqual(len(poses), 2, "an idle bot never fidgets in a whole period")
-        rest = max(poses, key=lambda p: sum(1 for _, got in samples if got == p))
-        moved = [ms for ms, pose in samples if pose != rest]
-        repeat = set()
-        for ms in (moved[0], moved[-1]):
-            serve.ctl("motion-at", str(ms + 10 * period * 1000))
-            pose, found = serve.look("idle2-" + str(ms))
-            self.assertEqual(found, 1, "idle repeat shows " + str(found) + " sprite tiles")
-            repeat.add(pose)
+            idle_poses.add(pose)
         serve.ctl("thaw")
-        self.assertTrue(any(pose != rest for pose in repeat), "an idle bot stopped fidgeting without a periodic faces rewrite")
-        calm = self.serve("light", still=True)
-        calm.say("mood idle", "idle")
-        still = set()
-        for ms in range(0, period * 1000, 2000):
-            calm.ctl("motion-at", str(ms))
-            still.add(calm.look("calm-" + str(ms))[0])
-        calm.ctl("thaw")
-        self.assertEqual(len(still), 1, "an idle bot fidgets in still mode")
+        self.assertEqual(len(idle_poses), 1, "an idle bot animates at rest")
+        serve.say("mood sleepy", "sleepy")
+        sleep_poses = set()
+        for ms in range(3000, 13000, 1000):
+            serve.ctl("motion-at", str(ms))
+            pose, found = serve.look("sleep-" + str(ms))
+            self.assertEqual(found, 1, "sleepy shows " + str(found) + " sprite tiles")
+            sleep_poses.add(pose)
+        serve.ctl("thaw")
+        self.assertEqual(len(sleep_poses), 1, "a settled sleepy bot breathes infinitely")
+        serve.say("mood working", "working")
+        work_poses = set()
+        for ms in range(500, 4500, 500):
+            serve.ctl("motion-at", str(ms))
+            pose, found = serve.look("work-" + str(ms))
+            self.assertEqual(found, 1, "working shows " + str(found) + " sprite tiles")
+            work_poses.add(pose)
+        serve.ctl("thaw")
+        self.assertGreaterEqual(len(work_poses), 2, "a working bot lost its turn animation")
 
     def test_tern_states_show_without_the_mood_bridge(self):
         serve = self.serve("light", still=True)

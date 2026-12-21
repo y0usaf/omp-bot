@@ -565,15 +565,14 @@ local function state_anim(manifest: any, shape: string, st: string, work: string
 		intro = { "rest>Streaming_A" }
 		loop = { "Streaming_A" }
 	elseif st == "idle" then
-		intro = {}
-		loop = { "rest" }
+		return nil
 	else
 		local prog = manifest.programs[moods.programs[st] or st]
 		if not prog then
 			return nil
 		end
 		intro = prog.intro
-		loop = st == "sleepy" and {} or prog.loop
+		loop = prog.loop
 	end
 	local anims = {}
 	local at = 0
@@ -582,9 +581,6 @@ local function state_anim(manifest: any, shape: string, st: string, work: string
 		local d = seg.frames / manifest.fps
 		anims[#anims + 1] = seg.name .. " " .. num(d) .. "s linear " .. num(at) .. "s 1 forwards"
 		at += d
-	end
-	if st == "sleepy" then
-		anims[#anims + 1] = moods.asleep(shape, at)
 	end
 	for _, key in ipairs(loop) do
 		local seg = manifest.segments[key]
@@ -894,9 +890,7 @@ local function show_avatars(bots: { Bot })
 	end
 	if next(by_shape) ~= nil then
 		rules[#rules + 1] =
-			":root:not(#bot):not(#mk):not(#mk2) .sf-paused .sf-dock .sf-col[data-role^='omp.bot.mark.live/']::before, :root:not(#bot):not(#mk):not(#mk2) .sf-paused .sf-dock .sf-col[data-role^='omp.bot.mark.live/']::after { animation-play-state: paused !important; }"
-		rules[#rules + 1] =
-			":root:not(#bot):not(#mk):not(#mk2) .sf-covered .sf-dock .sf-col[data-role^='omp.bot.mark.live/']::before, :root:not(#bot):not(#mk):not(#mk2) .sf-covered .sf-dock .sf-col[data-role^='omp.bot.mark.live/']::after { animation-play-state: running !important; }"
+			":root:not(#bot):not(#mk):not(#mk2) :is(.sf-paused, .sf-hibernated, .sf-covered) .sf-dock .sf-col[data-role^='omp.bot.mark.live/']::before, :root:not(#bot):not(#mk):not(#mk2) :is(.sf-paused, .sf-hibernated, .sf-covered) .sf-dock .sf-col[data-role^='omp.bot.mark.live/']::after { animation-play-state: paused !important; }"
 		local fixed_var =
 			"animation: none; background-image: var(--mk-still); background-size: 1em 1em; background-position: 0 0; opacity: 1 !important;"
 		local hi = ":root:not(#bot):not(#mk):not(#mk2):not(#mk4) "
@@ -1853,17 +1847,6 @@ local function show_faces(cx: WindowCx?, full: (boolean | number)?)
 						.. " }"
 					own[#own + 1] = w_at(":root.sf-still:not(#bot):not(#mk):not(#mk3) ") .. " { " .. held .. " }"
 				end
-				local fidget = moods.idle(card)
-				if fidget then
-					local _, _, live_sel, top_dock = bot_sels(bot.name)
-					own[#own + 1] = LOOKED
-						.. live_sel
-						.. ", "
-						.. top_sels(LOOKED, top_dock, "")
-						.. " { --mk-a-idle: "
-						.. fidget
-						.. "; }"
-				end
 				panes[pane.pane] = table.concat(own, "\n")
 			end
 		end
@@ -2697,7 +2680,6 @@ local function swarm_tick()
 	pcall(show_swarm)
 	swarm_timer = tern.timer(1000, swarm_tick)
 end
-show_swarm()
 tern.on("unload", function()
 	if swarm_timer then
 		swarm_timer:cancel()
@@ -2713,7 +2695,10 @@ tern.on("unload", function()
 	end
 	pending_events = {}
 end)
-swarm_timer = tern.timer(1000, swarm_tick)
+if not IS_WINDOWS and SWARM ~= "" then
+	show_swarm()
+	swarm_timer = tern.timer(1000, swarm_tick)
+end
 
 local ready = false
 local function ensure_ready()

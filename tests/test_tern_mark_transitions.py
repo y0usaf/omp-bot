@@ -274,8 +274,8 @@ class MarkTransitionTest(unittest.TestCase):
         still = [name for name, n in moved.items() if n < len(STATES)]
         self.assertEqual(still, [], "marks that never show their new state")
 
-    def test_an_idle_bot_under_the_chat_fidgets_on_its_sidebar_loop(self):
-        base = tempfile.mkdtemp(prefix="omp-chat-fidget-")
+    def test_idle_and_settled_sleepy_under_the_chat_hold_still(self):
+        base = tempfile.mkdtemp(prefix="omp-chat-idle-")
         self.addCleanup(shutil.rmtree, base, True)
         serve = Driven(base)
         self.addCleanup(serve.close)
@@ -293,17 +293,26 @@ class MarkTransitionTest(unittest.TestCase):
             if os.path.exists(path):
                 with open(path, encoding="utf-8") as fh:
                     moods = json.load(fh)
-        fidget = moods["Lloyd"]["fidget"]
+        self.assertNotIn("fidget", moods["Lloyd"])
         serve.ctl("wait", "6000")
         rect = serve.ctl("dump", "[data-role^='omp.bot.mark.live/Lloyd/']")["elements"][0]["rect"]
         scale = serve.ctl("dump", "html")["header"]["viewport"]["deviceScaleFactor"]
         poses = set()
-        for ms in range(0, fidget["period"] * 1000, 250):
+        for ms in range(0, 30000, 1000):
             serve.ctl("motion-at", str(ms))
             png = serve.ctl("shot", "chat-idle-%d" % ms)["png"]
             poses.add(tuple(tuple(row) for row in side.ink_mask(png, rect, scale)))
         serve.ctl("thaw")
-        self.assertGreaterEqual(len(poses), 2, "the bot under the chat stands still for a whole fidget period of its sidebar mark")
+        self.assertEqual(len(poses), 1, "an idle bot under the chat animates at rest")
+        serve.say("b/c/sleepy")
+        serve.landed("b/c/sleepy", 1)
+        sleep_poses = set()
+        for ms in range(3000, 13000, 1000):
+            serve.ctl("motion-at", str(ms))
+            png = serve.ctl("shot", "chat-sleep-%d" % ms)["png"]
+            sleep_poses.add(tuple(tuple(row) for row in side.ink_mask(png, rect, scale)))
+        serve.ctl("thaw")
+        self.assertEqual(len(sleep_poses), 1, "a settled sleepy bot under the chat breathes infinitely")
 
     @unittest.skipUnless(OMP, "omp is not on PATH")
     def test_a_failed_turn_keeps_its_face_until_the_next_input(self):

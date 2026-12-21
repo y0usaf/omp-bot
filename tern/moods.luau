@@ -27,9 +27,6 @@ local GATED: { [string]: boolean } = { idle = true, sleepy = true, greet = true,
 local SHOTS: { [string]: string } = { greet = "poke-spin", react = "poke-bounce" }
 local PROGRAMS: { [string]: string } = { pending = "waiting", stumbled = "failed", sleepy = "settle" }
 local ROWS = 3
-local FIDGETS = { "poke-nod", "poke-bounce" }
-local PERIODS = { 17, 23, 29 }
-local BREATH_S = 4.6
 local MARKS = ":is(#tabbar, #sidebar, #banners) .tn-dk-c"
 local ROOT = ":root:not(#bot):not(#mk):not(#mk3):not(#mk4) "
 local STILL = ":root.sf-still:not(#bot):not(#mk):not(#mk3):not(#mk4) "
@@ -59,7 +56,7 @@ local minds: { [string]: Mind } = {}
 local sheets: { [string]: string } = {}
 local made: { [string]: { [string]: boolean } } = {}
 local extra: { [string]: { string } } = {}
-local cache: { [string]: { key: string, flip: boolean, at: number, idle: string?, text: { string } } } = {}
+local cache: { [string]: { key: string, flip: boolean, at: number, text: { string } } } = {}
 
 local function num(n: number): string
 	return string.format("%.6g", n)
@@ -141,12 +138,6 @@ local function flush()
 		tern.css("moods-" .. shape, table.concat(extra[shape], "\n"))
 	end
 	dirty = {}
-end
-
-local function keyframes(shape: string, id: string, kf: string, flip: boolean): string
-	add(shape, id, "@keyframes " .. id .. kf)
-	add(shape, id .. "-b", "@keyframes " .. id .. "-b" .. kf)
-	return flip and id .. "-b" or id
 end
 
 local function twin(shape: string, name: string, flip: boolean): string
@@ -298,29 +289,9 @@ local function effective(name: string, now: number): (string, number)
 	return list[1].mood, list[1].at
 end
 
-local function fidget(name: string): (string, number, number)
-	local h = deps.hash(name .. ":fidget")
-	local clip = FIDGETS[h % #FIDGETS + 1]
-	local period = PERIODS[(h // 7) % #PERIODS + 1]
-	return clip, period, ((h // 97) % (period * 1000)) / 1000
-end
-
 local function variant(name: string, manifest: any): string
 	local chain = manifest.chains and manifest.chains.working or { "Working_A" }
 	return chain[deps.hash(name .. ":work") % #chain + 1]
-end
-
-local function fidget_next(name: string, shape: string, after: number): (number, number, any)
-	local manifest = deps.manifest(shape)
-	local clip, period, offset = fidget(name)
-	local seg = manifest.segments[clip .. ":intro"]
-	if not seg then
-		return after, 0, nil
-	end
-	local d = seg.frames / manifest.fps
-	local lead = period - d - offset
-	local k = math.ceil(((after - deps.epoch) / 1000 - lead) / period)
-	return deps.epoch + (k * period + lead) * 1000, d, seg
 end
 
 local function next_change(now: number): number?
@@ -333,58 +304,6 @@ local function next_change(now: number): number?
 		end
 	end
 	return soon
-end
-
-local function fidget_loop(shape: string, clip: string, period: number, flip: boolean): string?
-	local manifest = deps.manifest(shape)
-	local seg = manifest.segments[clip .. ":intro"]
-	local raw = seg and body(shape, seg.name)
-	if not (seg and raw) then
-		return nil
-	end
-	local d = seg.frames / manifest.fps
-	local stops = {}
-	for pct, decl in raw:gmatch("([%d%.]+)%%%s*(%b{})") do
-		local p = tonumber(pct)
-		if p and p < 100 then
-			stops[#stops + 1] = num(p * d / period) .. "%" .. decl
-		end
-	end
-	if #stops == 0 then
-		return nil
-	end
-	local rest = '{background-image:url("marks/'
-		.. shape
-		.. '/rest.svgz");background-size:1em 1em;background-position:0em 0em;animation-timing-function:step-end}'
-	stops[#stops + 1] = num(100 * d / period) .. "%" .. rest
-	stops[#stops + 1] = "100%" .. rest
-	return keyframes(
-		shape,
-		"omp-bot-fidget-" .. shape .. "-" .. clip .. "-" .. tostring(period),
-		"{" .. table.concat(stops) .. "}",
-		flip
-	)
-end
-
-local function breath(shape: string, flip: boolean): string?
-	local manifest = deps.manifest(shape)
-	local seg = manifest.segments["settle:loop"]
-	local raw = seg and body(shape, seg.name)
-	local image = raw and raw:match('url%("([^"]+)"%)')
-	if not image then
-		return nil
-	end
-	local frame = 'background-image:url("' .. image .. '");animation-timing-function:ease-in-out;'
-	return keyframes(
-		shape,
-		"omp-bot-breathe-" .. shape,
-		"{0%,100%{"
-			.. frame
-			.. "background-size:1em 1em;background-position:0em 0em}50%{"
-			.. frame
-			.. "background-size:1.05em 0.93em;background-position:-0.025em 0.07em}}",
-		flip
-	)
 end
 
 local function program(manifest: any, mood: string, name: string): ({ string }?, { string }?)
@@ -413,31 +332,11 @@ local function phase_anims(
 	local manifest = deps.manifest(shape)
 	local out = {}
 	if mood == "idle" then
-		local clip, period, offset = fidget(name)
-		local id = fidget_loop(shape, clip, period, flip)
-		if id then
-			local seg = manifest.segments[clip .. ":intro"]
-			local d = seg.frames / manifest.fps
-			local lead = period - d - offset
-			local delay: number
-			if start > 0 then
-				local at = fidget_next(name, shape, now + start * 1000)
-				delay = (at - now) / 1000
-			else
-				delay = -(((now - deps.epoch) / 1000 - lead) % period)
-			end
-			out[1] = id .. " " .. num(period) .. "s linear " .. num(delay) .. "s infinite"
-		end
 		return out
 	end
-	local intro, loop
-	if mood == "sleepy" then
-		intro, loop = manifest.programs.settle and manifest.programs.settle.intro or {}, {}
-	else
-		intro, loop = program(manifest, mood, name)
-		if not (intro and loop) then
-			return out
-		end
+	local intro, loop = program(manifest, mood, name)
+	if not (intro and loop) then
+		return out
 	end
 	local at = start
 	for _, key in ipairs(intro :: { string }) do
@@ -446,12 +345,7 @@ local function phase_anims(
 		out[#out + 1] = twin(shape, seg.name, flip) .. " " .. num(d) .. "s linear " .. num(at) .. "s 1 forwards"
 		at += d
 	end
-	if mood == "sleepy" then
-		local id = breath(shape, flip)
-		if id and last then
-			out[#out + 1] = id .. " " .. num(BREATH_S) .. "s ease-in-out " .. num(at) .. "s infinite"
-		end
-	elseif last then
+	if last then
 		for _, key in ipairs(loop :: { string }) do
 			local seg = manifest.segments[key]
 			out[#out + 1] = twin(shape, seg.name, flip)
@@ -459,7 +353,9 @@ local function phase_anims(
 				.. num(seg.frames / manifest.fps)
 				.. "s linear "
 				.. num(at)
-				.. "s infinite forwards"
+				.. "s "
+				.. (seg.frames > 1 and "infinite" or "1")
+				.. " forwards"
 		end
 	end
 	return out
@@ -594,8 +490,7 @@ local function rules(name: string, shape: string, card: string, now: number, res
 	local text = fallback(shape, card, flip, now)
 	local own = build(name, shape, card, list, now, flip)
 	table.move(own, 1, #own, #text + 1, text)
-	local idle = (not STILL_ON) and phase_anims(shape, name, "idle", 0, true, now, flip)[1] or nil
-	cache[card] = { key = table.concat(key, "|"), flip = flip, at = now, idle = idle, text = text }
+	cache[card] = { key = table.concat(key, "|"), flip = flip, at = now, text = text }
 	return text
 end
 
@@ -603,18 +498,9 @@ local function forget(card: string)
 	cache[card] = nil
 end
 
-local function idle(card: string): string?
-	return cache[card] and cache[card].idle
-end
-
 local function stamp(card: string): (boolean, number)
 	local got = cache[card]
 	return got ~= nil and got.flip, got and got.at or deps.epoch
-end
-
-local function asleep(shape: string, at: number): string?
-	local id = breath(shape, false)
-	return id and (id .. " " .. num(BREATH_S) .. "s ease-in-out " .. num(at) .. "s infinite")
 end
 
 local function working(name: string, shape: string, flip: boolean): (string?, number)
@@ -630,14 +516,12 @@ local function snapshot(now: number): { [string]: any }
 	local out = {}
 	for name, m in minds do
 		local mood, since = effective(name, now)
-		local clip, period, offset = fidget(name)
 		out[name] = {
 			mood = mood,
 			at = since,
 			since = m.since,
 			base = base_of(m, now),
 			bridged = m.bridged,
-			fidget = { clip = clip, period = period, offset = offset },
 			working = variant(name, deps.manifest(m.shape)),
 		}
 	end
@@ -666,9 +550,7 @@ return {
 	frame = frame,
 	body = body,
 	whole = whole,
-	idle = idle,
 	stamp = stamp,
-	asleep = asleep,
 	variant = variant,
 	working = working,
 	programs = PROGRAMS,

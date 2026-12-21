@@ -14,8 +14,8 @@
 .tv-dock:has(> .sf-dock > .sf-col > .sf-col[data-role^='omp.bot.top/']) ~ .tv-fx::before { color: transparent; background-color: transparent; }
 .tv-dock:has(> .sf-dock > .sf-col > .sf-col[data-role^='omp.bot.top/']) ~ .tv-layer::after,
 .tv-dock:has(> .sf-dock > .sf-col > .sf-col[data-role^='omp.bot.top/']) ~ .tv-fx::after { content: ''; order: -1; position: relative; z-index: 4; top: calc(8em / 44); left: calc(-2.5em / 44); width: 1em; height: 1em; margin-right: -1em; font-size: calc(44px * var(--tn-zoom, 1)); background-repeat: no-repeat; background-size: 1em 1em; background-position: 0 0; pointer-events: none; }
-:root:not(#bot):not(#mk):not(#mk2):not(#mk3) .tv-dock:has(> .sf-paused) ~ .tv-layer::after,
-:root:not(#bot):not(#mk):not(#mk2):not(#mk3) .tv-dock:has(> .sf-paused) ~ .tv-fx::after { animation-play-state: paused !important; }
+:root:not(#bot):not(#mk):not(#mk2):not(#mk3) .tv-dock:has(> :is(.sf-paused, .sf-hibernated, .sf-covered)) ~ .tv-layer::after,
+:root:not(#bot):not(#mk):not(#mk2):not(#mk3) .tv-dock:has(> :is(.sf-paused, .sf-hibernated, .sf-covered)) ~ .tv-fx::after { animation-play-state: paused !important; }
 :root:not(#bot):not(#mk):not(#mk2) .tv-dock:has(> .sf-dock > .sf-col > .sf-col[data-role^='omp.bot.top/']) ~ .tv-layer::after { animation: var(--mk-now, none); opacity: 1; }
 :root:not(#bot):not(#mk):not(#mk2) .tv-dock:has(> .sf-dock > .sf-col > .sf-col[data-role^='omp.bot.top/']) ~ .tv-fx::after { animation: none; opacity: 0; }
 :root:not(#bot):not(#mk):not(#mk2) .tv-dock:has(> .sf-dock > .sf-col > .sf-row[data-role^='omp.bot.chat.'] > .sf-col[data-role^='omp.bot.mark.live/'][data-role*='/b/']) ~ .tv-layer::after,
