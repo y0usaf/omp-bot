@@ -1670,6 +1670,18 @@ local function is_local_tab(tab: any, sessions: { [number]: boolean }?, panes: {
 	return true
 end
 
+local function pane_key(id: number): string
+	if id < 4503599627370496 then
+		return string.format("%.0f", id)
+	end
+	local hi = (math.floor(id / 70368744177664) % 64) * 16777216 + math.floor(id / 1048576) % 67108864
+	local a1, a0 = math.floor(hi / 10000000), hi % 10000000
+	local l0 = a0 * 4967296 + id % 1048576
+	local l1 = a1 * 4967296 + a0 * 429 + math.floor(l0 / 10000000)
+	local l2 = a1 * 429 + math.floor(l1 / 10000000)
+	return string.format("%.0f%07.0f%07.0f", l2, l1 % 10000000, l0 % 10000000)
+end
+
 local function is_local_pane(pane: any, panes: { [number]: boolean }?): boolean
 	if panes then
 		return panes[pane.pane] == true
@@ -1763,7 +1775,7 @@ local function show_faces(cx: WindowCx?, full: (boolean | number)?)
 			or (IS_WINDOWS and pane.title and by_name[pane.title] or nil)
 			or (is_local_pane(pane, local_panes) and pane_owner[pane.pane] or nil)
 		if bot then
-			local card = "[data-pane='" .. pane.pane .. "']"
+			local card = "[data-pane='" .. pane_key(pane.pane) .. "']"
 			cards[#cards + 1] = card
 			local selector = ":is(#tabbar, #sidebar, #banners) .tn-dk-c" .. card
 			local img = look_image(bot.name)
@@ -1874,16 +1886,16 @@ local function show_faces(cx: WindowCx?, full: (boolean | number)?)
 	for id, was in pane_faces do
 		if not panes[id] then
 			pane_faces[id] = nil
-			moods.forget("[data-pane='" .. id .. "']")
+			moods.forget("[data-pane='" .. pane_key(id) .. "']")
 			if was ~= "" then
-				tern.css("faces-" .. id, "")
+				tern.css("faces-" .. pane_key(id), "")
 			end
 		end
 	end
 	for id, own in panes do
 		if pane_faces[id] ~= own then
 			pane_faces[id] = own
-			tern.css("faces-" .. id, own)
+			tern.css("faces-" .. pane_key(id), own)
 		end
 	end
 	if mood_timer then
