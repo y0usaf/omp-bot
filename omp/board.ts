@@ -18,7 +18,8 @@ const WAKE_FIRST_MS = 5000;
 const RETRY_MIN_MS = 30000;
 const RETRY_MAX_MS = 30 * 60000;
 const TIMEOUT_MS = 10000;
-const TTL_MS = 600_000;
+const TTL_MS = 1_800_000;
+const TTL_MAX = 3_600_000;
 const TRIES = 3;
 
 const value = input => (typeof input === "string" ? input : input === undefined || input === null ? "" : String(input));
@@ -514,7 +515,7 @@ const CLAIM_SCHEMA = {
 	required: ["unit"],
 	properties: {
 		unit: { type: "string", description: "Work unit, e.g. swarm/luin:item3 or swarm/luin/run=r7:item3." },
-		ttl_ms: { type: "integer", minimum: 1000, maximum: 600000, description: "Lease length in ms (default 600000)." },
+		ttl_ms: { type: "integer", minimum: 1000, maximum: TTL_MAX, description: `Lease length in ms (default ${TTL_MS}).` },
 		reopen: { type: "boolean", description: "Reopen a unit you finished, instead of acquiring it." },
 	},
 };
@@ -628,7 +629,7 @@ function register(pi) {
 				const topic = topicOf(unit);
 				const state = agent(ctx);
 				const held = state.leases.get(unit);
-				const request: Record<string, unknown> = { op: "claim", topic, unit, holder_id: holderId(ctx), ttl_ms: clamp(params?.ttl_ms, 1000, 600000, TTL_MS) };
+				const request: Record<string, unknown> = { op: "claim", topic, unit, holder_id: holderId(ctx), ttl_ms: clamp(params?.ttl_ms, 1000, TTL_MAX, TTL_MS) };
 				if (params?.reopen === true) request.reopen = true;
 				else if (held && held.until > Date.now()) request.epoch = held.epoch;
 				const answer = await call(request, signal);

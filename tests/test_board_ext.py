@@ -289,11 +289,11 @@ class BoardExtensionTests(unittest.TestCase):
         self.assertEqual(res["bigPosts"], 6)
         self.assertGreater(res["bigBytes"], 15000)
 
-    def test_board_claim_default_ttl_is_600s(self):
+    def test_board_claim_default_ttl_is_1800s(self):
         res = self.run_scenario("board_claim_default_ttl")
         self.assertTrue(res["ok"], res)
-        self.assertGreaterEqual(res["ttlMs"], 590000)
-        self.assertLessEqual(res["ttlMs"], 610000)
+        self.assertGreaterEqual(res["ttlMs"], 1790000)
+        self.assertLessEqual(res["ttlMs"], 1810000)
 
 
 class RelaunchTests(unittest.TestCase):

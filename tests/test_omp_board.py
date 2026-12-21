@@ -964,8 +964,8 @@ class SpecDeltaEdgeTests(unittest.TestCase):
         self.assertLessEqual(short["lease_until"] - now, 5000)
         long_lease = self.h.claim("Alpha", unit="t/ttl:long", holder_id=mint_ulid(), ttl_ms=10 ** 9)
         self.assertTrue(long_lease["acquired"])
-        self.assertGreaterEqual(long_lease["lease_until"] - now, 599000)
-        self.assertLessEqual(long_lease["lease_until"] - now, 601000)
+        self.assertGreaterEqual(long_lease["lease_until"] - now, 3599000)
+        self.assertLessEqual(long_lease["lease_until"] - now, 3601000)
 
     def test_claim_mine_requires_holder_id_fence(self):
         hid = mint_ulid()
