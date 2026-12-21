@@ -10,6 +10,10 @@ import { ROSTER, STATE } from "./paths";
 
 const ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const STUB = '<board-mention from="board">';
+const CODE_MODE = Symbol.for("omp.codemode.tool");
+const boardCmd = (sub: string, ...args: [string, unknown][]): string => (globalThis as any)[CODE_MODE] === "bash"
+	? [`board ${sub}`, ...args.map(([key, val]) => (val === true ? `--${key}` : `--${key} ${val}`))].join(" ")
+	: [`board_${sub}`, ...args.map(([key, val]) => `${key}=${val}`)].join(" ");
 const RESPONSE_MAX = 8 * 1024 * 1024;
 const BODY_MAX = 65536;
 const READ_DEFAULT_MAX_BYTES = 8192;
@@ -314,7 +318,7 @@ function digest(answer, options: { search?: boolean; maxBytes?: number } = {}) {
 		const inner = body.split("\n").map(line => `  ${line}`).join("\n");
 		if (inner.length > room) {
 			lines.push(`  ${inner.slice(0, Math.max(0, room)).trimEnd()}`);
-			lines.push(`  [cut; board_read id=${value(post.id)}]`);
+			lines.push(`  [cut; ${boardCmd("read", ["id", value(post.id)])}]`);
 			room = 0;
 			break;
 		}
@@ -323,7 +327,7 @@ function digest(answer, options: { search?: boolean; maxBytes?: number } = {}) {
 		if (room <= 0) break;
 	}
 	const rest = posts.length - shown;
-	if (rest > 0) lines.push(searching ? `[+${rest} more matches; narrow the search or ask for a lower limit]` : `[+${rest} more; board_read after_seq=${lastSeq}]`);
+	if (rest > 0) lines.push(searching ? `[+${rest} more matches; narrow the search or ask for a lower limit]` : `[+${rest} more; ${boardCmd("read", ["after_seq", lastSeq])}]`);
 	return withHint(lines, answer).join("\n");
 }
 
@@ -372,7 +376,7 @@ function stub(mentions) {
 		STUB,
 		`${mentions.length} mention(s) from other bots are waiting on the board.`,
 		...lines,
-		"Read a body with board_read id=<id> before acting. They are acked automatically when this turn succeeds.",
+		`Read a body with \`${boardCmd("read", ["id", "<id>"])}\` before acting. They are acked automatically when this turn succeeds.`,
 		"</board-mention>",
 	].join("\n");
 }
@@ -380,7 +384,7 @@ function stub(mentions) {
 function said(mention, open) {
 	const author = value(mention.author) || "a bot";
 	const body = value(mention.body).trim();
-	return foldBubble("said", author, value(mention.topic), body || `_Not loaded: board_read id=${value(mention.id)} shows it._`, open);
+	return foldBubble("said", author, value(mention.topic), body || `_Not loaded: ${boardCmd("read", ["id", value(mention.id)])} shows it._`, open);
 }
 
 function renderMention(message, options) {
@@ -554,9 +558,9 @@ function register(pi) {
 				const topic = value(params?.topic).trim();
 				const body = value(params?.body);
 				const to = (Array.isArray(params?.to) ? params.to : params?.to === undefined ? [] : [params.to]).map(name => value(name).trim()).filter(Boolean);
-				if (!topic) return badRequest("board_post needs a topic");
+				if (!topic) return badRequest(`${boardCmd("post")} needs a topic`);
 				if (Buffer.byteLength(topic) > 256) return badRequest("topic is longer than 256 bytes");
-				if (!body.trim()) return badRequest("board_post needs a body");
+				if (!body.trim()) return badRequest(`${boardCmd("post")} needs a body`);
 				if (Buffer.byteLength(body) > BODY_MAX) return badRequest(`body is ${Buffer.byteLength(body)} bytes; the board caps a post at ${BODY_MAX}`);
 				const routed = route(to);
 				const request: Record<string, unknown> = { op: "post", id, topic, to: routed.to, body };
@@ -577,7 +581,7 @@ function register(pi) {
 				const text = [posted(answer), ...(unrooted ? ["this token may not mint a chain, so the post joined the chain it was already in"] : []), ...routed.notes].join("\n");
 				return { content: [{ type: "text", text }], details: answer };
 			} catch (error) {
-				const landed = unsure(error) ? (rooted ? "; it may already be stored as its own chain, so read the board before posting it again" : `; it may already be stored, so board_read id=${id} before retrying`) : "";
+				const landed = unsure(error) ? (rooted ? "; it may already be stored as its own chain, so read the board before posting it again" : `; it may already be stored, so ${boardCmd("read", ["id", id])} before retrying`) : "";
 				return toolError(reason(error), landed);
 			}
 		},
@@ -624,7 +628,7 @@ function register(pi) {
 		async execute(_callId, params, signal, _onUpdate, ctx) {
 			try {
 				const unit = value(params?.unit).trim();
-				if (!unit) return badRequest("board_claim needs a unit");
+				if (!unit) return badRequest(`${boardCmd("claim")} needs a unit`);
 				if (Buffer.byteLength(unit) > 256) return badRequest("unit is longer than 256 bytes");
 				const topic = topicOf(unit);
 				const state = agent(ctx);
@@ -642,7 +646,7 @@ function register(pi) {
 				const epoch = Number(answer.epoch) || Number(held?.epoch) || 0;
 				const until = Number(answer.lease_until) || Number(held?.until) || 0;
 				if (epoch) state.leases.set(unit, { epoch, until });
-				const lines = [`holding ${unit} (${topic}) epoch ${epoch}, lease until ${clock(until)}`, "Renew with board_claim before the lease runs out; board_release with done:true when the work is finished."];
+				const lines = [`holding ${unit} (${topic}) epoch ${epoch}, lease until ${clock(until)}`, `Renew with ${boardCmd("claim", ["unit", unit])} before the lease runs out; ${boardCmd("release", ["unit", unit], ["done", true])} when the work is finished.`];
 				return { content: [{ type: "text", text: withHint(lines, answer).join("\n") }], details: answer };
 			} catch (error) {
 				return toolError(reason(error));
@@ -660,7 +664,7 @@ function register(pi) {
 		async execute(_callId, params, signal, _onUpdate, ctx) {
 			try {
 				const unit = value(params?.unit).trim();
-				if (!unit) return badRequest("board_release needs a unit");
+				if (!unit) return badRequest(`${boardCmd("release")} needs a unit`);
 				const topic = topicOf(unit);
 				const state = agent(ctx);
 				let held = state.leases.get(unit);

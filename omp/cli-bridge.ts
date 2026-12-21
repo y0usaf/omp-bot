@@ -38,7 +38,8 @@ const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "obj
 const quotePosix = (arg: string): string => `'${arg.replaceAll("'", "'\\''")}'`;
 const sanitizePart = (value: string, fallback: string): string => value.toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/_+/g, "_").replace(/^_+|_+$/g, "") || fallback;
 const sanitizeId = (value: string): string => value.replace(/[^A-Za-z0-9_.-]+/g, "").slice(0, 36) || `${process.pid}-${Date.now().toString(36)}`;
-const stripBin = (pathValue: string, binDir: string): string => pathValue.split(path.delimiter).filter((d) => d && d !== binDir).join(path.delimiter);
+const bridgeBin = (dir: string): boolean => path.basename(dir) === "bin" && /^mcp-[A-Za-z0-9_.-]+$/.test(path.basename(path.dirname(dir))) && path.basename(path.dirname(path.dirname(dir))) === "omp";
+const stripBin = (pathValue: string, binDir: string): string => pathValue.split(path.delimiter).filter((d) => d && d !== binDir && !bridgeBin(d)).join(path.delimiter);
 const displayCmd = (entry: BridgedEntry): string => (entry.single ? entry.server : `${entry.server} ${entry.sub}`);
 
 function findExecutable(name: string, pathValue: string): string | undefined {

@@ -298,6 +298,14 @@ class BoardExtensionTests(unittest.TestCase):
         self.assertGreaterEqual(res["ttlMs"], 1790000)
         self.assertLessEqual(res["ttlMs"], 1810000)
 
+    def test_board_hints_name_bash_commands_in_code_mode(self):
+        res = self.run_scenario("board_hints_code_mode")
+        self.assertIn("`board read --id <id>`", res["stub"])
+        self.assertNotIn("board_read", res["stub"])
+        self.assertIn("Renew with board claim --unit t/ext:bash before the lease runs out; board release --unit t/ext:bash --done when", res["bash"])
+        self.assertIn("board post needs a body", res["missing"])
+        self.assertIn("Renew with board_claim unit=t/ext:tool before the lease runs out; board_release unit=t/ext:tool done=true when", res["tool"])
+
     def test_wake_safeguard_rejection_promotes_to_user_and_unblocks_queue(self):
         res = self.run_scenario("wakeSafeguardPromotion")
         self.assertEqual(res["initialSelf"], 1)

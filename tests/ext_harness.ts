@@ -550,6 +550,22 @@ const scenarios = {
 			bigBytes: Buffer.byteLength(bigText, "utf8"),
 		};
 	},
+	async board_hints_code_mode() {
+		const key = Symbol.for("omp.codemode.tool");
+		const g = globalThis as Record<symbol, unknown>;
+		g[key] = "bash";
+		try {
+			const { main, mainCtx } = await delivered();
+			const text = (res) => res.content[0]?.text ?? "";
+			const bash = text(await main.tools.board_claim.execute("c1", { unit: "t/ext:bash" }, undefined, undefined, mainCtx));
+			const missing = text(await main.tools.board_post.execute("p1", { topic: "t/ext" }, undefined, undefined, mainCtx));
+			delete g[key];
+			const tool = text(await main.tools.board_claim.execute("c2", { unit: "t/ext:tool" }, undefined, undefined, mainCtx));
+			return { stub: String(main.sent[0]?.content ?? ""), bash, missing, tool };
+		} finally {
+			delete g[key];
+		}
+	},
 	async board_claim_default_ttl() {
 		const { main, mainCtx } = await delivered();
 		const c = await main.tools.board_claim.execute("c1", { unit: "t/ext:ttl" }, undefined, undefined, mainCtx);

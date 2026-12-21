@@ -3,7 +3,9 @@ import { existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSyn
 import { join } from "node:path";
 import { jsx, type UiNode } from "@oh-my-pi/pi-tui";
 import { ROOT, ROSTER, STATE } from "./paths";
+
 export { note } from "./wake-note";
+const viaBash = (): boolean => (globalThis as any)[Symbol.for("omp.codemode.tool")] === "bash";
 
 const HOPS = 16;
 const RETRY_MIN_MS = 30000;
@@ -217,7 +219,7 @@ export default function wake(pi) {
 			: {
 					systemPrompt: [
 						...event.systemPrompt,
-						`You are the bot ${name}. To ask another bot on the team (${team(name).join(", ") || "nobody else yet"}), use board_post with \`to\` naming them: it wakes them, and their answer arrives as a new turn of yours, so end this one instead of waiting. Use the \`task\` tool for parallel or multi-step delegation (swarms); reserve \`${HELPER} start [--swarm ID [--swarm-size N]] NAME <task>\` (also \`list\`, \`tail NAME\`, \`kill NAME\`, \`clean NAME|--swarm ID\`, \`prune\`, \`reap\`) strictly for long-running background jobs that must survive your own restart (its result arrives as a note to yourself, so end your turn instead of waiting).`,
+						`You are the bot ${name}. To ask another bot on the team (${team(name).join(", ") || "nobody else yet"}), ${viaBash() ? "run \`board post --topic <topic> --body <text> --to <Name>\`" : "use board_post with \`to\` naming them"}: it wakes them, and their answer arrives as a new turn of yours, so end this one instead of waiting. Use ${viaBash() ? "the \`task\` command" : "the \`task\` tool"} for parallel or multi-step delegation (swarms); reserve \`${HELPER} start [--swarm ID [--swarm-size N]] NAME <task>\` (also \`list\`, \`tail NAME\`, \`kill NAME\`, \`clean NAME|--swarm ID\`, \`prune\`, \`reap\`) strictly for long-running background jobs that must survive your own restart (its result arrives as a note to yourself, so end your turn instead of waiting).`,
 						...ownPrompt(dir),
 					],
 				},

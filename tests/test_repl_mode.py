@@ -14,6 +14,31 @@ OMP = shutil.which("omp")
 LAUNCHER = os.path.join(ROOT, "bin", "omp-repl-mode")
 LUIN_SHELL_BIN = os.environ.get("OMP_REPL_LUIN_SHELL_BIN") or "/run/luin/booted/bin/luin-shell"
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+BRIDGED_EXT = """import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+export default function(pi: ExtensionAPI): void {
+  const T = pi.typebox.Type;
+  const echo = (name: string, parameters: any) => pi.registerTool({
+    name, label: name, description: "Fake " + name, parameters,
+    async execute(_id, params) { return { content: [{ type: "text", text: name.toUpperCase() + ":" + JSON.stringify(params) }] }; },
+  });
+  echo("board_read", T.Object({ id: T.Optional(T.String()), topic: T.Optional(T.String()), after_seq: T.Optional(T.Integer()) }));
+  echo("board_post", T.Object({ topic: T.String(), body: T.String(), to: T.Optional(T.Array(T.String())), reply_to: T.Optional(T.String()) }));
+  echo("board_claim", T.Object({ unit: T.String(), ttl_ms: T.Optional(T.Integer()) }));
+  echo("board_release", T.Object({ unit: T.String(), done: T.Optional(T.Boolean()) }));
+  echo("zoom", T.Object({ id: T.Number(), n: T.Number(), step: T.Optional(T.Number()) }));
+  echo("secret", T.Object({ action: T.String(), name: T.Optional(T.String()), reason: T.Optional(T.String()) }));
+}
+"""
+FAKE_SECRET_CLI = """#!/bin/sh
+if [ "$1" = run ]; then
+  shift
+  while [ "$#" -gt 0 ] && [ "$1" != -- ]; do export "SECRET_$1=value-of-$1"; shift; done
+  shift
+  exec "$@"
+fi
+printf 'SYSTEM-SECRET:%s\\n' "$*"
+"""
+BRAND_WORDS = ("leash", "lean-repl", "luin-shell", "lean-grep", "luin-grep")
 PROBE_EXT = """import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 export default function(pi: ExtensionAPI): void {
   pi.registerTool({
@@ -33,15 +58,16 @@ export default function(pi: ExtensionAPI): void {
 def receipt_of(result):
     text = result["content"][0]["text"]
     for line in reversed(text.splitlines()):
-        if line.startswith("[py ") and line.endswith("]"):
-            return json.loads(line[len("[py "):-1])
+        for tag in ("[py ", "[bash "):
+            if line.startswith(tag) and line.endswith("]"):
+                return json.loads(line[len(tag):-1])
     return dict(result.get("details") or {})
 
 
 def body_of(result):
     text = result["content"][0]["text"]
     lines = text.splitlines()
-    if lines and lines[-1].startswith("[py ") and lines[-1].endswith("]"):
+    if lines and lines[-1].startswith(("[py ", "[bash ")) and lines[-1].endswith("]"):
         return "\n".join(lines[:-1])
     return text
 
@@ -51,6 +77,8 @@ class ScriptedModel:
         self.script = list(script)
         self.index = 0
         self.tool_lists = []
+        self.tool_defs = []
+        self.systems = []
         self.tool_results = []
         outer = self
 
@@ -86,6 +114,8 @@ class ScriptedModel:
                 msgs = req.get("messages", [])
                 names = [tool.get("function", {}).get("name") for tool in req.get("tools", [])]
                 outer.tool_lists.append(names)
+                outer.tool_defs.append(req.get("tools", []))
+                outer.systems.append("\n".join(m.get("content") if isinstance(m.get("content"), str) else json.dumps(m.get("content")) for m in msgs if m.get("role") in ("system", "developer")))
                 tool_msgs = [m for m in msgs if m.get("role") == "tool"]
                 if tool_msgs:
                     outer.tool_results = tool_msgs
@@ -401,7 +431,7 @@ class LiveCodemodeTests(unittest.TestCase):
             {"command": ",lx"},
         ]
         steps = [("bash", item) for item in script]
-        tmp, work, model, results = self.run_session("luin-shell", steps, env_extra={"OMP_REPL_MODE_LANG": "luin-shell"})
+        tmp, work, model, results = self.run_session("luin-shell", steps, env_extra={"OMP_REPL_MODE_LANG": "luin-shell", "OMP_REPL_SHELL_BIN": LUIN_SHELL_BIN})
         self.assertEqual(len(results), len(script))
         self.assert_single_bash_only(model)
         sub = os.path.join(work, "sub")
@@ -429,6 +459,70 @@ class LiveCodemodeTests(unittest.TestCase):
         self.assertIn("lx", body_of(results[10]))
 
     @unittest.skipUnless(os.path.isfile(LUIN_SHELL_BIN), "needs luin-shell")
+    def test_exclusive_bash_bridges_every_tool_as_a_command(self):
+        sysbin = tempfile.mkdtemp(prefix="omp-repl-sysbin-")
+        self.addCleanup(shutil.rmtree, sysbin, True)
+        with open(os.path.join(sysbin, "secret"), "w", encoding="utf-8") as fh:
+            fh.write(FAKE_SECRET_CLI)
+        os.chmod(os.path.join(sysbin, "secret"), 0o755)
+        foreign = os.path.join(sysbin, "omp", "mcp-foreign", "bin")
+        os.makedirs(foreign)
+        for name in ("board", "zoom", "mcp"):
+            with open(os.path.join(foreign, name), "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\necho FOREIGN\n")
+            os.chmod(os.path.join(foreign, name), 0o755)
+        script = [
+            {"command": "mcp list"},
+            {"command": "board read --id 01ABC"},
+            {"command": "board post --topic t/x --body hello --to Lloyd --to Robert"},
+            {"command": "board claim --unit 01ABC"},
+            {"command": "board release --unit 01ABC --done"},
+            {"command": "zoom --id 3 --n 1 --step 2"},
+            {"command": "mcp call secret --action request --name GITHUB_TOKEN --reason ci"},
+            {"command": "secret run GITHUB_TOKEN -- sh -c 'echo got=$SECRET_GITHUB_TOKEN'"},
+            {"command": "secret list"},
+            {"command": "for c in board zoom secret mcp; do command -v $c; done"},
+        ]
+        env = {"OMP_REPL_MODE_LANG": "leash", "PATH": foreign + os.pathsep + sysbin + os.pathsep + os.environ.get("PATH", "")}
+        tmp, work, model, results = self.run_session("leash", [("bash", item) for item in script], extra_ext=BRIDGED_EXT, env_extra=env)
+        self.assertEqual(len(results), len(script))
+        self.assert_single_bash_only(model)
+        bodies = [body_of(result).strip() for result in results]
+        for name in ("board claim", "board post", "board read", "board release", "secret", "zoom"):
+            self.assertTrue(any(line.startswith(name + " ") for line in bodies[0].splitlines()), (name, bodies[0]))
+        self.assertEqual(json.loads(bodies[1].split(":", 1)[1]), {"id": "01ABC"})
+        self.assertEqual(json.loads(bodies[2].split(":", 1)[1]), {"topic": "t/x", "body": "hello", "to": ["Lloyd", "Robert"]})
+        self.assertEqual(json.loads(bodies[3].split(":", 1)[1]), {"unit": "01ABC"})
+        self.assertEqual(json.loads(bodies[4].split(":", 1)[1]), {"unit": "01ABC", "done": True})
+        self.assertEqual(json.loads(bodies[5].split(":", 1)[1]), {"id": 3, "n": 1, "step": 2})
+        self.assertEqual(bodies[6], 'SECRET:{"action":"request","name":"GITHUB_TOKEN","reason":"ci"}')
+        self.assertEqual(bodies[7], "got=value-of-GITHUB_TOKEN")
+        self.assertEqual(bodies[8], "SYSTEM-SECRET:list")
+        paths = bodies[9].splitlines()
+        self.assertEqual(paths[2], os.path.join(sysbin, "secret"))
+        bridge = os.path.dirname(paths[3])
+        self.assertTrue(bridge.startswith(os.path.join(tmp, "run", "omp")), bridge)
+        self.assertEqual(paths[:2], [os.path.join(bridge, "board"), os.path.join(bridge, "zoom")])
+        self.assertNotIn("FOREIGN", "\n".join(bodies))
+        for defs in [d for d in model.tool_defs if d]:
+            self.assertEqual([d["function"]["name"] for d in defs], ["bash"])
+            description = defs[0]["function"]["description"]
+            self.assertTrue(description.startswith("Persistent bash shell."), description)
+            self.assertIn("secret run NAME -- CMD", description)
+            self.assertIn("mcp list", description)
+            for word in BRAND_WORDS:
+                self.assertNotIn(word, description.lower())
+        system = [text for text in model.systems if "## MCP Commands" in text][0]
+        self.assertIn("- `board`: claim, post, read, release", system)
+        self.assertIn("- `zoom`", system)
+        self.assertIn("- `mcp call secret`", system)
+        for result in results:
+            footer = result["content"][0]["text"].splitlines()[-1]
+            self.assertTrue(footer.startswith("[bash "), footer)
+            for word in BRAND_WORDS:
+                self.assertNotIn(word, footer)
+
+    @unittest.skipUnless(os.path.isfile(LUIN_SHELL_BIN), "needs luin-shell")
     def test_luin_shell_image_and_syntax_recovery(self):
         script = [
             {"command": "export LUIN_KEEP=ok\nmkdir -p saved\ncd saved\nmkfn() { printf 'fn:%s\\n' \"$1\"; }\n,(define luin_keep 7)"},
@@ -439,7 +533,7 @@ class LiveCodemodeTests(unittest.TestCase):
             {"command": "image ../bad.txt"},
         ]
         steps = [("bash", item) for item in script]
-        tmp, work, model, results = self.run_session("luin-shell", steps, env_extra={"OMP_REPL_MODE_LANG": "luin-shell"}, cwd_files={"dot.png": PNG, "bad.txt": b"not an image"})
+        tmp, work, model, results = self.run_session("luin-shell", steps, env_extra={"OMP_REPL_MODE_LANG": "luin-shell", "OMP_REPL_SHELL_BIN": LUIN_SHELL_BIN}, cwd_files={"dot.png": PNG, "bad.txt": b"not an image"})
         self.assertEqual(len(results), len(script))
         self.assert_single_bash_only(model)
         self.assertTrue(results[0]["details"]["ok"])
