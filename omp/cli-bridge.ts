@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as net from "node:net";
 import * as os from "node:os";
@@ -404,6 +405,7 @@ export class MCPCliBridge {
 			try { fs.rmSync(this.#dir, { recursive: true, force: true }); } catch {}
 			try { fs.rmdirSync(path.dirname(this.#dir)); } catch {}
 		}
+		if (this.#sock) { try { fs.rmdirSync(path.dirname(this.#sock)); } catch {} }
 		this.#unbindSignals();
 	}
 
@@ -414,6 +416,9 @@ export class MCPCliBridge {
 		const base = path.join(runtimeDir && fs.existsSync(runtimeDir) ? runtimeDir : os.tmpdir(), "omp");
 		this.#sessionKey = id;
 		this.#sock = path.join(base, `mcp-${id}.sock`);
+		const short = (dir: string): string => path.join(dir, `mcp-${createHash("sha256").update(id).digest("hex").slice(0, 12)}.sock`);
+		if (Buffer.byteLength(this.#sock) >= 80) this.#sock = short(base);
+		if (Buffer.byteLength(this.#sock) >= 80) this.#sock = short(path.join(os.tmpdir(), `omp-${process.getuid?.() ?? 0}`));
 		this.#dir = path.join(base, `mcp-${id}`);
 		this.#bin = path.join(this.#dir, "bin");
 	}

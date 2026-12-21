@@ -90,11 +90,11 @@ export default function wake(pi) {
 			}
 			if (sent.user === true) {
 				if (batch.length) continue;
-				const entry = hold({ id: sent.id, text: sent.text, hop: Number(sent.hop) || 1, user: true });
+				const entry = hold({ id: sent.id, text: sent.text, hop: Number.isFinite(Number(sent.hop)) ? Number(sent.hop) : 1, user: true });
 				rmSync(path, { force: true });
 				return entry;
 			}
-			batch.push({ path, id: sent.id, text: sent.text, hop: Number(sent.hop) || 1 });
+			batch.push({ path, id: sent.id, text: sent.text, hop: Number.isFinite(Number(sent.hop)) ? Number(sent.hop) : 1 });
 		}
 		if (!batch.length) return undefined;
 		const merged = hold(
