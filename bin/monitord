@@ -36,7 +36,7 @@ const publish = (m, event: string, text: string, extra = {}) => {
 const deliver = (m, text: string, spill?: string) => {
 	const msg = publish(m, "wake", text, { lines: m.flushed, spill });
 	for (const s of m.on as string[]) {
-		if (s.startsWith("bot:")) note(join(STATE, "bots", s.slice(4)), text, 0, false);
+		if (s.startsWith("bot:")) note(join(STATE, "bots", s.slice(4)), text, 0, true);
 		else if (s.startsWith("exec:")) {
 			const h = spawn("/bin/sh", ["-c", s.slice(5)], { detached: true, stdio: ["pipe", "ignore", "ignore"] });
 			h.on("error", () => {}).stdin.on("error", () => {}).end(msg);

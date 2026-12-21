@@ -1,8 +1,11 @@
 import json
 import os
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 
 from test_omp_board import Harness
@@ -295,6 +298,25 @@ class BoardExtensionTests(unittest.TestCase):
         self.assertGreaterEqual(res["ttlMs"], 1790000)
         self.assertLessEqual(res["ttlMs"], 1810000)
 
+    def test_wake_safeguard_rejection_promotes_to_user_and_unblocks_queue(self):
+        res = self.run_scenario("wakeSafeguardPromotion")
+        self.assertEqual(res["initialSelf"], 1)
+        self.assertEqual(res["initialUser"], 0)
+        self.assertTrue(res["promotedUserFlag"])
+        self.assertEqual(res["afterPromoteSelf"], 1)
+        self.assertEqual(res["afterPromoteUser"], 1)
+        self.assertFalse(res["heldAfterFirst"])
+        self.assertEqual(res["users"], ["[monitor:win-wake-deploy] ready", "follow-up wake"])
+        self.assertFalse(res["heldAtEnd"])
+
+    def test_wake_repeated_safeguard_rejection_drops_entry_and_unblocks_queue(self):
+        res = self.run_scenario("wakeSafeguardBoundedDrop")
+        self.assertEqual(res["selfCount"], 1)
+        self.assertEqual(res["users"], ["poison wake", "poison wake", "unblocked wake"])
+        self.assertFalse(res["heldAfterDrop"])
+        self.assertGreaterEqual(res["warned"], 1)
+        self.assertFalse(res["heldAtEnd"])
+
 
 class RelaunchTests(unittest.TestCase):
     def test_relaunch_execs_configured_launcher(self):
@@ -326,6 +348,99 @@ class RelaunchTests(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         with open(seen) as fh:
             self.assertEqual(fh.read().split(), ["Bravo", "--x"])
+
+
+@unittest.skipUnless(BUN, "needs bun")
+class MonitordWakeTests(unittest.TestCase):
+    def test_monitord_bot_sink_writes_user_true_hop_zero_wake(self):
+        tmp = tempfile.mkdtemp(prefix="mon-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        state = os.path.join(tmp, "st")
+        bot_dir = os.path.join(state, "bots", "Bravo")
+        os.makedirs(bot_dir, exist_ok=True)
+        sock = os.path.join(tmp, "sock")
+        env = {
+            "PATH": os.environ["PATH"],
+            "HOME": tmp,
+            "OMP_BOT_STATE": state,
+            "MONITOR_SOCK": sock,
+        }
+        daemon = subprocess.Popen(
+            [BUN, os.path.join(ROOT, "bin", "monitord")],
+            env=env,
+            cwd=tmp,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+        def stop_daemon():
+            if daemon.poll() is None:
+                daemon.send_signal(signal.SIGTERM)
+                try:
+                    daemon.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    daemon.kill()
+                    daemon.wait(timeout=5)
+            if daemon.stdout:
+                daemon.stdout.close()
+            if daemon.stderr:
+                daemon.stderr.close()
+
+        self.addCleanup(stop_daemon)
+        deadline = time.monotonic() + 5.0
+        while not os.path.exists(sock):
+            if daemon.poll() is not None:
+                self.fail(f"monitord exited early: {daemon.stderr.read()}")
+            self.assertLess(time.monotonic(), deadline, "monitord socket not ready")
+            time.sleep(0.01)
+
+        start = subprocess.run(
+            [
+                BUN,
+                os.path.join(ROOT, "bin", "monitor"),
+                "start",
+                "win-wake-test",
+                "--on",
+                "bot:Bravo",
+                "--debounce",
+                "10",
+                "--cooldown",
+                "0",
+                "--once",
+                "--",
+                sys.executable,
+                "-c",
+                "print('deploy-ready')",
+            ],
+            env=env,
+            cwd=tmp,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(start.returncode, 0, start.stderr)
+
+        wake_dir = os.path.join(bot_dir, "wake")
+        wake_files = []
+        deadline = time.monotonic() + 5.0
+        while not wake_files:
+            if os.path.isdir(wake_dir):
+                wake_files = [f for f in os.listdir(wake_dir) if f.endswith(".json")]
+            if wake_files:
+                break
+            self.assertLess(time.monotonic(), deadline, "monitord did not write wake file")
+            time.sleep(0.02)
+
+        self.assertEqual(len(wake_files), 1)
+        with open(os.path.join(wake_dir, wake_files[0])) as fh:
+            payload = json.load(fh)
+        self.assertIs(payload.get("user"), True)
+        self.assertEqual(payload.get("hop"), 0)
+        self.assertIn("[monitor:win-wake-test]", payload.get("text", ""))
+        self.assertIn("deploy-ready", payload.get("text", ""))
+        daemon.send_signal(signal.SIGTERM)
+        self.assertEqual(daemon.wait(timeout=5), 0)
 
 
 if __name__ == "__main__":

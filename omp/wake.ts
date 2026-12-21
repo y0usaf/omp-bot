@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { jsx, type UiNode } from "@oh-my-pi/pi-tui";
 import { ROOT, ROSTER, STATE } from "./paths";
@@ -8,6 +8,10 @@ export { note } from "./wake-note";
 const HOPS = 16;
 const RETRY_MIN_MS = 30000;
 const RETRY_MAX_MS = 30 * 60000;
+const SAFEGUARD = 0x1200;
+const SAFEGUARD_MAX = 3;
+const MAX_FAILS = 10;
+const SAFEGUARD_RE = /Antigravity safeguard:|user's own new message only/i;
 
 export const HELPER = join(ROOT, "bin", "omp-bot-helper");
 
@@ -17,6 +21,15 @@ function readJson(path) {
 	} catch {
 		return undefined;
 	}
+}
+
+function safeguard(message) {
+	const text = typeof message?.errorMessage === "string" ? message.errorMessage : "";
+	return (
+		message?.stopReason === "error" &&
+		((typeof message?.errorId === "number" && (message.errorId & SAFEGUARD) === SAFEGUARD) ||
+			SAFEGUARD_RE.test(text))
+	);
 }
 
 function team(self) {
@@ -63,6 +76,49 @@ export default function wake(pi) {
 		writeFileSync(tmp, JSON.stringify(entry));
 		renameSync(tmp, held);
 		return entry;
+	};
+
+	const drop = (reason: string, entry) => {
+		current = undefined;
+		ended = false;
+		fails = 0;
+		retryAt = 0;
+		rmSync(held, { force: true });
+		pi.logger?.warn?.(`wake: ${reason}`, { id: entry?.id });
+	};
+
+	const failEntry = (entry, handoff: boolean) => {
+		if (handoff) {
+			const safeguards = (Number(entry.safeguards) || 0) + 1;
+			if (!entry.user) {
+				hold({ ...entry, user: true, safeguards });
+				current = undefined;
+				ended = false;
+				fails = 0;
+				retryAt = 0;
+				return;
+			}
+			if (safeguards >= SAFEGUARD_MAX) {
+				drop("dropping wake after repeated safeguard rejections", entry);
+				return;
+			}
+			hold({ ...entry, safeguards });
+			current = undefined;
+			ended = false;
+			fails = safeguards;
+			retryAt = Date.now() + Math.min(RETRY_MAX_MS, RETRY_MIN_MS * 2 ** Math.min(safeguards - 1, 10));
+			return;
+		}
+		const total = Math.max(fails + 1, (Number(entry.fails) || 0) + 1);
+		if (total >= MAX_FAILS) {
+			drop("dropping wake after repeated delivery failures", entry);
+			return;
+		}
+		hold({ ...entry, fails: total });
+		current = undefined;
+		ended = false;
+		fails = total;
+		retryAt = Date.now() + Math.min(RETRY_MAX_MS, RETRY_MIN_MS * 2 ** Math.min(total - 1, 10));
 	};
 
 	const next = () => {
@@ -140,10 +196,10 @@ export default function wake(pi) {
 			current = entry;
 			ended = false;
 			if (entry.user) {
-				pi.sendUserMessage(entry.text).catch((error: unknown) => {
-					current = undefined;
-					rmSync(held, { force: true });
-					writeFileSync(join(queue, `${entry.id}.json`), JSON.stringify(entry));
+				Promise.resolve(pi.sendUserMessage(entry.text)).catch((error: unknown) => {
+					if (current !== entry) return;
+					const msg = error instanceof Error ? error.message : String(error ?? "");
+					failEntry(entry, SAFEGUARD_RE.test(msg));
 				});
 			} else {
 				pi.sendMessage(
@@ -175,22 +231,16 @@ export default function wake(pi) {
 			: undefined;
 		const stop = final?.stopReason;
 		const failed = stop === "error" || stop === "aborted" || stop === "length";
-		if (failed && !event?.willContinue) {
-			current = undefined;
-			ended = false;
-			fails++;
-			retryAt = Date.now() + Math.min(RETRY_MAX_MS, RETRY_MIN_MS * 2 ** Math.min(fails - 1, 10));
+		const continuing = Boolean(event?.willContinue && !event?.awaitingAsyncWork);
+		if (continuing) return;
+		if (failed) {
+			failEntry(current, safeguard(final));
 			return;
 		}
-		if (!failed) {
-			ended = true;
-			fails = 0;
-			retryAt = 0;
-			if (current) {
-				current = undefined;
-				ended = false;
-				rmSync(held, { force: true });
-			}
-		}
+		current = undefined;
+		ended = false;
+		fails = 0;
+		retryAt = 0;
+		rmSync(held, { force: true });
 	});
 }

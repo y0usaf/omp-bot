@@ -1,5 +1,5 @@
 import { plugin } from "bun";
-import { existsSync, mkdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 plugin({
@@ -554,6 +554,97 @@ const scenarios = {
 		const { main, mainCtx } = await delivered();
 		const c = await main.tools.board_claim.execute("c1", { unit: "t/ext:ttl" }, undefined, undefined, mainCtx);
 		return { ok: Boolean(c.details?.ok), ttlMs: (Number(c.details?.lease_until) || 0) - now };
+	},
+	async wakeSafeguardPromotion() {
+		const { default: wake } = await import(join(ROOT, "omp/wake.ts"));
+		const botDir = join(process.env.OMP_BOT_STATE, "bots", process.env.OMP_BOT_NAME);
+		const dir = join(botDir, "wake");
+		const held = join(botDir, "wake.json");
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(held, JSON.stringify({ id: "legacy-1", text: "[monitor:win-wake-deploy] ready", hop: 0, user: false }));
+		writeFileSync(join(dir, "02-next.json"), JSON.stringify({ id: "next-2", text: "follow-up wake", hop: 0, user: true }));
+		const note = api();
+		const ctx = context("main");
+		wake(note);
+		await note.handlers.session_start({}, ctx);
+		ctx.timers[0]();
+		ctx.timers[1]();
+		await settle();
+		const initialSelf = note.sent.length;
+		const initialUser = note.user.length;
+		const sgErr = {
+			role: "assistant",
+			stopReason: "error",
+			errorId: 0x1200,
+			errorMessage: "Antigravity safeguard: Google's agent answers the user's own new message only, not a turn in progress",
+		};
+		await note.handlers.agent_end({ messages: [sgErr], willContinue: false }, ctx);
+		const promotedHeld = JSON.parse(readFileSync(held, "utf8"));
+		now += 1000;
+		ctx.timers[1]();
+		await settle();
+		const afterPromoteSelf = note.sent.length;
+		const afterPromoteUser = note.user.length;
+		await note.handlers.agent_end(ended("stop"), ctx);
+		const heldAfterFirst = existsSync(held);
+		now += 1000;
+		ctx.timers[1]();
+		await settle();
+		await note.handlers.agent_end(ended("stop"), ctx);
+		return {
+			initialSelf,
+			initialUser,
+			promotedUserFlag: promotedHeld.user === true,
+			afterPromoteSelf,
+			afterPromoteUser,
+			heldAfterFirst,
+			users: note.user,
+			heldAtEnd: existsSync(held),
+		};
+	},
+	async wakeSafeguardBoundedDrop() {
+		const { default: wake } = await import(join(ROOT, "omp/wake.ts"));
+		const botDir = join(process.env.OMP_BOT_STATE, "bots", process.env.OMP_BOT_NAME);
+		const dir = join(botDir, "wake");
+		const held = join(botDir, "wake.json");
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "01-poison.json"), JSON.stringify({ id: "poison-1", text: "poison wake", hop: 0, user: false }));
+		writeFileSync(join(dir, "02-good.json"), JSON.stringify({ id: "good-2", text: "unblocked wake", hop: 0, user: true }));
+		const note = api();
+		const ctx = context("main");
+		wake(note);
+		await note.handlers.session_start({}, ctx);
+		ctx.timers[0]();
+		ctx.timers[1]();
+		await settle();
+		const sgErr = {
+			role: "assistant",
+			stopReason: "error",
+			errorId: 0,
+			errorMessage: "Antigravity safeguard: Google's agent answers the user's own new message only, not a turn in progress",
+		};
+		await note.handlers.agent_end({ messages: [sgErr], willContinue: false }, ctx);
+		now += 1000;
+		ctx.timers[1]();
+		await settle();
+		await note.handlers.agent_end({ messages: [sgErr], willContinue: false }, ctx);
+		now += 61000;
+		ctx.timers[1]();
+		await settle();
+		await note.handlers.agent_end({ messages: [sgErr], willContinue: false }, ctx);
+		const heldAfterDrop = existsSync(held);
+		const warned = note.warned.length;
+		now += 1000;
+		ctx.timers[1]();
+		await settle();
+		await note.handlers.agent_end(ended("stop"), ctx);
+		return {
+			selfCount: note.sent.length,
+			users: note.user,
+			heldAfterDrop,
+			warned,
+			heldAtEnd: existsSync(held),
+		};
 	},
 };
 
