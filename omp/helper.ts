@@ -1060,7 +1060,7 @@ const makeUlid = () => {
 
 const topicAllowedForDomain = (domain: "personal" | "work", topic: string): boolean => {
 	const matches = (prefixes: string[]) => prefixes.some(p => topic === p || topic.startsWith(`${p}/`));
-	if (domain === "personal") return !matches(["bot/CU-Bot"]);
+	if (domain === "personal") return !matches(["bot/CU-Bot", "bot/CU-Worker", "cu"]);
 	return !matches(["dispatch", "bot/Robert", "bot/Lloyd"]);
 };
 
@@ -1073,7 +1073,7 @@ const DEEPSEEK_SWARM_GW_FALLBACKS = [
 ];
 
 const isWorkDomain = (botName: string, domain = ""): boolean => {
-	return domain.trim().toLowerCase() === "work" || botName.trim().toLowerCase() === "cu-bot";
+	return domain.trim().toLowerCase() === "work" || ["cu-bot", "cu-worker"].includes(botName.trim().toLowerCase());
 };
 
 const isStencilModel = (model: string): boolean => {
