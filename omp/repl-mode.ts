@@ -406,8 +406,12 @@ export default async function codemode(pi: any): Promise<void> {
 			call: async (name, args) => {
 				const callId = `mcp-cli-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 6)}`;
 				const wrapped = captureSession()?.getToolByName?.(name);
-				if (wrapped && typeof wrapped.execute === "function") return await wrapped.execute(callId, args, activeSignal, undefined, activeCtx?.toolContext);
 				const runner = (globalThis as any)[RUNNER];
+				if (wrapped && typeof wrapped.execute === "function") {
+					const base = activeCtx?.toolContext;
+					const settings = base?.settings ?? wrapped.runner?.sessionSettings ?? runner?.sessionSettings;
+					return await wrapped.execute(callId, args, activeSignal, undefined, base && settings ? { ...base, settings } : base);
+				}
 				const reg = runner?.getRegisteredTool?.(name);
 				if (reg?.definition?.execute) {
 					const regCtx = runner.createContext?.(undefined, { toolName: name, extensionPath: reg.extensionPath, context: activeCtx?.toolContext, signal: activeSignal }) ?? activeCtx;
