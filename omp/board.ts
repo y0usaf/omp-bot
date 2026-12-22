@@ -109,6 +109,7 @@ let mayRoot = true;
 let answering = "";
 let fresh = [];
 let unacked = [];
+const joining = new Set<number>();
 const pendingAck = new Set<number>();
 let retryMs = 0;
 let retryAt = 0;
@@ -446,9 +447,36 @@ async function flushAck() {
 	}
 }
 
+async function mentionMessage(mentions) {
+	const bodies = await Promise.all(mentions.map(mention => call({ op: "read", id: value(mention.id) }).then(answer => value(answer?.posts?.[0]?.body), () => "")));
+	return { customType: "board-mention", content: stub(mentions), display: true, attribution: "agent", details: { mentions: mentions.map((mention, at) => ({ ...mention, body: bodies[at] })) } };
+}
+
+async function joinTurn() {
+	if (Date.now() < retryAt) return;
+	pulling = true;
+	try {
+		const answer = await call({ op: "wake", action: "pull", limit: 50 });
+		const known = new Set([...unacked, ...pendingAck, ...joining]);
+		const mentions = (Array.isArray(answer?.mentions) ? answer.mentions : []).filter(mention => Number(mention.seq) > 0 && !known.has(Number(mention.seq)));
+		if (!answer.ok || mentions.length === 0) return;
+		const message = await mentionMessage(mentions);
+		if (!active) return;
+		for (const mention of mentions) joining.add(Number(mention.seq));
+		host.sendMessage(message, { deliverAs: "aside" });
+	} catch (error) {
+		warn("mid-turn mention delivery failed", error);
+		backoff();
+	} finally {
+		pulling = false;
+	}
+}
+
 async function tick() {
 	clearStaleHalt();
-	if (pulling || acking || active || !session || !host || !session.isIdle() || session.hasPendingMessages()) return;
+	if (pulling || acking || !session || !host) return;
+	if (active) return joinTurn();
+	if (!session.isIdle() || session.hasPendingMessages()) return;
 	if (unacked.length && !awaiting) return;
 	if (awaiting && Date.now() - awaiting < 30000) return;
 	if (Date.now() < retryAt) return;
@@ -457,6 +485,7 @@ async function tick() {
 		if (pendingAck.size > 0 || acking || active || !session.isIdle() || session.hasPendingMessages()) return;
 	}
 	const retried = awaiting > 0;
+	joining.clear();
 	pulling = true;
 	try {
 		const answer = await call({ op: "wake", action: "pull", limit: 50 });
@@ -470,7 +499,7 @@ async function tick() {
 			}
 			return;
 		}
-		const bodies = await Promise.all(mentions.map(mention => call({ op: "read", id: value(mention.id) }).then(answer => value(answer?.posts?.[0]?.body), () => "")));
+		const message = await mentionMessage(mentions);
 		if (acking || active || pendingAck.size > 0 || (unacked.length && !awaiting) || !session.isIdle() || session.hasPendingMessages()) return;
 		fresh = mentions;
 		root = false;
@@ -478,7 +507,7 @@ async function tick() {
 		awaiting = Date.now();
 		unacked = mentions.map(mention => Number(mention.seq)).filter(seq => seq > 0);
 		if (retried) backoff();
-		host.sendMessage({ customType: "board-mention", content: stub(mentions), display: true, attribution: "agent", details: { mentions: mentions.map((mention, at) => ({ ...mention, body: bodies[at] })) } }, { triggerTurn: true });
+		host.sendMessage(message, { triggerTurn: true });
 	} catch (error) {
 		warn("mention delivery failed", error);
 		backoff();
@@ -720,6 +749,7 @@ export default function board(api) {
 		session = ctx;
 		active = false;
 		unacked = [];
+		joining.clear();
 		fresh = [];
 		answering = "";
 		awaiting = 0;
@@ -729,6 +759,14 @@ export default function board(api) {
 		if (ctx.agent?.kind === "sub") return;
 		active = true;
 		awaiting = 0;
+	});
+	api.on("message_end", (event, ctx) => {
+		if (ctx.agent?.kind === "sub" || event.message?.customType !== "board-mention") return;
+		const seqs = (event.message.details?.mentions ?? []).map(mention => Number(mention.seq)).filter(seq => joining.delete(seq));
+		if (!active || seqs.length === 0) return;
+		unacked.push(...seqs);
+		root = false;
+		answering = "";
 	});
 	api.on("before_agent_start", (event, ctx) => {
 		if (ctx.agent?.kind === "sub") return;
@@ -756,6 +794,7 @@ export default function board(api) {
 			return;
 		}
 		active = false;
+		if (joining.size > 0) awaiting = Date.now();
 		fresh = [];
 		answering = "";
 		if (over) {

@@ -57,7 +57,56 @@ async function delivered(branch = []) {
 	return { main, child, mainCtx, tick: mainCtx.timers[1] };
 }
 
+async function busy() {
+	const { default: board } = await import(join(ROOT, "omp/board.ts"));
+	const main = api();
+	board(main);
+	const mainCtx = context("main", { isIdle: () => false, sessionManager: { getBranch: () => [] } });
+	main.handlers.session_start({}, mainCtx);
+	main.handlers.agent_start({}, mainCtx);
+	mainCtx.timers[0]();
+	await settle();
+	const tick = async () => { mainCtx.timers[1](); await settle(); };
+	const land = () => main.handlers.message_end({ message: { role: "custom", ...main.sent.at(-1) } }, mainCtx);
+	const idle = () => { mainCtx.isIdle = () => true; };
+	return { main, mainCtx, tick, land, idle };
+}
+
 const scenarios = {
+	async midturn() {
+		const { main, mainCtx, tick, land, idle } = await busy();
+		const during = main.sent.length;
+		await tick();
+		land();
+		await tick();
+		const repeats = main.sent.length - during;
+		idle();
+		await main.handlers.agent_end(ended("stop"), mainCtx);
+		now += 60000;
+		await tick();
+		return { during, how: main.sendOpts[0], body: main.sent[0]?.details?.mentions?.[0]?.body, repeats, after: main.sent.length };
+	},
+	async midturnFailed() {
+		const { main, mainCtx, tick, land, idle } = await busy();
+		land();
+		idle();
+		await main.handlers.agent_end(ended("error"), mainCtx);
+		await tick();
+		const early = main.sent.length;
+		now += 31 * 60000;
+		await tick();
+		return { early, later: main.sent.length, how: main.sendOpts.at(-1) };
+	},
+	async midturnStranded() {
+		const { main, mainCtx, tick, idle } = await busy();
+		idle();
+		await main.handlers.agent_end(ended("stop"), mainCtx);
+		await tick();
+		const early = main.sent.length;
+		now += 31000;
+		await tick();
+		return { early, later: main.sent.length };
+	},
 	async route() {
 		const { main, child } = await delivered();
 		return { main: main.sent.length, child: child.sent.length };
@@ -388,6 +437,39 @@ const scenarios = {
 			olderSameText: await run([old, reply("stop")]),
 			neverSent: await run([]),
 		};
+	},
+	async wakeMidTurn() {
+		const { default: wake } = await import(join(ROOT, "omp/wake.ts"));
+		const botDir = join(process.env.OMP_BOT_STATE, "bots", process.env.OMP_BOT_NAME);
+		const held = join(botDir, "wake.json");
+		mkdirSync(join(botDir, "wake"), { recursive: true });
+		const run = async (lands, stop, user = false) => {
+			rmSync(held, { force: true });
+			writeFileSync(join(botDir, "wake", "a.json"), JSON.stringify({ id: "a", text: "helper done", hop: 1, user }));
+			const bot = api();
+			const branch = [];
+			const ctx = context("main", { isIdle: () => false, sessionManager: { getBranch: () => branch } });
+			wake(bot);
+			await bot.handlers.session_start({}, ctx);
+			ctx.timers[0]();
+			const tick = ctx.timers[1];
+			tick(); tick();
+			const during = bot.sent.length;
+			const how = bot.sendOpts[0]?.deliverAs;
+			if (lands) {
+				branch.push({ type: "custom_message", ...bot.sent[0] });
+				bot.handlers.message_end({ message: { role: "custom", ...bot.sent[0] } }, ctx);
+			}
+			ctx.isIdle = () => true;
+			await bot.handlers.agent_end(ended(stop), ctx);
+			const heldAfter = existsSync(held);
+			tick();
+			now += 31 * 60000;
+			tick();
+			await settle();
+			return { during, how, heldAfter, sent: bot.sent.length, user: bot.user.length };
+		};
+		return { landed: await run(true, "stop"), failed: await run(true, "error"), missed: await run(false, "stop"), brief: await run(false, "stop", true) };
 	},
 	async wakeDelivery() {
 		const { default: wake } = await import(join(ROOT, "omp/wake.ts"));

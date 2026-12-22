@@ -8,6 +8,7 @@ export { note } from "./wake-note";
 const viaBash = (): boolean => (globalThis as any)[Symbol.for("omp.codemode.tool")] === "bash";
 
 const HOPS = 16;
+const LAND_MS = 30000;
 const RETRY_MIN_MS = 30000;
 const RETRY_MAX_MS = 30 * 60000;
 const SAFEGUARD = 0x1200;
@@ -88,6 +89,8 @@ export default function wake(pi) {
 	const held = join(dir, "wake.json");
 	let current;
 	let ended = false;
+	let landed = true;
+	let missedAt = 0;
 	let fails = 0;
 	let retryAt = 0;
 
@@ -208,10 +211,34 @@ export default function wake(pi) {
 			"</self-note>",
 		].join("\n");
 
+	const selfNote = entry => ({ customType: "self-note", content: words(entry), display: true, attribution: "agent", details: entry });
+
+	pi.on("message_end", (event, ctx) => {
+		if (ctx.agent?.kind !== "sub" && current && event.message?.customType === "self-note" && event.message.details?.id === current.id) landed = true;
+	});
+
 	pi.on("session_start", async (_event, ctx) => {
 		if (ctx.agent?.kind === "sub") return;
+		const branch = () => ctx.sessionManager?.getBranch?.() ?? [];
+		const joinTurn = () => {
+			if (current || Date.now() < retryAt) return;
+			const entry = next();
+			if (!entry || entry.user || branch().some(item => item?.type === "custom_message" && item.details?.id === entry.id)) return;
+			current = entry;
+			ended = false;
+			landed = false;
+			missedAt = 0;
+			pi.sendMessage(selfNote(entry), { deliverAs: "aside" });
+		};
 		const tick = () => {
-			if (!ctx.isIdle() || ctx.hasPendingMessages()) return;
+			if (!ctx.isIdle()) return joinTurn();
+			if (ctx.hasPendingMessages()) return;
+			if (current && !landed) {
+				missedAt ||= Date.now();
+				if (Date.now() - missedAt < LAND_MS) return;
+				current = undefined;
+				landed = true;
+			}
 			if (current) {
 				if (!ended) return;
 				current = undefined;
@@ -223,12 +250,13 @@ export default function wake(pi) {
 			if (Date.now() < retryAt) return;
 			const entry = next();
 			if (!entry) return;
-			if (finished(ctx.sessionManager?.getBranch?.(), entry)) {
+			if (finished(branch(), entry)) {
 				rmSync(held, { force: true });
 				return;
 			}
 			current = entry;
 			ended = false;
+			landed = true;
 			if (entry.user) {
 				Promise.resolve(pi.sendUserMessage(entry.text)).catch((error: unknown) => {
 					if (current !== entry) return;
@@ -236,10 +264,7 @@ export default function wake(pi) {
 					failEntry(entry, SAFEGUARD_RE.test(msg));
 				});
 			} else {
-				pi.sendMessage(
-					{ customType: "self-note", content: words(entry), display: true, attribution: "agent", details: entry },
-					{ triggerTurn: true },
-				);
+				pi.sendMessage(selfNote(entry), { triggerTurn: true });
 			}
 		};
 		ctx.setTimeout(() => ctx.setInterval(tick, 1000), 5000);
@@ -259,7 +284,7 @@ export default function wake(pi) {
 
 	pi.on("agent_end", async (event, ctx) => {
 		if (ctx.agent?.kind === "sub") return;
-		if (!current) return;
+		if (!current || !landed) return;
 		const final = Array.isArray(event?.messages)
 			? event.messages.findLast(message => message?.role === "assistant")
 			: undefined;

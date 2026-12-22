@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, writeSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readlinkSync, statSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { MCPCliBridge } from "./cli-bridge.ts";
 import { shapeOutput, type ShapeResult } from "./spotlight.ts";
@@ -429,11 +429,16 @@ export default async function codemode(pi: any): Promise<void> {
 	let luinQueue: Promise<unknown> = Promise.resolve();
 	let luinBootstrapped = false;
 	const luinImageSentinel = `__OMP_LUIN_IMAGE_${process.pid}_${Date.now().toString(36)}_${Math.random().toString(16).slice(2, 10)}__`;
+	let luinCwd: string | undefined;
+	const luinAside = new Set<any>();
 	const stopLuin = (): void => {
 		const proc = luinChild;
 		luinChild = null;
 		luinBootstrapped = false;
-		if (!proc) return;
+		luinCwd = undefined;
+		if (proc) killLuin(proc);
+	};
+	const killLuin = (proc: any): void => {
 		try { proc.stdin.end(); } catch {}
 		try {
 			if (process.platform !== "win32" && proc.pid) process.kill(-proc.pid, "SIGKILL");
@@ -469,6 +474,7 @@ export default async function codemode(pi: any): Promise<void> {
 		if (call.timer) clearTimeout(call.timer);
 		if (call.drainTimer) clearTimeout(call.drainTimer);
 		if (call.abort) call.abort();
+		if (call.steer) call.steer();
 		if (luinCall === call) luinCall = null;
 		call.resolve(result);
 	};
@@ -507,11 +513,46 @@ export default async function codemode(pi: any): Promise<void> {
 		const reason = signal ? `bash exited (${signal})` : code !== null ? `bash exited (code ${code})` : `bash exited`;
 		resolveLuinCall(call, { body: info.body, exitCode: code, timedOut: false, died: true, error: reason });
 	};
+	const setLuinAside = (call: any, endsAt: number): void => {
+		const proc = call.proc;
+		if (call.done || luinChild !== proc) return;
+		const path = spill(Buffer.from(buildLuinBody(call).body, "utf8"));
+		let held = "";
+		const end = (how: string): void => {
+			if (!luinAside.delete(proc)) return;
+			clearTimeout(timer);
+			appendFileSync(path, held);
+			killLuin(proc);
+			pi.sendMessage({ customType: "bash-aside", content: `The command that was set aside for a user message has ended: ${how}. Its full output is in ${path}`, display: true, attribution: "agent" }, { deliverAs: "aside" });
+		};
+		const timer = setTimeout(() => end("timed out"), Math.max(1, endsAt - Date.now()));
+		luinAside.add(proc);
+		proc.stderr.on("data", (text: string) => appendFileSync(path, text));
+		proc.stdout.on("data", (text: string) => {
+			held += text;
+			const at = held.indexOf(call.marker);
+			if (at < 0) {
+				appendFileSync(path, held.slice(0, -call.marker.length));
+				held = held.slice(-call.marker.length);
+				return;
+			}
+			const status = /^:(-?\d+)\r?\n/.exec(held.slice(at + call.marker.length));
+			if (!status) return;
+			held = held.slice(0, at);
+			end(`exit ${status[1]}`);
+		});
+		proc.on("exit", (code: number | null) => end(`shell exited (${code ?? "killed"})`));
+		luinChild = null;
+		luinBootstrapped = false;
+		try { luinCwd = readlinkSync(`/proc/${proc.pid}/cwd`); } catch {}
+		resolveLuinCall(call, { body: buildLuinBody(call).body, exitCode: null, timedOut: false, died: false, aside: path });
+	};
 	const ensureLuin = (): any => {
 		if (luinChild && luinChild.exitCode === null) return luinChild;
 		if (luinChild) stopLuin();
-		const proc = spawn(luinBin(), ["--repl"], { stdio: ["pipe", "pipe", "pipe"], env: cliBridge ? cliBridge.childEnv(process.env) : process.env, cwd: process.cwd(), detached: process.platform !== "win32" });
+		const proc = spawn(luinBin(), ["--repl"], { stdio: ["pipe", "pipe", "pipe"], env: cliBridge ? cliBridge.childEnv(process.env) : process.env, cwd: luinCwd && existsSync(luinCwd) ? luinCwd : process.cwd(), detached: process.platform !== "win32" });
 		luinChild = proc;
+		luinCwd = undefined;
 		luinBootstrapped = false;
 		proc.stdin.on("error", () => {});
 		proc.stdout.setEncoding("utf8");
@@ -522,7 +563,7 @@ export default async function codemode(pi: any): Promise<void> {
 		proc.on("exit", (code: number | null, signal: string | null) => handleLuinExit(proc, code, signal));
 		return proc;
 	};
-	const runLuinOnce = (code: string, timeoutSec: number, signal?: AbortSignal): Promise<any> => new Promise((resolve) => {
+	const runLuinOnce = (code: string, timeoutSec: number, signal?: AbortSignal, steering?: AbortSignal): Promise<any> => new Promise((resolve) => {
 		let proc: any;
 		try { proc = ensureLuin(); } catch (error) {
 			resolve({ body: "", exitCode: null, timedOut: false, died: true, error: `bash: ${error instanceof Error ? error.message : String(error)}` });
@@ -548,6 +589,16 @@ export default async function codemode(pi: any): Promise<void> {
 			}
 			signal.addEventListener("abort", onAbort, { once: true });
 			call.abort = () => signal.removeEventListener("abort", onAbort);
+		}
+		if (steering) {
+			const endsAt = Date.now() + timeoutSec * 1000;
+			let grace: ReturnType<typeof setTimeout> | undefined;
+			const onSteer = () => {
+				if (steering.reason === "user") grace = setTimeout(() => setLuinAside(call, endsAt), 1000);
+			};
+			call.steer = () => { clearTimeout(grace); steering.removeEventListener("abort", onSteer); };
+			if (steering.aborted) onSteer();
+			else steering.addEventListener("abort", onSteer, { once: true });
 		}
 		const payload = `${code.endsWith("\n") ? code : `${code}\n`}printf '%s:%s\\n' '${marker}' "$?"\n`;
 		try { proc.stdin.write(payload); } catch (error) {
@@ -575,9 +626,10 @@ export default async function codemode(pi: any): Promise<void> {
 	};
 	const textOf = (result: EvalResult): string =>
 		(result.content ?? []).filter((part): part is { type: "text"; text: string } => part.type === "text").map((part) => part.text).join("\n");
-	const finish = async (options: { ok: boolean; body: string; reset: boolean; started: number; images?: ContentPart[]; details?: Record<string, unknown>; exitCode?: number; source?: string; signal?: AbortSignal }) => {
+	const finish = async (options: { ok: boolean; body: string; reset: boolean; started: number; images?: ContentPart[]; details?: Record<string, unknown>; exitCode?: number; source?: string; signal?: AbortSignal; running?: string }) => {
 		const clippedBody = await clipped(options.body.replace(/\n$/, ""), options.source, options.signal);
 		const receipt: Record<string, unknown> = { ok: options.ok, exit_code: options.exitCode !== undefined ? options.exitCode : options.ok ? 0 : 1, duration_ms: Math.max(0, Math.round(performance.now() - options.started)), language: luinLang ? "bash" : language, reset: options.reset };
+		if (options.running) Object.assign(receipt, { exit_code: null, running: options.running });
 		if (options.reset) receipt.reset_reason = "requested";
 		if (clippedBody.spillPath) {
 			receipt.spill_path = clippedBody.spillPath;
@@ -633,7 +685,7 @@ export default async function codemode(pi: any): Promise<void> {
 								}
 								luinBootstrapped = true;
 							}
-							return await runLuinOnce(code, timeoutSec, signal);
+							return await runLuinOnce(code, timeoutSec, signal, (ctx?.toolContext?.toolCall ?? ctx?.toolCall)?.steeringSignal);
 						} finally {
 							activeSignal = undefined;
 							activeCtx = null;
@@ -649,6 +701,10 @@ export default async function codemode(pi: any): Promise<void> {
 						const extracted = extractLuinImages(body, luinImageSentinel);
 						body = extracted.body;
 						if (extracted.images.length) images = extracted.images;
+					}
+					if (run.aside) {
+						const note = `bash: the user wrote to you, so this command was set aside. It is still running, for at most ${timeoutSec}s in all; its output goes to ${run.aside} and you get a note when it ends. The next command starts a new shell in the same directory, without this one's variables and functions.`;
+						return await finish({ ok: true, body: body ? `${body.replace(/\n$/, "")}\n${note}` : note, reset: resetRequested, started, images, source: code, signal, running: run.aside });
 					}
 					if (run.timedOut) body = body ? `${body}\nbash: timed out after ${timeoutSec}s` : `bash: timed out after ${timeoutSec}s`;
 					else if (run.error) body = body ? `${body}\n${run.error}` : run.error;
@@ -703,7 +759,7 @@ export default async function codemode(pi: any): Promise<void> {
 		if (typeof event?.systemPrompt === "string") return { systemPrompt: `${event.systemPrompt}\n\n${hint}` };
 		return undefined;
 	});
-	pi.on("session_shutdown", async () => { stopLuin(); cliBridge?.dispose(); });
+	pi.on("session_shutdown", async () => { stopLuin(); for (const proc of luinAside) killLuin(proc); luinAside.clear(); cliBridge?.dispose(); });
 	process.once("exit", () => {
 		cliBridge?.dispose();
 		const proc = luinChild;

@@ -46,6 +46,27 @@ class BoardExtensionTests(unittest.TestCase):
     def test_subagent_factory_does_not_steal_mentions(self):
         self.assertEqual(self.run_scenario("route"), {"main": 1, "child": 0})
 
+    def test_mention_joins_a_running_turn_once_and_acks_when_it_succeeds(self):
+        out = self.run_scenario("midturn")
+        self.assertEqual(out, {"during": 1, "how": {"deliverAs": "aside"}, "body": "hello", "repeats": 0, "after": 1})
+        self.assertEqual(self.acked(), [1])
+
+    def test_mention_that_joined_a_failed_turn_is_redelivered(self):
+        self.assertEqual(self.run_scenario("midturnFailed"), {"early": 1, "later": 2, "how": {"triggerTurn": True}})
+        self.assertEqual(self.acked(), [0])
+
+    def test_mention_that_never_joined_the_turn_is_not_acked_or_lost(self):
+        self.assertEqual(self.run_scenario("midturnStranded"), {"early": 1, "later": 2})
+        self.assertEqual(self.acked(), [0])
+
+    def test_note_joins_a_running_turn_and_is_neither_lost_nor_repeated(self):
+        self.assertEqual(self.run_scenario("wakeMidTurn"), {
+            "landed": {"during": 1, "how": "aside", "heldAfter": False, "sent": 1, "user": 0},
+            "failed": {"during": 1, "how": "aside", "heldAfter": True, "sent": 2, "user": 0},
+            "missed": {"during": 1, "how": "aside", "heldAfter": True, "sent": 2, "user": 0},
+            "brief": {"during": 0, "heldAfter": True, "sent": 0, "user": 1},
+        })
+
     def test_turn_parked_on_async_work_acks(self):
         self.assertEqual(self.run_scenario("parked"), {"main": 1})
         self.assertEqual(self.acked(), [1])
