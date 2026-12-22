@@ -102,6 +102,20 @@ local function named(root: string, name: string): string
 	return top_sels(root, top_dock(name), "::before") .. " { content: " .. css_str(name) .. "; }"
 end
 
+local function pick_row(i: number, n: number): string
+	return "#pick .ck-item:nth-child(" .. i .. " of .ck-item):nth-last-child(" .. (n - i + 1) .. " of .ck-item)"
+end
+
+local function pick(cx: WindowCx, opts: any, rules: { string }, done: (any, WindowCx) -> ())
+	tern.css("pick", table.concat(rules, "\n"))
+	cx:pick(opts):next(function(item, _, cx2)
+		tern.css("pick", "")
+		if item and cx2 then
+			done(item, cx2)
+		end
+	end)
+end
+
 return {
 	PLUGIN_DIR = PLUGIN_DIR,
 	IS_WINDOWS = IS_WINDOWS,
@@ -123,4 +137,6 @@ return {
 	top_dock = top_dock,
 	chat_of = chat_of,
 	named = named,
+	pick_row = pick_row,
+	pick = pick,
 }

@@ -1,12 +1,31 @@
 local base = require("./base")
 local inbox = require("./inbox")
-local look = require("./today")
+local LOOKS: { [string]: any } = { today = require("./today"), plain = require("./plain") }
 local PLUGIN_DIR, IS_WINDOWS, HOST, STATE = base.PLUGIN_DIR, base.IS_WINDOWS, base.HOST, base.STATE
 local ROOT = PLUGIN_DIR .. "/.."
 local ROSTER = STATE ~= "" and (STATE .. "/bots.json") or ""
 local SWARM = STATE ~= "" and (STATE .. "/bots/Robert/swarm-status.json") or ""
 local SERVED = (tern.getenv("XDG_RUNTIME_DIR") or tern.getenv("TEMP") or "/tmp") .. "/omp-bot"
 local TINTS = { "purple", "teal", "orange", "pink", "blue", "green", "yellow", "red" }
+
+local function wanted(): any
+	local ok, name = pcall(tern.kv.get, "look")
+	return ok and LOOKS[name] or LOOKS.today
+end
+
+local look = wanted()
+
+local function switched(): boolean
+	local want = wanted()
+	if want == look then
+		return false
+	end
+	if not HOST then
+		look.off()
+	end
+	look = want
+	return true
+end
 
 local function quote(s: string): string
 	return "'" .. s:gsub("'", "'\\''") .. "'"
@@ -656,7 +675,7 @@ end
 
 local function save_avatar(name: string, own: { [string]: any }?)
 	local fields = {}
-	for _, kind in ipairs(look.menu.parts) do
+	for _, kind in ipairs({ "shape", "tint", "shading" }) do
 		if own and own[kind] ~= nil then
 			fields[#fields + 1] = tern.json.encode(kind) .. ": " .. tern.json.encode(own[kind])
 		end
@@ -791,7 +810,8 @@ local unloading = false
 
 local function changed(_data: string, cx: WindowCx?)
 	local ok, bots = pcall(roster)
-	if ok and (bots ~= current or look.event("store", nil)) then
+	local moved = switched()
+	if ok and (moved or bots ~= current or look.event("store", nil)) then
 		show(bots)
 		if not HOST then
 			show_tabs(cx)
@@ -857,14 +877,41 @@ tern.command({
 	end,
 	run = remove_bot,
 })
+for _, one in { LOOKS.today, LOOKS.plain } do
+	tern.command({
+		id = one.menu.id,
+		title = one.menu.title,
+		icon = "sparkle",
+		available = function()
+			return not IS_WINDOWS and look == one and one.menu.available()
+		end,
+		run = change_avatar,
+	})
+end
 tern.command({
-	id = "avatar",
-	title = look.menu.title,
+	id = "look",
+	title = "Bots: Look",
 	icon = "sparkle",
-	available = function()
-		return not IS_WINDOWS and look.menu.available()
+	run = function(cx)
+		cx:pick({
+			items = {
+				{ label = "Today", detail = "faces and moods", icon = "sparkle", value = "today", current = look == LOOKS.today },
+				{ label = "Plain", detail = "omp as it comes, each bot by name and colour", icon = "sparkle", value = "plain", current = look == LOOKS.plain },
+			},
+			placeholder = "How the bots look",
+			icon = "sparkle",
+			action = "set",
+		}):next(function(item, _, cx2)
+			if not item then
+				return
+			end
+			tern.kv.set("look", item.value)
+			if switched() then
+				show(roster())
+				show_tabs(cx2)
+			end
+		end)
 	end,
-	run = change_avatar,
 })
 tern.command({
 	id = "open_all",
@@ -889,9 +936,12 @@ tern.command({
 	title = "Bots: Shading for all",
 	icon = "sparkle",
 	available = function()
-		return look.menu.available()
+		return look.menu.shade ~= nil and look.menu.available()
 	end,
 	run = function(cx)
+		if not look.menu.shade then
+			return
+		end
 		look.menu.shade(cx, function(cx2)
 			show(roster())
 			show_tabs(cx2)

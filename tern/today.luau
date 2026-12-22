@@ -1409,6 +1409,7 @@ end
 local pane_bots: { [number]: { name: string, shape: string } } = {}
 local mood_timer: any = nil
 local mood_snap = ""
+local away = false
 
 local function mood_path(name: string): string
 	if STATE == "" then
@@ -1494,7 +1495,7 @@ local function tabs(cx: WindowCx, seen_tabs: any, full: (boolean | number)?)
 				end
 				pane_bots[pane.pane] = { name = bot.name, shape = got.shape }
 				local again = full == true or full == pane.pane
-				if again or not seen[pane.pane] then
+				if again or away or not seen[pane.pane] then
 					moods.hear(bot.name, mood_path(bot.name), got.shape, now)
 				end
 				if not seen[pane.pane] or seen[pane.pane].name ~= bot.name then
@@ -1550,6 +1551,7 @@ local function tabs(cx: WindowCx, seen_tabs: any, full: (boolean | number)?)
 	end
 	moods.flush()
 	local text = table.concat(rules, "\n")
+	away = false
 	if text ~= faces then
 		faces = text
 		tern.css("faces", text)
@@ -1607,14 +1609,32 @@ local function event(name: string, ev: any): boolean
 	return false
 end
 
-tern.on("unload", function()
+local function stop()
 	if mood_timer then
 		mood_timer:cancel()
 		mood_timer = nil
 	end
-end)
+end
+
+tern.on("unload", stop)
+
+local function off()
+	stop()
+	away = true
+	for shape in keyframes do
+		tern.css("marks-" .. shape, "")
+	end
+	for id in pane_faces do
+		tern.css("faces-" .. id, "")
+	end
+	tern.css("faces", "")
+	tern.css("avatars", "")
+	moods.off()
+	keyframes, pane_faces, faces, avatars_css = {}, {}, "", ""
+end
 
 local menu = {
+	id = "avatar",
 	title = "Bots: Change avatar",
 	noun = "avatar",
 	parts = { "shape", "tint", "shading" },
@@ -1661,14 +1681,9 @@ local menu = {
 		end
 	end,
 	pick = function(cx: WindowCx, opts: any, bots: { Bot }, done: (any, WindowCx) -> ())
-		local n = #bots
 		local rules = {}
 		for i, bot in ipairs(bots) do
-			local row = "#pick .ck-item:nth-child("
-				.. i
-				.. " of .ck-item):nth-last-child("
-				.. (n - i + 1)
-				.. " of .ck-item)"
+			local row = base.pick_row(i, #bots)
 			rules[#rules + 1] = ":root:not(#bot) "
 				.. row
 				.. " .ck-ic { width: 28px; height: 28px; background: "
@@ -1681,13 +1696,7 @@ local menu = {
 				.. "; }"
 			rules[#rules + 1] = ":root:not(#bot) " .. row .. " .ck-ic > .ico { display: none; }"
 		end
-		tern.css("pick", table.concat(rules, "\n"))
-		cx:pick(opts):next(function(item, _, cx2)
-			tern.css("pick", "")
-			if item and cx2 then
-				done(item, cx2)
-			end
-		end)
+		base.pick(cx, opts, rules, done)
 	end,
 	shade = function(cx: WindowCx, redraw: (WindowCx?) -> ())
 		local now = shading_all()
@@ -1715,4 +1724,4 @@ local menu = {
 	end,
 }
 
-return { chat = chat, tabs = tabs, phone = phone, event = event, menu = menu }
+return { chat = chat, tabs = tabs, phone = phone, event = event, menu = menu, off = off }

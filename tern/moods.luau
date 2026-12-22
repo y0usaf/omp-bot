@@ -140,6 +140,13 @@ local function flush()
 	dirty = {}
 end
 
+local function off()
+	for shape in extra do
+		tern.css("moods-" .. shape, "")
+		dirty[shape] = true
+	end
+end
+
 local function twin(shape: string, name: string, flip: boolean): string
 	if not flip then
 		return name
@@ -547,6 +554,7 @@ return {
 	snapshot = snapshot,
 	still = still,
 	flush = flush,
+	off = off,
 	frame = frame,
 	body = body,
 	whole = whole,

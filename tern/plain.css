@@ -1,0 +1,11 @@
+%ROOT% .sf-col[data-role^='omp.bot.mark.'],
+%ROOT% .sf-row[data-role^='omp.bot.chat.'] { display: none !important; }
+%ROOT% .tv-dock:has(> .sf-dock > .sf-col > .sf-col[data-role^='omp.bot.top/']) ~ .tv-layer::after,
+%ROOT% .tv-dock:has(> .sf-dock > .sf-col > .sf-col[data-role^='omp.bot.top/']) ~ .tv-fx::after { display: none !important; }
+%ROOT% .tv-dock:has(> .sf-dock > .sf-col > .sf-col[data-role^='omp.bot.top/']) ~ .tv-layer::before,
+%ROOT% .tv-dock:has(> .sf-dock > .sf-col > .sf-col[data-role^='omp.bot.top/']) ~ .tv-fx::before { padding: 0 calc(13.5em / 14) !important; }
+%ROOT% .tv:has(> .tv-dock > .sf-dock > .sf-col > .sf-col[data-role^='omp.bot.top/']) .sf-chat-reader.sf-main > :is([data-role='omp.assistant'], [data-role='omp.assistant.rewound']) > .sf-md::before { display: none; }
+%ROOT% .sf-chat-reader { --mk-w: 0px; --bot-pad: 0px; }
+%ROOT% .sf-chat-reader.sf-dock > .sf-col:not([data-role]):has(> .sf-row[data-role^='omp.bot.chat.']) + .sf-row[data-role='omp.hud.activity'] { margin: 10px 0 8px; padding-left: 0; }
+%PHONE% .sf-chat-reader.sf-dock > .sf-col:not([data-role]):has(> .sf-row[data-role^='omp.bot.chat.']) + .sf-row[data-role='omp.hud.activity'] { padding-left: var(--tv-px); }
+%PHONE% .sf-chat-reader .sf-card[data-role='omp.bot.bubble'] > .sf-card-head { padding-left: 14px; }
