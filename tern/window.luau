@@ -849,6 +849,8 @@ local function show_avatars(bots: { Bot })
 				.. top_sels(base_rt, top_dock, "")
 				.. " { --mk-overhang: "
 				.. num(manifest.overhang or 0)
+				.. "px; --mk-mid: "
+				.. num(manifest.mid or 0)
 				.. "px; --mk-still: "
 				.. rest_url
 				.. "; "

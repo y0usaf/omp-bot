@@ -6,12 +6,19 @@ NS = "{http://www.w3.org/2000/svg}"
 HREF = ("href", "{http://www.w3.org/1999/xlink}href")
 
 
-def lefts(d):
+def reach(d, end=min):
     out = []
     for ring in re.findall(r"M([^Mz]*)", d):
         n = [float(v) for v in re.findall(r"-?[\d.]+", ring)]
-        out.append(n[0] + min([0.0] + [sum(n[2:k + 1:2]) for k in range(2, len(n), 2)]))
+        out.append(n[0] + end([0.0] + [sum(n[2:k + 1:2]) for k in range(2, len(n), 2)]))
     return out
+
+
+def middle(marks, shape, pitch):
+    g = ET.fromstring(gzip.open(os.path.join(marks, shape, "rest.svgz")).read()).find(NS + "g")
+    tx, k = map(float, re.match(r"translate\((\S+) \S+\) scale\((\S+)\)", g.get("transform")).groups())
+    d = " ".join(p.get("d") for p in g.iter(NS + "path"))
+    return tx + k * (min(reach(d)) + max(reach(d, max))) / 2 - pitch / 2
 
 
 def frames(path, pitch):
@@ -25,7 +32,7 @@ def frames(path, pitch):
         for e in cell.iter():
             ref = next((e.get(h) for h in HREF if e.get(h)), None)
             for p in (defs[ref[1:]].iter(NS + "path") if ref else [e] if e.tag == NS + "path" else []):
-                xs += lefts(p.get("d"))
+                xs += reach(p.get("d"))
         yield tx % pitch + k * min(xs), tx // pitch * pitch, ty // pitch * pitch, cell, defs
 
 
@@ -44,6 +51,7 @@ if __name__ == "__main__":
             manifest = json.load(f)
         pitch, size = manifest["pitch"], manifest["size"]
         manifest["overhang"] = round((pitch - size) / 2 - widest(marks, name, pitch)[0], 2)
+        manifest["mid"] = round(middle(marks, name, pitch), 2) + 0.0
         with open(os.path.join(marks, name + ".json"), "w") as f:
             f.write(json.dumps(manifest, separators=(",", ":")))
-        print(name, manifest["overhang"])
+        print(name, manifest["overhang"], manifest["mid"])
