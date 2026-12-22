@@ -1,6 +1,7 @@
 import base64
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -525,6 +526,50 @@ class LiveCodemodeTests(unittest.TestCase):
                 self.assertNotIn(word, footer)
 
     @unittest.skipUnless(os.path.isfile(LUIN_SHELL_BIN), "needs luin-shell")
+    def pipe_codes(self, shell, commands):
+        tmp, work, model, results = self.run_session("leash", [("bash", item) for item in commands], env_extra={"OMP_REPL_MODE_LANG": "leash", "OMP_REPL_SHELL_BIN": shell})
+        self.assertEqual(len(results), len(commands))
+        for message in model.tool_results:
+            self.assertNotIn("PIPESTATUS", json.dumps(message))
+            self.assertNotIn("pipe_exit_codes", json.dumps(message))
+        return [(body_of(item), item["details"]["exit_code"], item["details"].get("pipe_exit_codes")) for item in results]
+
+    def test_exit_codes_of_every_part_of_the_last_pipeline(self):
+        cases = [
+            ("(exit 1) | tail", "", 0, [1, 0]),
+            ("echo a\necho b\n(exit 4) | cat | (exit 3)", "a\nb", 3, [4, 0, 3]),
+            ("(exit 5) | tail # note", "", 0, [5, 0]),
+            ("(exit 6) | cat <<'X'\nbody $x\nX", "body $x", 0, [6, 0]),
+            ("(exit 1) | true &", "", 0, [0]),
+            ("wait; (exit 1) | tail; echo done", "done", 0, [0]),
+            ("set -e; false | true", "", 0, [1, 0]),
+            ("set -e; false", None, 1, None),
+            ("exit 3", None, 3, None),
+            ("if then", None, 2, None),
+            ("set -o pipefail; (exit 8) | cat", "", 8, [8, 0]),
+            ("set +o pipefail; IFS=; (exit 4) | (exit 5)", "", 5, [4, 5]),
+            ("IFS=$'\\n'; (exit 4) | (exit 5)", "", 5, [4, 5]),
+            ("set -x; true", "+ true\n+ printf '%s:%s\\n' M 0", 0, [0]),
+        ]
+        commands = [{"command": case[0]} for case in cases] + [{"command": "sleep 5 | cat", "timeout_sec": 0.5}]
+        plain = tempfile.NamedTemporaryFile("w", suffix="-bash", delete=False)
+        self.addCleanup(os.unlink, plain.name)
+        with plain:
+            plain.write("#!/bin/sh\nexec %s\n" % shutil.which("bash"))
+        os.chmod(plain.name, 0o755)
+        for shell in filter(None, (shutil.which("leash"), plain.name)):
+            got = self.pipe_codes(shell, commands)
+            for (command, body, code, codes), one in zip(cases, got):
+                with self.subTest(shell=os.path.basename(shell), command=command):
+                    self.assertEqual(one[1:], (code, codes))
+                    if body is not None:
+                        self.assertEqual(re.sub(r"__OMP_LUIN_\w+__", "M", one[0]), body)
+            self.assertEqual(got[-1][1:], (124, None))
+
+    def test_a_shell_without_pipe_codes_works_as_before(self):
+        got = self.pipe_codes(LUIN_SHELL_BIN, [{"command": "echo hi | false"}, {"command": "false | echo hi"}])
+        self.assertEqual(got, [("", 1, None), ("hi", 0, None)])
+
     def test_luin_shell_image_and_syntax_recovery(self):
         script = [
             {"command": "export LUIN_KEEP=ok\nmkdir -p saved\ncd saved\nmkfn() { printf 'fn:%s\\n' \"$1\"; }\n,(define luin_keep 7)"},

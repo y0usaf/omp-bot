@@ -6,6 +6,9 @@ import { limited } from "./limit.ts";
 const INLINE_LIMIT = 9216;
 const FOOTER_RESERVE = 768;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const PIPES = '${BASH_VERSION:+${PIPESTATUS[*]/#/.};}';
+const PIPES_PROBE = `if (eval 'true; [ "\${PIPESTATUS[*]/#/.}" = .0 ]') 2>/dev/null; then printf pipes; fi`;
+const STATUS = /^:(-?\d+)(?:((?:\D?\.\d+)*);)?(\r?\n)?/;
 const RUNNER = Symbol.for("omp.codemode.runner");
 const PATCHED = Symbol.for("omp.codemode.patch");
 const SESSION = Symbol.for("omp.codemode.session");
@@ -410,6 +413,7 @@ export default async function codemode(pi: any): Promise<void> {
 	let luinSerial = 0;
 	let luinQueue: Promise<unknown> = Promise.resolve();
 	let luinBootstrapped = false;
+	let luinPipes = "";
 	const luinImageSentinel = `__OMP_LUIN_IMAGE_${process.pid}_${Date.now().toString(36)}_${Math.random().toString(16).slice(2, 10)}__`;
 	let luinCwd: string | undefined;
 	const luinAside = new Set<any>();
@@ -429,14 +433,15 @@ export default async function codemode(pi: any): Promise<void> {
 		try { proc.stdout.destroy(); } catch {}
 		try { proc.stderr.destroy(); } catch {}
 	};
-	const buildLuinBody = (call: any): { body: string; status: number | null } => {
+	const withoutPipes = (call: any, text: string): string => text.replaceAll(`"$?${PIPES}"`, () => `"$?"`).split(call.marker).map((part, i) => i ? part.replace(/^([: ])\$?'?(-?\d+)(?:(?:\D|\\n)?\.\d+)*;'?/, "$1$2") : part).join(call.marker);
+	const buildLuinBody = (call: any): { body: string; status: number | null; pipes?: number[] } => {
 		const text = call.stdout;
 		const idx = text.indexOf(call.marker);
-		if (idx < 0) return { body: call.events.map((event: any) => event.text).join(""), status: null };
+		if (idx < 0) return { body: withoutPipes(call, call.events.map((event: any) => event.text).join("")), status: null };
 		const tail = text.slice(idx + call.marker.length);
-		const match = /^:(-?\d+)\r?\n?/.exec(tail);
+		const match = STATUS.exec(tail);
 		const status = match ? Number(match[1]) : null;
-		const markerEnd = idx + call.marker.length + (match ? match[0].length : 0);
+		const markerEnd = idx + (match ? call.marker.length + match[0].length : 0);
 		let outOffset = 0;
 		let body = "";
 		for (const event of call.events) {
@@ -448,7 +453,8 @@ export default async function codemode(pi: any): Promise<void> {
 			if (start < idx) body += event.text.slice(0, idx - start);
 			if (end > markerEnd) body += event.text.slice(markerEnd - start);
 		}
-		return { body, status };
+		body = withoutPipes(call, body);
+		return { body: match ? body : body.replace(call.marker, ""), status, pipes: match?.[2]?.match(/\d+/g)?.map(Number) };
 	};
 	const resolveLuinCall = (call: any, result: any): void => {
 		if (call.done) return;
@@ -472,7 +478,7 @@ export default async function codemode(pi: any): Promise<void> {
 				call.drainTimer = null;
 				if (call.done) return;
 				const info = buildLuinBody(call);
-				resolveLuinCall(call, { body: info.body, exitCode: info.status, timedOut: false, died: false });
+				resolveLuinCall(call, { body: info.body, exitCode: info.status, pipes: info.pipes, timedOut: false, died: false });
 			}, 25);
 		}
 	};
@@ -489,7 +495,7 @@ export default async function codemode(pi: any): Promise<void> {
 		if (!call || call.proc !== proc || call.done) return;
 		const info = buildLuinBody(call);
 		if (info.status !== null) {
-			resolveLuinCall(call, { body: info.body, exitCode: info.status, timedOut: false, died: false });
+			resolveLuinCall(call, { body: info.body, exitCode: info.status, pipes: info.pipes, timedOut: false, died: false });
 			return;
 		}
 		const reason = signal ? `bash exited (${signal})` : code !== null ? `bash exited (code ${code})` : `bash exited`;
@@ -509,7 +515,7 @@ export default async function codemode(pi: any): Promise<void> {
 		};
 		const timer = setTimeout(() => end("timed out"), Math.max(1, endsAt - Date.now()));
 		luinAside.add(proc);
-		proc.stderr.on("data", (text: string) => appendFileSync(path, text));
+		proc.stderr.on("data", (text: string) => appendFileSync(path, withoutPipes(call, text)));
 		proc.stdout.on("data", (text: string) => {
 			held += text;
 			const at = held.indexOf(call.marker);
@@ -518,8 +524,8 @@ export default async function codemode(pi: any): Promise<void> {
 				held = held.slice(-call.marker.length);
 				return;
 			}
-			const status = /^:(-?\d+)\r?\n/.exec(held.slice(at + call.marker.length));
-			if (!status) return;
+			const status = STATUS.exec(held.slice(at + call.marker.length));
+			if (!status?.[3]) return;
 			held = held.slice(0, at);
 			end(`exit ${status[1]}`);
 		});
@@ -582,7 +588,7 @@ export default async function codemode(pi: any): Promise<void> {
 			if (steering.aborted) onSteer();
 			else steering.addEventListener("abort", onSteer, { once: true });
 		}
-		const payload = `${code.endsWith("\n") ? code : `${code}\n`}printf '%s:%s\\n' '${marker}' "$?"\n`;
+		const payload = `${code.endsWith("\n") ? code : `${code}\n`}printf '%s:%s\\n' '${marker}' "$?${luinPipes}"\n`;
 		try { proc.stdin.write(payload); } catch (error) {
 			const info = buildLuinBody(call);
 			resolveLuinCall(call, { body: info.body, exitCode: null, timedOut: false, died: true, error: `bash: ${error instanceof Error ? error.message : String(error)}` });
@@ -657,10 +663,12 @@ export default async function codemode(pi: any): Promise<void> {
 						activeCtx = ctx;
 						try {
 							if (!luinBootstrapped) {
-								const boot = await runLuinOnce(luinImageBootstrap(luinImageSentinel), Math.max(30, timeoutSec), signal);
+								luinPipes = "";
+								const boot = await runLuinOnce(`${luinImageBootstrap(luinImageSentinel)}; ${PIPES_PROBE}`, Math.max(30, timeoutSec), signal);
 								if (boot.timedOut || boot.error || boot.died || boot.exitCode !== 0) {
 									return { ...boot, error: boot.error || `bash: image bootstrap failed (exit ${boot.exitCode ?? "?"})${boot.body ? `: ${boot.body}` : ""}` };
 								}
+								luinPipes = boot.body.endsWith("pipes") ? PIPES : "";
 								luinBootstrapped = true;
 							}
 							return await runLuinOnce(code, timeoutSec, signal, (ctx?.toolContext?.toolCall ?? ctx?.toolCall)?.steeringSignal);
@@ -688,7 +696,7 @@ export default async function codemode(pi: any): Promise<void> {
 					else if (run.error) body = body ? `${body}\n${run.error}` : run.error;
 					const ok = !run.timedOut && !run.error && run.exitCode === 0;
 					const exitCode = run.timedOut ? 124 : typeof run.exitCode === "number" ? run.exitCode : 1;
-					return await finish({ ok, body, reset: resetRequested, started, images, exitCode, details: { backend: shellBackend(), timed_out: run.timedOut, died: run.died, ...(run.syntaxError ? { syntax_error: true } : {}), ...(run.exitCode !== null ? { shell_exit_code: run.exitCode } : {}) } });
+					return await finish({ ok, body, reset: resetRequested, started, images, exitCode, details: { backend: shellBackend(), timed_out: run.timedOut, died: run.died, ...(run.syntaxError ? { syntax_error: true } : {}), ...(run.exitCode !== null ? { shell_exit_code: run.exitCode } : {}), ...(run.pipes ? { pipe_exit_codes: run.pipes } : {}) } });
 				} catch (error) {
 					return await finish({ ok: false, body: `bash: ${error instanceof Error ? error.message : String(error)}`, reset: resetRequested, started });
 				}
