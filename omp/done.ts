@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { STATE } from "./paths.ts";
 import { announceDone, installQuietDone } from "./quiet.ts";
@@ -10,6 +10,7 @@ const TIMEOUT = 600000;
 const POLL_MS = 2000;
 const TAIL = 1200;
 const EXPIRES = 12 * 60 * 60 * 1000;
+const SETTLE = 30000;
 
 function readJson(path) {
 	try {
@@ -41,9 +42,9 @@ export default function (pi) {
 		const key = cleanId(id);
 		if (!key) return undefined;
 		const file = join(DIR, `${key}.json`);
-		const spec = readJson(file);
-		if (spec) rmSync(file, { force: true });
-		return spec;
+		const live = join(DIR, `${key}.live`);
+		if (existsSync(file)) renameSync(file, live);
+		return readJson(live);
 	};
 
 	const lastWords = id => {
@@ -75,8 +76,7 @@ export default function (pi) {
 		if (!key) return;
 		watched.delete(key);
 		specs.delete(key);
-		rmSync(join(DIR, `${key}.json`), { force: true });
-		rmSync(join(DIR, `${key}.status`), { force: true });
+		for (const kind of ["json", "live", "status"]) rmSync(join(DIR, `${key}.${kind}`), { force: true });
 	};
 
 	const fail = (id, text) => {
@@ -113,10 +113,12 @@ export default function (pi) {
 				);
 				continue;
 			}
-			if (Date.now() - entry.since > EXPIRES) {
-				watched.delete(id);
-				specs.delete(id);
+			const age = Date.now() - entry.since;
+			if (entry.resumed && age > SETTLE && !where?.getAsyncJobSnapshot?.()?.running.some(job => cleanId(job.id) === id)) {
+				fail(id, `The bot restarted before the done-check on ${id} finished, so it did not run to the end. Treat the result as unchecked and run it yourself: \`${entry.command}\``);
+				continue;
 			}
+			if (age > EXPIRES) forget(id);
 		}
 		if (watched.size === 0 && timer !== undefined) {
 			where?.clearTimer?.(timer);
@@ -124,9 +126,9 @@ export default function (pi) {
 		}
 	};
 
-	const watch = (ctx, id, command, ask) => {
+	const watch = (ctx, id, command, ask, resumed = false) => {
 		if (!id) return;
-		watched.set(id, { command, ask, since: Date.now() });
+		watched.set(id, { command, ask, resumed, since: Date.now() });
 		where = ctx;
 		if (timer === undefined) {
 			timer = ctx.setInterval(sweep, POLL_MS);
@@ -186,6 +188,10 @@ export default function (pi) {
 				if (spec) specs.set(id, spec);
 			}
 			return;
+		}
+		for (const file of existsSync(DIR) ? readdirSync(DIR) : []) {
+			const spec = file.endsWith(".live") && readJson(join(DIR, file));
+			if (spec) watch(ctx, file.slice(0, -5), spec.command, spec.ask, true);
 		}
 		let native;
 		try {
