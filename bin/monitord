@@ -29,12 +29,12 @@ const subs = new Map<Socket, string | undefined>();
 const dying = new Set<number>();
 const hooks = new Set<number>();
 const loaded = new Set<string>();
-let up = false;
+let up = false, restoring = false;
 
 const saved = (owner: string) => join(STATE, "bots", owner, `monitors.${hostname()}.json`);
 const save = (owner: string) => {
-	if (!up || !loaded.has(owner) || !existsSync(join(STATE, "bots", owner))) return;
-	const f = saved(owner), reqs = [...mons.values()].filter(m => m.owner === owner).map(m => m.req);
+	if (!up || restoring || !loaded.has(owner) || !existsSync(join(STATE, "bots", owner))) return;
+	const f = saved(owner), reqs = [...mons.values()].filter(m => m.owner === owner).map(m => ({ ...m.req, state: { next: m.next, digest: m.digest, seen: [...m.seen.keys()], last: m.last, pending: m.pending, omitted: m.omitted, ended: m.ended, wakes: m.wakes, lastWake: m.lastWake } }));
 	try {
 		if (!reqs.length) return rmSync(f, { force: true });
 		writeFileSync(`${f}.tmp`, JSON.stringify(reqs), { mode: 0o600 });
@@ -46,7 +46,9 @@ const load = (owner: string) => {
 	let reqs;
 	try { reqs = JSON.parse(readFileSync(saved(owner), "utf8")); } catch (e) { return void process.stderr.write(`monitord: cannot read watches of ${owner}: ${(e as Error).message}\n`); }
 	loaded.add(owner);
-	const errors = reqs.map(r => start(r)).filter(r => !r.ok).map(r => r.error);
+	restoring = true;
+	const errors = reqs.map(({ state, ...r }) => start(r, state)).filter(r => !r.ok).map(r => r.error);
+	restoring = false;
 	if (errors.length) note(join(STATE, "bots", owner), `[monitor] could not restart after a daemon restart: ${errors.join("; ")}`, 0, true);
 	save(owner);
 };
@@ -75,17 +77,19 @@ const qualify = (m, raw: string) => {
 	const text = raw.replace(/\r$/, "");
 	return !text.trim() || /^idle$/i.test(text.trim()) || m.grep?.test(text) === false ? undefined : redactMonitorLine(text);
 };
+const arm = m => (m.timer ??= setTimeout(() => flush(m), Math.max(m.debounce, Math.min(m.cooldown, m.lastWake + m.cooldown - Date.now()))));
 const push = (m, text: string, event = "line") => {
 	m.pending.push(text);
 	m.bytes += text.length + 1;
 	m.lastEvent = Date.now();
 	publish(m, event, text);
 	while (m.bytes > 131072 && m.pending.length > 1) (m.bytes -= m.pending.shift().length + 1), m.omitted++;
-	m.timer ??= setTimeout(() => flush(m), Math.max(m.debounce, m.lastWake + m.cooldown - Date.now()));
+	arm(m);
 };
 const line = (m, raw: string) => {
 	const text = qualify(m, raw);
 	if (text === undefined) return;
+	m.dirty = true;
 	const h = sha(text);
 	const dup = m.seen.delete(h) || h === m.last;
 	m.seen.set((m.last = h), 1);
@@ -109,6 +113,14 @@ const flush = m => {
 	m.lastWake = Date.now();
 	m.wakes++;
 	if (m.once || m.ended) stop(m);
+	else save(m.owner);
+};
+const schedule = m => (m.tick = setTimeout(() => run(m) || advance(m), Math.max(0, m.next - Date.now())));
+const advance = m => {
+	const step = m.every * 1000;
+	m.next += step * Math.max(1, Math.floor((Date.now() - m.next) / step) + 1);
+	save(m.owner);
+	schedule(m);
 };
 const run = m => {
 	const sh = m.cmd.length === 1;
@@ -124,6 +136,7 @@ const run = m => {
 		const parts = (bufs[i] + chunk.toString("utf8")).split("\n");
 		bufs[i] = parts.pop() ?? "";
 		for (const p of parts) m.every ? m.out.push(p) : line(m, p);
+		if (m.dirty) (m.dirty = false), save(m.owner);
 	};
 	child.stdout.on("data", feed(0));
 	child.stderr.on("data", feed(1));
@@ -131,12 +144,13 @@ const run = m => {
 		m.child = undefined;
 		if (m.stopped) return;
 		const rest = bufs.filter(Boolean);
-		if (!m.every) return rest.forEach(p => line(m, p)), (m.ended = true), push(m, `[exit ${code ?? signal}]`, "exit");
+		if (!m.every) return rest.forEach(p => line(m, p)), (m.ended = true), push(m, `[exit ${code ?? signal}]`, "exit"), save(m.owner);
 		sig(child.pid!, "SIGTERM");
 		const lines = [...m.out.splice(0), ...rest].map(l => qualify(m, l)).filter(l => l !== undefined);
 		const d = sha(lines.join("\n"));
 		if (d !== m.digest && lines.length) lines.forEach(l => push(m, l));
 		m.digest = d;
+		advance(m);
 	});
 	return true;
 };
@@ -145,14 +159,14 @@ const stop = (m, sync = false) => {
 	m.stopped = true;
 	save(m.owner);
 	clearTimeout(m.timer);
-	clearInterval(m.tick);
+	clearTimeout(m.tick);
 	rmSync(m.log, { force: true });
 	if (!m.pgid) return;
 	sig(m.pgid, "SIGTERM");
 	dying.add(m.pgid);
 	if (!sync) setTimeout(() => (dying.delete(m.pgid), live(m.pgid) && sig(m.pgid, "SIGKILL")), GRACE).unref();
 };
-const start = r => {
+const start = (r, s: any = {}) => {
 	const on = (Array.isArray(r.on) ? r.on : r.on ? [r.on] : []).map(String);
 	const bad = on.find(s => !(s === "stream" || s === "notify" || /^exec:./s.test(s) || (/^bot:[A-Za-z0-9_.-]{1,64}$/.test(s) && existsSync(join(STATE, "bots", s.slice(4))))));
 	if (bad) return fail(`invalid or unknown sink ${bad}`, 2);
@@ -166,11 +180,13 @@ const start = r => {
 	let grep;
 	try { grep = r.grep ? new RegExp(r.grep) : undefined; } catch { return fail(`invalid --grep ${r.grep}`, 2); }
 	const every = r.every == null ? 0 : num(r.every, 1, 1, 86400);
-	const m = { id, owner, on, every, grep, mode: every ? `every ${every}s` : "stream", req: { ...r, name: id, owner }, cmd: r.cmd.map(String), once: !!r.once, debounce: num(r.debounce, 1000, 0, 60000), cooldown: num(r.cooldown, 5000, 0, 86400000), maxBytes: num(r.max_bytes, INLINE, 1024, INLINE), log: join(data, `${id}.log`), pending: [], out: [], bytes: 0, omitted: 0, seen: new Map(), last: "", digest: "", wakes: 0, lastWake: 0, lastEvent: 0, logBytes: 0, started: Date.now() } as any;
+	const now = Date.now(), pending = (s.pending ?? []).map(String);
+	const m = { id, owner, on, every, grep, mode: every ? `every ${every}s` : "stream", req: { ...r, name: id, owner }, cmd: r.cmd.map(String), once: !!r.once, debounce: num(r.debounce, 1000, 0, 60000), cooldown: num(r.cooldown, 5000, 0, 86400000), maxBytes: num(r.max_bytes, INLINE, 1024, INLINE), log: join(data, `${id}.log`), pending, out: [], bytes: pending.reduce((n, l) => n + l.length + 1, 0), omitted: s.omitted ?? 0, seen: new Map((s.seen ?? []).map(h => [h, 1])), last: s.last ?? "", digest: s.digest ?? "", ended: !!s.ended, next: Math.min(s.next ?? now, now + every * 1000), wakes: s.wakes ?? 0, lastWake: s.lastWake ?? 0, lastEvent: 0, logBytes: 0, started: now } as any;
 	writeFileSync(m.log, "", { mode: 0o600 });
-	if (!run(m)) return rmSync(m.log, { force: true }), fail(`cannot spawn ${m.cmd[0]}`);
+	if (!m.ended && (!every || m.next <= now) && !run(m)) return rmSync(m.log, { force: true }), fail(`cannot spawn ${m.cmd[0]}`);
 	mons.set(id, m);
-	if (every) m.tick = setInterval(() => m.child || run(m), every * 1000);
+	if (every && !m.child) schedule(m);
+	if (pending.length) arm(m);
 	save(owner);
 	return { ok: true, data: { id, pgid: m.pgid, log: m.log, on } };
 };
@@ -178,7 +194,7 @@ const handle = (r, c: Socket) => {
 	if (r?.v !== 1) return fail("wire version must be 1", 2);
 	if (r.op === "start") return start(r);
 	if (r.op === "subscribe") return subs.set(c, r.name ? String(r.name) : undefined), { ok: true, data: { subscribed: r.name ?? "*" }, keep: true };
-	if (r.op === "list") return { ok: true, data: [...mons.values()].map(m => ({ id: m.id, owner: m.owner, on: m.on, mode: m.mode, pid: m.child?.pid ?? null, pgid: m.pgid, uptime_s: Math.round((Date.now() - m.started) / 1000), wakes_sent: m.wakes, last_event_ts: m.lastEvent || null, cmd: m.cmd.join(" ") })) };
+	if (r.op === "list") return { ok: true, data: [...mons.values()].map(m => ({ id: m.id, owner: m.owner, on: m.on, mode: m.mode, pid: m.child?.pid ?? null, pgid: m.pgid ?? null, uptime_s: Math.round((Date.now() - m.started) / 1000), wakes_sent: m.wakes, last_event_ts: m.lastEvent || null, cmd: m.cmd.join(" ") })) };
 	const ids = r.op === "stop" && r.all ? [...mons.keys()] : [String(r.id)];
 	if (!r.all && !mons.has(ids[0])) return fail(`unknown monitor ${r.id}`);
 	if (r.op === "stop") return ids.forEach(id => stop(mons.get(id))), { ok: true, data: ids };

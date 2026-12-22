@@ -4,7 +4,7 @@ import { join } from "node:path";
 
 const [op, ...args] = process.argv.slice(2);
 const env = process.env;
-const usage = "usage: monitor start [NAME | --name ID] [--on SINK]... [--stream | --every SEC] [--grep RE] [--debounce MS] [--cooldown MS] [--once] [--max-bytes N] -- CMD...\n       monitor list [--json] | monitor stop ID|--all | monitor tail ID [--lines N] | monitor subscribe [ID]\n       SINK: bot:NAME | exec:CMD | notify | stream (default bot:$OMP_BOT_NAME when set)";
+const usage = "usage: monitor start [NAME | --name ID] [--on SINK]... [--stream | --every SEC] [--grep RE] [--debounce MS] [--cooldown MS] [--once] [--max-bytes N] -- CMD...\n       monitor list [--json] | monitor stop ID|--all | monitor tail ID [--lines N] | monitor subscribe [ID]\n       SINK: bot:NAME | exec:CMD | notify | stream (default bot:$OMP_BOT_NAME when set)\n       Watches survive a monitord restart. A --stream command is started again, so what it would have printed while monitord was down can be missed.";
 const die = (msg: string, code = 2): never => process.exit((process.stderr.write(`${msg}\n`), code));
 const sock = env.MONITOR_SOCK || env.OMP_MONITOR_SOCK || join(env.XDG_RUNTIME_DIR || "/tmp", "monitor", "sock");
 if (!op || op === "-h" || op === "--help") die(usage, op ? 0 : 2);
@@ -35,7 +35,7 @@ const reply = () => {
 	if (r.v !== 1) die(`monitor: unsupported wire version ${r.v}`, 2);
 	if (!r.ok) die(`monitor: ${r.error}`, r.code ?? 1);
 	if (op === "subscribe") return process.stdout.write(out.slice(out.indexOf("\n") + 1));
-	if (op === "list" && !req.json) for (const m of r.data) console.log(`${m.id}\t${m.mode}\tpgid=${m.pgid}\tup=${m.uptime_s}s\twakes=${m.wakes_sent}\ton=${m.on.join(",") || "stream"}\t${m.cmd}`);
+	if (op === "list" && !req.json) for (const m of r.data) console.log(`${m.id}\t${m.mode}\tpgid=${m.pgid ?? "-"}\tup=${m.uptime_s}s\twakes=${m.wakes_sent}\ton=${m.on.join(",") || "stream"}\t${m.cmd}`);
 	else if (op === "tail") process.stdout.write(r.data);
 	else console.log(JSON.stringify(r.data));
 };
