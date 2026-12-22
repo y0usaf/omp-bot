@@ -1,8 +1,9 @@
 #!/usr/bin/env bun
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { connect, createServer, type Socket } from "node:net";
+import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { STATE } from "../omp/paths";
 import { shapeBM25, shapePlainSpill } from "../omp/spotlight";
@@ -27,6 +28,29 @@ const mons = new Map<string, any>();
 const subs = new Map<Socket, string | undefined>();
 const dying = new Set<number>();
 const hooks = new Set<number>();
+const loaded = new Set<string>();
+let up = false;
+
+const saved = (owner: string) => join(STATE, "bots", owner, `monitors.${hostname()}.json`);
+const save = (owner: string) => {
+	if (!up || !loaded.has(owner) || !existsSync(join(STATE, "bots", owner))) return;
+	const f = saved(owner), reqs = [...mons.values()].filter(m => m.owner === owner).map(m => m.req);
+	try {
+		if (!reqs.length) return rmSync(f, { force: true });
+		writeFileSync(`${f}.tmp`, JSON.stringify(reqs), { mode: 0o600 });
+		renameSync(`${f}.tmp`, f);
+	} catch (e) { process.stderr.write(`monitord: cannot save watches of ${owner}: ${(e as Error).message}\n`); }
+};
+const load = (owner: string) => {
+	if (loaded.has(owner) || !existsSync(saved(owner))) return;
+	let reqs;
+	try { reqs = JSON.parse(readFileSync(saved(owner), "utf8")); } catch (e) { return void process.stderr.write(`monitord: cannot read watches of ${owner}: ${(e as Error).message}\n`); }
+	loaded.add(owner);
+	const errors = reqs.map(r => start(r)).filter(r => !r.ok).map(r => r.error);
+	if (errors.length) note(join(STATE, "bots", owner), `[monitor] could not restart after a daemon restart: ${errors.join("; ")}`, 0, true);
+	save(owner);
+};
+const loadAll = () => { try { readdirSync(join(STATE, "bots")).forEach(load); } catch {} };
 
 const publish = (m, event: string, text: string, extra = {}) => {
 	const msg = `${JSON.stringify({ v: 1, event, name: m.id, ts: Date.now(), text, ...extra })}\n`;
@@ -121,6 +145,7 @@ const run = m => {
 const stop = (m, sync = false) => {
 	mons.delete(m.id);
 	m.stopped = true;
+	save(m.owner);
 	clearTimeout(m.timer);
 	clearInterval(m.tick);
 	rmSync(m.log, { force: true });
@@ -134,6 +159,8 @@ const start = r => {
 	const bad = on.find(s => !(s === "stream" || s === "notify" || /^exec:./s.test(s) || (/^bot:[A-Za-z0-9_.-]{1,64}$/.test(s) && existsSync(join(STATE, "bots", s.slice(4))))));
 	if (bad) return fail(`invalid or unknown sink ${bad}`, 2);
 	const owner = String(r.owner || on.find(s => s.startsWith("bot:"))?.slice(4) || "anon");
+	load(owner);
+	loaded.add(owner);
 	if (mons.size >= CAP || [...mons.values()].filter(m => m.owner === owner).length >= PER_OWNER) return fail(`limit of ${CAP} live monitors (${PER_OWNER}/owner) reached`);
 	const id = r.name ? String(r.name) : `m-${randomBytes(3).toString("hex")}`;
 	if (!/^[A-Za-z0-9_.-]{1,48}$/.test(id) || mons.has(id)) return fail(`invalid or duplicate monitor id ${id}`);
@@ -141,11 +168,12 @@ const start = r => {
 	let grep;
 	try { grep = r.grep ? new RegExp(r.grep) : undefined; } catch { return fail(`invalid --grep ${r.grep}`, 2); }
 	const every = r.every == null ? 0 : num(r.every, 1, 1, 86400);
-	const m = { id, owner, on, every, grep, mode: every ? `every ${every}s` : "stream", cmd: r.cmd.map(String), once: !!r.once, debounce: num(r.debounce, 1000, 0, 60000), cooldown: num(r.cooldown, 5000, 0, 86400000), maxBytes: num(r.max_bytes, INLINE, 1024, INLINE), log: join(data, `${id}.log`), pending: [], out: [], bytes: 0, omitted: 0, seen: new Map(), last: "", digest: "", wakes: 0, lastWake: 0, lastEvent: 0, logBytes: 0, started: Date.now() } as any;
+	const m = { id, owner, on, every, grep, mode: every ? `every ${every}s` : "stream", req: { ...r, name: id, owner }, cmd: r.cmd.map(String), once: !!r.once, debounce: num(r.debounce, 1000, 0, 60000), cooldown: num(r.cooldown, 5000, 0, 86400000), maxBytes: num(r.max_bytes, INLINE, 1024, INLINE), log: join(data, `${id}.log`), pending: [], out: [], bytes: 0, omitted: 0, seen: new Map(), last: "", digest: "", wakes: 0, lastWake: 0, lastEvent: 0, logBytes: 0, started: Date.now() } as any;
 	writeFileSync(m.log, "", { mode: 0o600 });
 	if (!run(m)) return rmSync(m.log, { force: true }), fail(`cannot spawn ${m.cmd[0]}`);
 	mons.set(id, m);
 	if (every) m.tick = setInterval(() => m.child || run(m), every * 1000);
+	save(owner);
 	return { ok: true, data: { id, pgid: m.pgid, log: m.log, on } };
 };
 const handle = (r, c: Socket) => {
@@ -159,7 +187,6 @@ const handle = (r, c: Socket) => {
 	if (r.op === "tail") return { ok: true, data: readFileSync(mons.get(ids[0]).log, "utf8").split("\n").slice(-num(r.lines, 50, 1, 100000) - 1).map(redactMonitorLine).join("\n") };
 	return fail(`unknown op ${r.op}`, 2);
 };
-let up = false;
 const dispose = () => {
 	if (!up) return;
 	up = false;
@@ -192,6 +219,8 @@ probe.on("error", () => {
 	rmSync(sock, { force: true });
 	mkdirSync(data, { recursive: true, mode: 0o700 });
 	up = true;
+	loadAll();
+	setInterval(loadAll, 5000);
 	server.listen(sock, () => {
 		chmodSync(sock, 0o600);
 		process.stderr.write(`monitord: listening on ${sock}\n`);
