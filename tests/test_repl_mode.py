@@ -304,6 +304,8 @@ class LiveCodemodeTests(unittest.TestCase):
         self.assertGreater(os.path.getsize(spill_path), 16384)
         self.assertGreater(receipt.get("total_bytes", 0), 16384)
         self.assertIn("full output: " + spill_path, result["content"][0]["text"])
+        with open(spill_path, encoding="utf-8") as fh:
+            self.assertIn("\n" + fh.read().rstrip("\n").splitlines()[-1][-200:], "\n" + result["content"][0]["text"])
         self.assertLessEqual(len(result["content"][0]["text"].encode()), 9216)
 
     def test_python_codemode_live(self):
