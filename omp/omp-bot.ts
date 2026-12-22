@@ -77,7 +77,6 @@ interface NativeSurfaceHook {
 	readonly key: string;
 	readonly order?: number;
 	readonly main?: NativeNodesTransform;
-	readonly dock?: NativeNodesTransform;
 	readonly layer?: NativeNodesTransform;
 }
 interface NativeSurfaceHookRegistry {
@@ -657,34 +656,6 @@ function createMarked(block: UiNode, role: string): UiNode {
 	return rooted(block, () => jsx("col", { role, children: [block] }) as UiNode);
 }
 
-function hasWorkingChild(node: UiNode): boolean {
-	if (roleOf(node) === "omp.working") return true;
-	if (roleOf(node) === "omp.hud.status") {
-		return node.children().some(child => roleOf(child) === "omp.working");
-	}
-	return false;
-}
-
-function filterActivityNode(node: UiNode): UiNode {
-	return createRoot(dispose => {
-		const filtered = computed(() => node.children().filter(child => !hasWorkingChild(child)));
-		const props = computed(() => {
-			const p = propsOf(node);
-			if (filtered().length === 0) return { ...p, role: undefined };
-			return p;
-		});
-		const view = new UiNode(node.kind, node.handlers as Record<string, unknown>, undefined, {
-			props: props as never,
-			children: filtered,
-			key: node.key,
-			reveal: node.reveal,
-			scroll: node.scroll,
-		});
-		node.onDispose(dispose);
-		return view;
-	});
-}
-
 function expandBlocks(nodes: readonly UiNode[], answers: Map<string, AskedQuestion[]>): UiNode[] {
 	const out: UiNode[] = [];
 	for (const block of nodes) {
@@ -734,7 +705,6 @@ export default function ompBot(pi: ExtensionAPI) {
 	const stamps = new WeakMap<UiNode, number | null>();
 	const times = new WeakMap<UiNode, { ts: number; user: boolean; node: UiNode }>();
 	const mores = new WeakMap<UiNode, UiNode>();
-	const dockFiltered = new WeakMap<UiNode, UiNode>();
 
 	const statusNode = buildStatusNode(bot);
 
@@ -919,19 +889,6 @@ export default function ompBot(pi: ExtensionAPI) {
 					shownBlocks.push(item.node);
 				}
 				return shownBlocks;
-			},
-			dock(nodes) {
-				bot.tick();
-				if (!state.on) return nodes;
-				return nodes.map(node => {
-					if (roleOf(node) !== "omp.hud.activity") return node;
-					let filtered = dockFiltered.get(node);
-					if (!filtered) {
-						filtered = filterActivityNode(node);
-						dockFiltered.set(node, filtered);
-					}
-					return filtered;
-				});
 			},
 		});
 	}
