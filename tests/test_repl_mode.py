@@ -303,7 +303,7 @@ class LiveCodemodeTests(unittest.TestCase):
         self.assertEqual(os.stat(spill_path).st_mode & 0o777, 0o600)
         self.assertGreater(os.path.getsize(spill_path), 16384)
         self.assertGreater(receipt.get("total_bytes", 0), 16384)
-        self.assertIn("...[omitted", result["content"][0]["text"])
+        self.assertIn("full output: " + spill_path, result["content"][0]["text"])
         self.assertLessEqual(len(result["content"][0]["text"].encode()), 9216)
 
     def test_python_codemode_live(self):
@@ -588,7 +588,7 @@ class LiveCodemodeTests(unittest.TestCase):
 
     def test_inline_limit_default_cap(self):
         steps = [("py", {"code": "for i in range(400): print('y' * 30)"})]
-        _, _, _, default_results = self.run_session("py", steps, env_extra={"OMP_SPOTLIGHT_DISABLED": "1"})
+        _, _, _, default_results = self.run_session("py", steps)
         default_receipt = receipt_of(default_results[0])
         self.assertTrue(default_receipt.get("spill_path"), default_receipt)
         self.assertLessEqual(len(default_results[0]["content"][0]["text"].encode()), 9216)

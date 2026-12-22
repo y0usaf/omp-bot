@@ -6,7 +6,7 @@ import { connect, createServer, type Socket } from "node:net";
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { STATE } from "../omp/paths";
-import { shapeBM25, shapePlainSpill } from "../omp/spotlight";
+import { limited } from "../omp/limit";
 import { note } from "../omp/wake-note";
 
 const CAP = 16, PER_OWNER = 8, GRACE = 2000, INLINE = 8192, HOOK_MS = 10000;
@@ -101,11 +101,9 @@ const flush = m => {
 	Object.assign(m, { pending: [], bytes: 0, omitted: 0 });
 	let text = `${head}\n${body}`, spill;
 	if (Buffer.byteLength(text) > m.maxBytes) {
-		const opts = { body, spillPath: (spill = join(data, `${m.id}-${Date.now()}.spill`)), totalBytes: Buffer.byteLength(body), source: m.cmd.join(" "), maxBytes: m.maxBytes - Buffer.byteLength(head) - 1 };
+		spill = join(data, `${m.id}-${Date.now()}.spill`);
 		writeFileSync(spill, body, { mode: 0o600 });
-		let shaped = "";
-		try { shaped = shapeBM25(opts).text; } catch {}
-		text = `${head}\n${shaped && Buffer.byteLength(shaped) <= opts.maxBytes ? shaped : shapePlainSpill(opts).text}`;
+		text = `${head}\n${limited(body, m.maxBytes - Buffer.byteLength(head) - 1, spill)}`;
 	}
 	deliver(m, text, spill);
 	m.lastWake = Date.now();

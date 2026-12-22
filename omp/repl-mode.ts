@@ -2,7 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readlinkSync, statSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { MCPCliBridge } from "./cli-bridge.ts";
-import { shapeOutput, type ShapeResult } from "./spotlight.ts";
+import { limited } from "./limit.ts";
 const INLINE_LIMIT = 9216;
 const FOOTER_RESERVE = 768;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -41,29 +41,11 @@ function spill(bytes: Buffer): string {
 	try { for (let offset = 0; offset < bytes.length; ) offset += writeSync(fd, bytes, offset, bytes.length - offset); } finally { closeSync(fd); }
 	return path;
 }
-function plainSlice(bytes: Buffer, body: string, spillPath: string): { text: string; spillPath: string; totalBytes: number; spotlight: ShapeResult } {
-	const footer = `[spotlight:spill full=${bytes.length}B spill=${spillPath}]`;
-	const budget = Math.max(64, INLINE_LIMIT - FOOTER_RESERVE - Buffer.byteLength(footer, "utf8") - 48);
-	const headBudget = Math.floor(budget * 0.65);
-	const tailBudget = Math.max(0, budget - headBudget);
-	let headEnd = Math.min(bytes.length, headBudget);
-	while (headEnd > 0 && (bytes[headEnd] & 0xc0) === 0x80) headEnd--;
-	let tailStart = Math.max(headEnd, bytes.length - tailBudget);
-	while (tailStart < bytes.length && (bytes[tailStart] & 0xc0) === 0x80) tailStart++;
-	const omitted = Math.max(0, tailStart - headEnd);
-	const text = `${bytes.subarray(0, headEnd).toString("utf8")}\n...[omitted ${omitted} bytes]...\n${bytes.subarray(tailStart).toString("utf8")}\n${footer}`;
-	return { text, spillPath, totalBytes: bytes.length, spotlight: { text, tier: "spill", omittedBytes: omitted, omittedLines: body.split("\n").length, ms: 0 } };
-}
-async function clipped(body: string, source?: string, signal?: AbortSignal): Promise<{ text: string; spillPath?: string; totalBytes?: number; spotlight?: ShapeResult }> {
+function clipped(body: string): { text: string; spillPath?: string; totalBytes?: number } {
 	const bytes = Buffer.from(body, "utf8");
 	if (bytes.length <= INLINE_LIMIT) return { text: body };
 	const spillPath = spill(bytes);
-	try {
-		const spotlight = await shapeOutput({ body, spillPath, totalBytes: bytes.length, source, maxBytes: INLINE_LIMIT - FOOTER_RESERVE, signal });
-		return { text: spotlight.text, spillPath, totalBytes: bytes.length, spotlight };
-	} catch {
-		return plainSlice(bytes, body, spillPath);
-	}
+	return { text: limited(body, INLINE_LIMIT - FOOTER_RESERVE, spillPath), spillPath, totalBytes: bytes.length };
 }
 function schemaOf(runner: any, name: string): Record<string, unknown> | undefined {
 	const params = runner?.getRegisteredTool?.(name)?.definition?.parameters;
@@ -626,19 +608,15 @@ export default async function codemode(pi: any): Promise<void> {
 	};
 	const textOf = (result: EvalResult): string =>
 		(result.content ?? []).filter((part): part is { type: "text"; text: string } => part.type === "text").map((part) => part.text).join("\n");
-	const finish = async (options: { ok: boolean; body: string; reset: boolean; started: number; images?: ContentPart[]; details?: Record<string, unknown>; exitCode?: number; source?: string; signal?: AbortSignal; running?: string }) => {
-		const clippedBody = await clipped(options.body.replace(/\n$/, ""), options.source, options.signal);
+	const finish = async (options: { ok: boolean; body: string; reset: boolean; started: number; images?: ContentPart[]; details?: Record<string, unknown>; exitCode?: number; running?: string }) => {
+		const clippedBody = clipped(options.body.replace(/\n$/, ""));
 		const receipt: Record<string, unknown> = { ok: options.ok, exit_code: options.exitCode !== undefined ? options.exitCode : options.ok ? 0 : 1, duration_ms: Math.max(0, Math.round(performance.now() - options.started)), language: luinLang ? "bash" : language, reset: options.reset };
 		if (options.running) Object.assign(receipt, { exit_code: null, running: options.running });
 		if (options.reset) receipt.reset_reason = "requested";
 		if (clippedBody.spillPath) {
 			receipt.spill_path = clippedBody.spillPath;
 			receipt.total_bytes = clippedBody.totalBytes;
-			if (clippedBody.spotlight) {
-				receipt.spotlight_tier = clippedBody.spotlight.tier;
-				if (clippedBody.spotlight.model) receipt.spotlight_model = clippedBody.spotlight.model;
-				if (clippedBody.spotlight.fallbackReason) receipt.spotlight_fallback = clippedBody.spotlight.fallbackReason;
-			}
+
 		}
 		const footer = `[${toolName} ${JSON.stringify(receipt)}]`;
 		const content: any[] = [{ type: "text", text: clippedBody.text ? `${clippedBody.text}\n${footer}` : footer }];
@@ -704,13 +682,13 @@ export default async function codemode(pi: any): Promise<void> {
 					}
 					if (run.aside) {
 						const note = `bash: the user wrote to you, so this command was set aside. It is still running, for at most ${timeoutSec}s in all; its output goes to ${run.aside} and you get a note when it ends. The next command starts a new shell in the same directory, without this one's variables and functions.`;
-						return await finish({ ok: true, body: body ? `${body.replace(/\n$/, "")}\n${note}` : note, reset: resetRequested, started, images, source: code, signal, running: run.aside });
+						return await finish({ ok: true, body: body ? `${body.replace(/\n$/, "")}\n${note}` : note, reset: resetRequested, started, images, running: run.aside });
 					}
 					if (run.timedOut) body = body ? `${body}\nbash: timed out after ${timeoutSec}s` : `bash: timed out after ${timeoutSec}s`;
 					else if (run.error) body = body ? `${body}\n${run.error}` : run.error;
 					const ok = !run.timedOut && !run.error && run.exitCode === 0;
 					const exitCode = run.timedOut ? 124 : typeof run.exitCode === "number" ? run.exitCode : 1;
-					return await finish({ ok, body, reset: resetRequested, started, images, exitCode, source: code, signal, details: { backend: shellBackend(), timed_out: run.timedOut, died: run.died, ...(run.syntaxError ? { syntax_error: true } : {}), ...(run.exitCode !== null ? { shell_exit_code: run.exitCode } : {}) } });
+					return await finish({ ok, body, reset: resetRequested, started, images, exitCode, details: { backend: shellBackend(), timed_out: run.timedOut, died: run.died, ...(run.syntaxError ? { syntax_error: true } : {}), ...(run.exitCode !== null ? { shell_exit_code: run.exitCode } : {}) } });
 				} catch (error) {
 					return await finish({ ok: false, body: `bash: ${error instanceof Error ? error.message : String(error)}`, reset: resetRequested, started });
 				}
@@ -735,7 +713,7 @@ export default async function codemode(pi: any): Promise<void> {
 				}
 				const result = await runEval(ctx, code, timeoutSec, false, signal);
 				const images = (result.content ?? []).filter((part): part is ContentPart => part.type === "image");
-				return await finish({ ok: result.isError !== true, body: textOf(result), reset: resetRequested, started, images, source: code, signal, details: result.details });
+				return await finish({ ok: result.isError !== true, body: textOf(result), reset: resetRequested, started, images, details: result.details });
 			} catch (error) {
 				return await finish({ ok: false, body: `py: ${error instanceof Error ? error.message : String(error)}`, reset: resetRequested, started, details: { error: String(error) } });
 			} finally {
