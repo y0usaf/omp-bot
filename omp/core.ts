@@ -101,6 +101,7 @@ export default function core(pi) {
 			}
 			if (genRestarting) return;
 			if (!c.isIdle() || c.hasPendingMessages?.()) return;
+			if ((c.getAsyncJobSnapshot?.()?.running.length ?? 0) > 0) return;
 			if (genFingerprint(name) === genAtStart) return;
 			genRestarting = true;
 			relaunch("omp-bot: runtime generation changed, restarting");

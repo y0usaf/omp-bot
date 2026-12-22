@@ -46,6 +46,9 @@ class GenRestartTest(unittest.TestCase):
     def test_gen_changed_with_pending_messages_does_not_restart(self):
         self.assertEqual(self.run_case("pending")["shutdowns"], 0)
 
+    def test_gen_changed_waits_for_running_task(self):
+        self.assertEqual(self.run_case("task"), {"during": 0, "after": 1})
+
     def test_gen_changed_with_stale_halt_file_still_restarts(self):
         self.assertEqual(self.run_case("halted"), {"shutdowns": 1, "relaunched": True, "idle": True, "pending": False})
 

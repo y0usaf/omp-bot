@@ -626,9 +626,10 @@ const scenarios = {
 		let shutdowns = 0;
 		let idle = true;
 		let pending = false;
+		let running = mode === "task" ? [{ id: "task-1" }] : [];
 		const pi = api();
 		core(pi);
-		const ctx = context("main", { isIdle: () => idle, hasPendingMessages: () => pending, shutdown: () => shutdowns++ });
+		const ctx = context("main", { isIdle: () => idle, hasPendingMessages: () => pending, getAsyncJobSnapshot: () => ({ running, recent: [] }), shutdown: () => shutdowns++ });
 		writeFileSync(gen, "gen1\n");
 		await pi.handlers.session_start({}, ctx);
 		if (mode !== "unchanged") {
@@ -639,6 +640,12 @@ const scenarios = {
 		if (mode === "pending") pending = true;
 		if (mode === "halted") writeFileSync(join(dir, "board-halt.json"), "{}");
 		ctx.timers[0]();
+		if (mode === "task") {
+			const during = shutdowns;
+			running = [];
+			ctx.timers[0]();
+			return { during, after: shutdowns };
+		}
 		return { shutdowns, relaunched: existsSync(relaunch), idle, pending };
 	},
 	async restored_safeguard() {
