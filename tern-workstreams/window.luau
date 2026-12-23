@@ -49,7 +49,7 @@ local function load()
 		end
 	end
 	rows = {}
-	for _, state in { "waiting", "running", "idle" } do
+	for _, state in { "waiting", "running" } do
 		for _, row in order do
 			if live[row.name] and row.state ~= "waiting" then
 				row.state, row.reason = "running", live[row.name]
