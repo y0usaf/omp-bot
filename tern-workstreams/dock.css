@@ -13,6 +13,9 @@ html:has(main#panel.ph-chat) .plugin-mount:has(.ws) {
 .ws {
   margin: 0;
   padding: 0;
+  display: flex;
+  flex-flow: column wrap;
+  align-content: flex-start;
   max-height: calc(100vh - 140px);
   overflow: hidden;
   font: 400 12px/var(--row-h) var(--sans);
@@ -24,6 +27,8 @@ html:has(main#panel.ph-chat) .plugin-mount:has(.ws) {
 
 .ws li {
   display: flex;
+  box-sizing: border-box;
+  width: 100%;
   gap: 8px;
   padding: 0 9px;
   box-shadow: inset 0 -1px 0 var(--cc-console-div);
@@ -43,12 +48,12 @@ html:has(main#panel.ph-chat) .plugin-mount:has(.ws) {
   color: var(--t1);
 }
 
-.ws .ws-waiting {
-  background: var(--accent-tint-strong);
-  box-shadow: inset 2px 0 0 var(--accent);
+.ws .ws-label,
+.ws .ws-waiting span {
+  color: var(--accent-ink, var(--accent));
 }
 
-@media (max-width: 600px) {
+@media (max-width: 1359px) {
   .plugin-mount:has(.ws) {
     display: none;
   }
