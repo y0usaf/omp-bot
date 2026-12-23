@@ -217,7 +217,7 @@ sleep 20
         self.assertEqual(r["salvage_ref"], "refs/salvage/s1")
         self.assertIn("spin-untracked.txt", r["salvage_files"])
 
-    def test_gate_and_max_diff_lines(self):
+    def test_gate(self):
         repo = self.repo()
         call_log = os.path.join(self.root, "calls.log")
         self.env["CALL_LOG"] = call_log
@@ -234,13 +234,6 @@ case "$prompt" in
     ;;
   *gate-fail*)
     echo bad > a.txt
-    ;;
-  *diff-bloat*)
-    i=0
-    while [ $i -lt 12 ]; do echo "line $i" >> a.txt; i=$((i+1)); done
-    ;;
-  *diff-ok*)
-    echo one >> a.txt
     ;;
 esac
 printf '%s\n' '{"type":"agent_end","messages":[]}'
@@ -267,21 +260,6 @@ printf '%s\n' '{"type":"agent_end","messages":[]}'
         self.assertIn("GATE_FAILURE_SENTINEL", log)
         self.assertIn("fix pass 1 of 1", log)
         self.assertIn("gate failed", log)
-
-        open(call_log, "w").close()
-        self.run_helper(["start", "--worktree", repo, "--max-diff-lines", "3", "--timeout", "30", "d1", "diff-bloat"], check=True)
-        self.wait_terminal("d1")
-        rd = self.read_receipt("d1")
-        self.assertEqual(rd["state"], "check_failed")
-        self.assertFalse(rd["promotable"])
-        self.assertIn("diff_budget_exceeded", rd["block_reasons"])
-        self.assertEqual(open(call_log, encoding="utf-8").read().count("CALL\n"), 2)
-
-        self.run_helper(["start", "--worktree", repo, "--max-diff-lines", "5", "--timeout", "30", "d2", "diff-ok"], check=True)
-        self.wait_terminal("d2")
-        rd2 = self.read_receipt("d2")
-        self.assertEqual(rd2["state"], "done")
-        self.assertNotIn("diff_budget_exceeded", rd2["block_reasons"])
 
     def spawn_sleep_wrapper(self):
         proc = subprocess.Popen(["sleep", "300"], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

@@ -51,7 +51,6 @@ interface CheckReceipt {
 	exit_code: number;
 	rounds: number;
 	artifact?: string;
-	diff_lines?: number;
 }
 
 interface SpinInfo { detail: string; failures: number; identical: number; last_event?: string }
@@ -107,7 +106,6 @@ interface JobSpec extends JobBase {
 	max_time: number;
 	stall_timeout?: number;
 	spin_limit?: number;
-	max_diff_lines?: number;
 	resume_from?: string;
 }
 
@@ -170,6 +168,7 @@ const removed = new Map([
 	["rank", "; compare the receipts of the swarm yourself"],
 	["--score-cmd", "; use --gate or --check"],
 	["--score-dir", ""],
+	["--max-diff-lines", "; count the lines in a --gate command"],
 ]);
 const refuseRemoved = (arg: string) => {
 	if (removed.has(arg)) fail(`${arg} was removed${removed.get(arg)}`);
@@ -534,20 +533,6 @@ const salvageWorktree = (h: string, st: JobStatus) => {
 		}
 		return { salvage_ref: ref, salvage_patch: patchPath, salvage_stat: stat, salvage_files: files };
 	});
-};
-
-const worktreeDiffLines = (wt: string, base: string, h: string) => {
-	if (!wt || !base || !existsSync(wt) || git(wt, ["rev-parse", "--git-dir"]).status !== 0) return { lines: 0, files: [] as string[], stat: "" };
-	return withTempIndex(wt, h, env => {
-		let lines = 0;
-		for (const line of (git(wt, ["diff", "--cached", "--numstat", base], env).stdout || "").split("\n")) {
-			const p = line.split("\t");
-			if (p.length >= 2) lines += (Number(p[0]) || 0) + (Number(p[1]) || 0);
-		}
-		const files = (git(wt, ["diff", "--cached", "--name-only", base], env).stdout || "").split("\n").map(x => x.trim()).filter(Boolean).sort();
-		const stat = (git(wt, ["diff", "--cached", "--shortstat", base], env).stdout || "").trim();
-		return { lines, files, stat };
-	}) || { lines: 0, files: [] as string[], stat: "" };
 };
 
 const writeReceipt = (
@@ -1114,7 +1099,6 @@ if (cmd === "start") {
 	let timeoutExplicit: number | undefined;
 	let gateUsed = false;
 	let noWorktree = false;
-	let maxDiffLines = 0;
 	let spinLimit = defaultSpinLimit;
 	let resumeFrom = "";
 	let workstream = "";
@@ -1134,7 +1118,6 @@ if (cmd === "start") {
 		"--check-timeout",
 		"--gate",
 		"--gate-rounds",
-		"--max-diff-lines",
 		"--spin-limit",
 		"--resume-from",
 		"--max-time",
@@ -1187,7 +1170,6 @@ if (cmd === "start") {
 					checkCmd = val;
 					gateUsed = true;
 				} else if (flag === "--gate-rounds") checkRoundsExplicit = parseIntClamped(val, "--gate-rounds", 0, 5);
-				else if (flag === "--max-diff-lines") maxDiffLines = parseIntClamped(val, "--max-diff-lines", 1, 10000000);
 				else if (flag === "--spin-limit") spinLimit = parseIntClamped(val, "--spin-limit", 0, 1000);
 				else if (flag === "--resume-from") resumeFrom = val;
 				else if (flag === "--check-timeout") checkTimeout = parseIntClamped(val, "--check-timeout", 10, 3600);
@@ -1235,7 +1217,7 @@ if (cmd === "start") {
 	if (worktreeRef && !worktreeRepo) fail("--ref requires --worktree");
 	if (swarmSize > 0 && !swarm) fail("--swarm-size requires --swarm");
 
-	const checkRounds = checkRoundsExplicit !== undefined ? checkRoundsExplicit : gateUsed || maxDiffLines > 0 ? 1 : 2;
+	const checkRounds = checkRoundsExplicit !== undefined ? checkRoundsExplicit : gateUsed ? 1 : 2;
 	if (readOnly && ((checkRoundsExplicit !== undefined && checkRoundsExplicit > 0) || checkCmd)) fail("--read-only cannot be combined with --check/--gate or --check-rounds > 0");
 	if (checkCmd && !checkCmd.trim()) fail("--check command is empty");
 
@@ -1349,7 +1331,6 @@ if (cmd === "start") {
 		max_time: maxTime,
 		stall_timeout: stallTimeout,
 		spin_limit: spinLimit,
-		...(maxDiffLines > 0 ? { max_diff_lines: maxDiffLines } : {}),
 		...(resumeFrom ? { resume_from: resumeFrom } : {}),
 	};
 	writeAtomic(join(h, "job.json"), `${JSON.stringify(jobSpec, null, 2)}\n`);
@@ -1416,10 +1397,7 @@ if (cmd === "start") {
 
 	const deadlineMs = performance.now() + job.max_time * 1000;
 	const remainingMs = () => Math.max(0, deadlineMs - performance.now());
-	const gateReserveMs =
-		job.check || (job.max_diff_lines || 0) > 0
-			? Math.min(120000, Math.max(2000, Math.floor(job.max_time * 150)), Math.floor(job.max_time * 1000 * 0.25))
-			: 0;
+	const gateReserveMs = Math.min(120000, Math.max(2000, Math.floor(job.max_time * 150)), Math.floor(job.max_time * 1000 * 0.25));
 	const spinLimitForJob = () => (typeof job.spin_limit === "number" ? job.spin_limit : defaultSpinLimit);
 	const helperModel = (process.env.OMP_BOT_HELPER_MODEL || "").trim();
 	const helperDomain = (process.env.OMP_BOT_HELPER_DOMAIN || "").trim().toLowerCase();
@@ -1948,12 +1926,8 @@ if (cmd === "start") {
 	};
 
 	const runCheckLoop = async (): Promise<{ status: "passed"; checkFile: string } | { status: "killed" } | { status: "timeout"; summary?: string } | { status: "omp_failed"; code: number } | { status: "spin_failed"; spin: SpinInfo } | { status: "check_failed"; summary: string }> => {
-		const diffLimit = job.max_diff_lines || 0;
-		let diffCheck: { lines: number; files: string[]; stat: string } | undefined;
 		const block = (summary: string, output: string) => {
-			if (job.check && lastCheckReceipt && lastCheckReceipt.exit_code !== 0) runtimeReasons.push("gate_failed");
-			if (diffLimit > 0 && diffCheck && diffCheck.lines > diffLimit) runtimeReasons.push("diff_budget_exceeded");
-			if (!runtimeReasons.some(r => r === "gate_failed" || r === "diff_budget_exceeded")) runtimeReasons.push(diffLimit > 0 && diffCheck && diffCheck.lines > diffLimit ? "diff_budget_exceeded" : "gate_failed");
+			runtimeReasons.push("gate_failed");
 			appendFileSync(join(h, "out"), `\n=== ${summary} ===\n${tailText(output, 4000) || "(no output)"}\n`);
 			return { status: "check_failed" as const, summary };
 		};
@@ -1961,44 +1935,25 @@ if (cmd === "start") {
 			if (stopping) return { status: "killed" };
 			const rem = remainingMs();
 			if (rem <= 0) return { status: "timeout" };
-			let failure = "";
-			let failureOutput = "";
-			diffCheck = undefined;
-			if (job.check) {
-				const checkOutPath = join(h, "check.out");
-				const cappedByMaxTime = rem <= job.check_timeout * 1000;
-				const checkTimeoutMs = cappedByMaxTime ? rem : job.check_timeout * 1000;
-				const res = await runDetached("sh", ["-c", job.check], { cwd: job.cwd, env: childCleanEnv(), timeoutMs: checkTimeoutMs, outPath: checkOutPath });
-				const checkOutput = readRaw(checkOutPath).trim();
-				if (stopping) return { status: "killed" };
-				if (res.code === 0 && !res.timedOut) {
-					const checkFile = join(h, "check-last.txt");
-					writeAtomic(checkFile, `command: ${job.check}\nexit_code: 0\n\n${tailText(checkOutput, 40000)}\n`);
-					lastCheckReceipt = { cmd: job.check, exit_code: 0, rounds: st.check_rounds, artifact: checkFile };
-				} else {
-					if ((res.timedOut && cappedByMaxTime) || remainingMs() <= 0) {
-						lastCheckReceipt = { cmd: job.check, exit_code: 124, rounds: st.check_rounds, artifact: checkOutPath };
-						return { status: "timeout" };
-					}
-					const reason = res.timedOut ? `timed out after ${job.check_timeout}s` : `exit code ${res.code}`;
-					failure = `gate failed (${reason}): ${job.check}`;
-					failureOutput = checkOutput;
-					lastCheckReceipt = { cmd: job.check, exit_code: res.timedOut ? 124 : res.code, rounds: st.check_rounds, artifact: checkOutPath };
-				}
+			const checkOutPath = join(h, "check.out");
+			const cappedByMaxTime = rem <= job.check_timeout * 1000;
+			const checkTimeoutMs = cappedByMaxTime ? rem : job.check_timeout * 1000;
+			const res = await runDetached("sh", ["-c", job.check], { cwd: job.cwd, env: childCleanEnv(), timeoutMs: checkTimeoutMs, outPath: checkOutPath });
+			const failureOutput = readRaw(checkOutPath).trim();
+			if (stopping) return { status: "killed" };
+			if (res.code === 0 && !res.timedOut) {
+				const checkFile = join(h, "check-last.txt");
+				writeAtomic(checkFile, `command: ${job.check}\nexit_code: 0\n\n${tailText(failureOutput, 40000)}\n`);
+				lastCheckReceipt = { cmd: job.check, exit_code: 0, rounds: st.check_rounds, artifact: checkFile };
+				return { status: "passed", checkFile };
 			}
-			if (diffLimit > 0) {
-				const wt = job.worktree || job.cwd;
-				const base = job.base_sha || st.base_sha || "";
-				diffCheck = worktreeDiffLines(wt, base, h);
-				if (lastCheckReceipt) lastCheckReceipt = { ...lastCheckReceipt, diff_lines: diffCheck.lines };
-				if (diffCheck.lines > diffLimit) {
-					const msg = `diff budget exceeded: ${diffCheck.lines} lines > ${diffLimit}`;
-					failure = failure ? `${failure}; ${msg}` : msg;
-					const detail = `${msg}${diffCheck.stat ? ` (${diffCheck.stat})` : ""}${diffCheck.files.length ? `\nfiles: ${diffCheck.files.slice(0, 20).join(", ")}` : ""}`;
-					failureOutput = [failureOutput, detail].filter(Boolean).join("\n");
-				}
+			if ((res.timedOut && cappedByMaxTime) || remainingMs() <= 0) {
+				lastCheckReceipt = { cmd: job.check, exit_code: 124, rounds: st.check_rounds, artifact: checkOutPath };
+				return { status: "timeout" };
 			}
-			if (!failure) return { status: "passed", checkFile: join(h, "check-last.txt") };
+			const reason = res.timedOut ? `timed out after ${job.check_timeout}s` : `exit code ${res.code}`;
+			const failure = `gate failed (${reason}): ${job.check}`;
+			lastCheckReceipt = { cmd: job.check, exit_code: res.timedOut ? 124 : res.code, rounds: st.check_rounds, artifact: checkOutPath };
 			if (st.check_rounds >= job.check_rounds) return block(failure, failureOutput);
 			const budget = remainingMs() - gateReserveMs;
 			if (stopping) return { status: "killed" };
@@ -2011,7 +1966,7 @@ if (cmd === "start") {
 				"",
 				`The verification failed (fix pass ${st.check_rounds} of ${job.check_rounds}):`,
 				failure,
-				...(job.check ? [`Command: ${job.check}`] : []),
+				`Command: ${job.check}`,
 				"",
 				"Output (tail):",
 				tailText(failureOutput, 4000) || "(no output)",
@@ -2061,7 +2016,7 @@ if (cmd === "start") {
 			process.exit(0);
 		}
 
-		if (job.check || (job.max_diff_lines || 0) > 0) {
+		if (job.check) {
 			const cr = await runCheckLoop();
 			if (cr.status === "killed") {
 				finalize("killed", "killed");
@@ -2120,7 +2075,6 @@ if (cmd === "start") {
 		"--check-timeout",
 		"--gate",
 		"--gate-rounds",
-		"--max-diff-lines",
 		"--spin-limit",
 		"--resume-from",
 		"--max-time",
