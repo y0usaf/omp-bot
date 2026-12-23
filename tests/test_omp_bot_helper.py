@@ -374,7 +374,7 @@ printf '%s\n' '{"type":"agent_end","messages":[]}'
         self.assertIn("--no-extensions", args)
         self.assertIn(os.path.join(ext, "agy.ts"), args)
         self.assertIn(os.path.join(ext, "board.ts"), args)
-        self.assertIn("--tools=read,grep,glob,board_read", args)
+        self.assertIn("--tools=read,grep,glob", args)
         self.assertIn("sock=/tmp/fake-board.sock", args)
 
     def test_duplicate_active_name_rejected_without_clobbering(self):

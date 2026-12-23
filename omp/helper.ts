@@ -1551,7 +1551,7 @@ if (cmd === "start") {
 				const extPath = join(extDir, extFile);
 				if (existsSync(extPath)) args.push("-e", extPath);
 			}
-			args.push("--no-skills", "--no-rules", "--no-lsp", `--tools=read,grep,glob${existsSync(join(extDir, "board.ts")) ? ",board_read" : ""}`);
+			args.push("--no-skills", "--no-rules", "--no-lsp", "--tools=read,grep,glob");
 		}
 		args.push("--mode", "json", "-p", "--", prompt);
 		return args;
@@ -2406,15 +2406,12 @@ if (cmd === "start") {
 	const text = stepText(words.join(" "));
 	if (!live(at(name || fail(usage)))) fail(`${name} is not running`);
 	let found = false;
-	const saved = editWorkstreams(rows =>
-		rows.flatMap(row => {
-			const job = row.match(JOB_ROW);
-			if (job?.[2] !== `${bot}/${name}`) return [row];
-			if (found) return [];
-			found = true;
-			return [`${job[1]} | running | ${job[2]} ${job[3]} | ${text}`];
-		}),
-	);
+	const saved = editWorkstreams(rows => {
+		const mine = rows.map(row => row.match(JOB_ROW)).find(job => job?.[2] === `${bot}/${name}`);
+		if (!mine) return rows;
+		found = true;
+		return [...rows.filter(row => row.match(JOB_ROW)?.[2] !== mine[2]), `${mine[1]} | running | ${mine[2]} ${mine[3]} | ${text}`];
+	});
 	if (!saved) process.exit(1);
 	if (!found) fail(`${name} was started without --workstream`);
 } else if (cmd === "tail") {

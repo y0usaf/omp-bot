@@ -25,40 +25,33 @@ local function alive(helper: string): string?
 end
 
 local function load()
-	local seen: { [string]: Row }, order: { Row }, live, pids = {}, {}, {}, {}
+	local text: { [string]: string }, names: { string }, pids: { string } = {}, {}, {}
+	rows = {}
 	for _, line in read(FILE):split("\n") do
 		local name, state, reason = line:match("^(.-) | (%a+) ?|? ?(.*)$")
-		if name then
-			if not seen[name] then
-				seen[name] = { name = name, state = "idle", reason = "no helper running" }
-				table.insert(order, seen[name])
+		local pid = if state == "running" then alive(reason) else nil
+		if state == "waiting" then
+			table.insert(rows, { name = name, state = state, reason = reason })
+		elseif pid then
+			if not text[name] then
+				table.insert(names, name)
 			end
-			if state ~= "running" then
-				seen[name].state, seen[name].reason = state, reason
-			else
-				local pid = alive(reason)
-				if pid then
-					live[name] = reason:match(" | (.*)$") or live[name] or ""
-					if not table.find(pids, pid) then
-						table.insert(pids, pid)
-					end
-				elseif seen[name].state == "idle" then
-					seen[name].reason = "no helper running"
-				end
-			end
+			text[name] = reason:match(" | (.*)$") or text[name] or ""
+			table.insert(pids, pid)
 		end
 	end
-	rows = {}
-	for _, state in { "waiting", "running" } do
-		for _, row in order do
-			if live[row.name] and row.state ~= "waiting" then
-				row.state, row.reason = "running", live[row.name]
-			end
-			if row.state == state then
-				table.insert(rows, row)
-			end
+	local waiting = table.clone(rows)
+	table.sort(names)
+	for _, name in names do
+		local held = false
+		for _, row in waiting do
+			held = held or row.name == name
+		end
+		if not held then
+			table.insert(rows, { name = name, state = "running", reason = text[name] })
 		end
 	end
+	table.sort(pids)
 	if shown then
 		tern.ui.update("dock", rows)
 	end
