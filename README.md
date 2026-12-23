@@ -62,6 +62,8 @@ omp, jq and flock on `PATH`, and Tern for tabs. A boxed bot also needs bash, ssh
 
 A bot's own `bots/NAME/config.yml`, if present, is layered over `omp/demo.yml`. `bots/NAME/prompt.md`, if present, is appended to the bot's system prompt, read fresh each turn. `bots/NAME/rules.md` holds standing rules. It is not given to the model, so a bot reads it itself. `tools/NAME/bin/` goes on that bot's `PATH` only.
 
+A bot's command shell, its helpers' shells and their checks run without `LANG`, `LANGUAGE` and `LC_*` (`omp/locale.ts`), so sorting and `ls` go by bytes; omp itself keeps the locale it was started with. Windows y0usaf looks at still get `en_US.UTF-8`: `apps/` comes first on a bot's `PATH` and wraps `tern`, `xdg-open`, `librewolf`, `chromium` and `discord`. For any other command, `in-locale CMD` runs it with that locale; to wrap another app for good, link its name to `apps/in-locale`.
+
 ## Environment
 
 `~/.config/omp-bot/env` is sourced before a bot starts, and `~/.config/omp-bot/box.env` after it for a boxed bot. finix writes both.

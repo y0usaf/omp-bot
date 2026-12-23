@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { unsetLocale } from "./locale.ts";
 import { STATE } from "./paths.ts";
 import { announceDone, installQuietDone } from "./quiet.ts";
 
@@ -152,7 +153,7 @@ export default function (pi) {
 		const before = readJson(file) ?? { rounds: 0 };
 		if (before.state === "passed" || before.state === "failed") return;
 		if ((before.rounds ?? 0) > mine.rounds) return;
-		const result = await pi.exec("sh", ["-c", mine.command], { cwd: mine.cwd, timeout: TIMEOUT });
+		const result = await pi.exec("env", [...unsetLocale(), "sh", "-c", mine.command], { cwd: mine.cwd, timeout: TIMEOUT });
 		const output = `${result.stdout ?? ""}\n${result.stderr ?? ""}`.trim();
 		const tail = output.length > TAIL ? `…${output.slice(-TAIL)}` : output;
 		if (result.code !== 0) {

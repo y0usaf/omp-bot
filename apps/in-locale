@@ -1,0 +1,10 @@
+#!/bin/sh
+app=${0##*/}
+here=${0%/*}
+[ "$app" = in-locale ] || set -- "$app" "$@"
+path=:$PATH:
+while [ "$path" != "${path#*":$here:"}" ]; do path=${path%%":$here:"*}:${path#*":$here:"}; done
+path=${path#:}
+unset LANGUAGE LC_ALL
+export LANG=en_US.UTF-8 PATH="${path%:}"
+exec "$@"

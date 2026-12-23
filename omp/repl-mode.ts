@@ -3,6 +3,7 @@ import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, 
 import { join } from "node:path";
 import { MCPCliBridge } from "./cli-bridge.ts";
 import { limited } from "./limit.ts";
+import { withoutLocale } from "./locale.ts";
 const INLINE_LIMIT = 9216;
 const FOOTER_RESERVE = 768;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -538,7 +539,8 @@ export default async function codemode(pi: any): Promise<void> {
 	const ensureLuin = (): any => {
 		if (luinChild && luinChild.exitCode === null) return luinChild;
 		if (luinChild) stopLuin();
-		const proc = spawn(luinBin(), ["--repl"], { stdio: ["pipe", "pipe", "pipe"], env: cliBridge ? cliBridge.childEnv(process.env) : process.env, cwd: luinCwd && existsSync(luinCwd) ? luinCwd : process.cwd(), detached: process.platform !== "win32" });
+		const env = process.env.OMP_BOT_NAME || process.env.OMP_HELPER_DEPTH ? withoutLocale(process.env) : process.env;
+		const proc = spawn(luinBin(), ["--repl"], { stdio: ["pipe", "pipe", "pipe"], env: cliBridge ? cliBridge.childEnv(env) : env, cwd: luinCwd && existsSync(luinCwd) ? luinCwd : process.cwd(), detached: process.platform !== "win32" });
 		luinChild = proc;
 		luinCwd = undefined;
 		luinBootstrapped = false;

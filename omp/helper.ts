@@ -22,6 +22,7 @@ import {
 import { createConnection, createServer } from "node:net";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { withoutLocale } from "./locale.ts";
 import { note } from "./wake-note.ts";
 import { ROOT, STATE as RAW_STATE } from "./paths.ts";
 
@@ -1873,7 +1874,7 @@ if (cmd === "start") {
 			const checkOutPath = join(h, "check.out");
 			const cappedByMaxTime = rem <= job.check_timeout * 1000;
 			const checkTimeoutMs = cappedByMaxTime ? rem : job.check_timeout * 1000;
-			const res = await runDetached("sh", ["-c", job.check], { cwd: job.cwd, env: childCleanEnv(), timeoutMs: checkTimeoutMs, outPath: checkOutPath });
+			const res = await runDetached("sh", ["-c", job.check], { cwd: job.cwd, env: withoutLocale(childCleanEnv()), timeoutMs: checkTimeoutMs, outPath: checkOutPath });
 			const failureOutput = readRaw(checkOutPath).trim();
 			if (stopping) return { status: "killed" };
 			if (res.code === 0 && !res.timedOut) {

@@ -130,7 +130,7 @@ else
 	cd "${cwd:-$HOME}"
 fi
 export OMP_BOT_NAME="$name" OMP_BOT_TINT="$(field tint)" OMP_BOT_STATE="$state" PI_NO_TITLE=1 PI_NOTIFICATIONS=off
-export PATH="$root/tools/$name/bin:$PATH"
+export PATH="$root/tools/$name/bin:$root/apps:$PATH"
 [ -z "${OMP_BOT_EXTENSION:-}" ] || set -- -e "$OMP_BOT_EXTENSION" "$@"
 [ -z "${OMP_BOT_CWD_EXTENSION:-}" ] || set -- -e "$OMP_BOT_CWD_EXTENSION" "$@"
 [ -z "${OMP_BOT_SECRETS_EXTENSION:-}" ] || set -- -e "$OMP_BOT_SECRETS_EXTENSION" "$@"
