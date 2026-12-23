@@ -136,13 +136,15 @@ interface JobStatus extends JobBase {
 	pid?: string;
 }
 
+const stepText = (text: string): string => (/[|\n]/.test(text) || !text.trim() || text.trim().length > 40 ? fail("say what it is doing in 1 to 40 characters on one line, without |") : text.trim());
+
 const fail = (text: string): never => {
 	console.error(`omp-bot-helper: ${text}`);
 	process.exit(2);
 };
 
 const usage =
-	"usage: omp-bot-helper [--bot NAME] start [FLAGS] NAME [TASK] | list [--json] | tail NAME | kill NAME | clean (NAME|--swarm ID) [--force] | prune | reap | watchdog [--all-bots] [--grace SEC] [--orphan-grace SEC] [--json] | daemon [--sock PATH] [--watchdog-sec SEC] | rank SWARM [--top N] [--json] | swarm --topic TOPIC --domain personal|work --max-tasks N [--idle-wait SEC] [--model MODEL] [--no-review] [START FLAGS]";
+	"usage: omp-bot-helper [--bot NAME] start [FLAGS] NAME [TASK] | list [--json] | say NAME WHAT IT IS DOING | tail NAME | kill NAME | clean (NAME|--swarm ID) [--force] | prune | reap | watchdog [--all-bots] [--grace SEC] [--orphan-grace SEC] [--json] | daemon [--sock PATH] [--watchdog-sec SEC] | rank SWARM [--top N] [--json] | swarm --topic TOPIC --domain personal|work --max-tasks N [--idle-wait SEC] [--model MODEL] [--no-review] [START FLAGS]";
 
 const rawArgs = process.argv.slice(2);
 let cliBot = "";
@@ -166,6 +168,7 @@ const bot = cliBot || process.env.OMP_BOT_NAME || (daemonOrAll ? "" : fail("only
 if (bot && (!/^[A-Za-z0-9._-]+$/.test(bot) || bot.startsWith("."))) fail(`bad bot name "${bot}"`);
 
 const STATE = resolve(RAW_STATE);
+const WORKSTREAMS = join(STATE, "workstreams.txt");
 const dir = bot ? join(STATE, "bots", bot) : join(STATE, "bots");
 const home = join(dir, "helper-jobs");
 const swarmsDir = join(dir, "swarms");
@@ -1183,6 +1186,7 @@ if (cmd === "start") {
 	let scoreDir: "min" | "max" = "min";
 	let scoreDirExplicit = false;
 	let workstream = "";
+	let doing = "";
 	const taskWords: string[] = [];
 	let endOfFlags = false;
 
@@ -1234,7 +1238,12 @@ if (cmd === "start") {
 					val = cmdArgs[++i];
 				}
 				if (flag === "--cwd") cwdArg = val;
-				else if (flag === "--workstream") workstream = /[|\n]/.test(val) || !val.trim() ? fail("--workstream needs a name on one line, without |") : val.trim();
+				else if (flag === "--workstream") {
+					const parts = val.split("|").map(part => part.trim());
+					if (parts.length > 2 || !parts[0] || val.includes("\n")) fail('--workstream needs "NAME" or "NAME | what it is doing" on one line');
+					workstream = parts[0];
+					doing = parts[1] ? stepText(parts[1]) : "";
+				}
 				else if (flag === "--worktree") worktreeRepo = val;
 				else if (flag === "--ref") worktreeRef = val;
 				else if (flag === "--swarm") {
@@ -1342,6 +1351,7 @@ if (cmd === "start") {
 		resume = rr;
 	}
 	let task = (taskWords.length ? taskWords.join(" ") : readFileSync(0, "utf8")).trim() || fail("the task is empty");
+	if (workstream) task += `\n\ny0usaf sees one line about this job. Now, and each time you move to a new step, run: omp-bot-helper --bot ${bot} say ${name} "what you are doing", in at most 40 plain characters and with no code or job names, like "fixing two wrong cases" or "waiting for the build".`;
 	if (resume) {
 		const note = [
 			`RESUME FROM ${resumeFrom} (state=${resume.state}, rc=${resume.rc})`,
@@ -1472,7 +1482,7 @@ if (cmd === "start") {
 	if (childIdent) {
 		writeAtomic(lockPath, `${childIdent}\n`);
 		lockHandedOff = true;
-		if (workstream) appendFileSync(join(STATE, "workstreams.txt"), `\n${workstream} | running | ${bot}/${name} ${childIdent}`);
+		if (workstream) appendFileSync(WORKSTREAMS, `\n${workstream} | running | ${bot}/${name} ${childIdent}${doing && ` | ${doing}`}`);
 	}
 	writeSwarmStatus(dir);
 	console.log(`Started ${name} (pid ${launchedPid}). Its result arrives as a note to yourself; end this turn instead of waiting.`);
@@ -2702,6 +2712,13 @@ if (cmd === "start") {
 			console.log(`${n}\t${stateLabel(h)}\t${taskLine}`);
 		}
 	}
+} else if (cmd === "say") {
+	const [name, ...words] = cmdArgs;
+	const text = stepText(words.join(" "));
+	const ident = live(at(name || fail(usage))) ? read(join(at(name), "pid")).trim() : fail(`${name} is not running`);
+	const row = read(WORKSTREAMS).split("\n").find(line => line.includes(` | running | ${bot}/${name} ${ident}`));
+	if (!row) fail(`${name} was started without --workstream`);
+	else appendFileSync(WORKSTREAMS, `\n${row.split(" | ")[0]} | running | ${bot}/${name} ${ident} | ${text}`);
 } else if (cmd === "tail") {
 	const [name] = cmdArgs;
 	if (!name) fail(usage);

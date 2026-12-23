@@ -16,7 +16,7 @@ local function read(path: string): string
 end
 
 local function alive(helper: string): string?
-	local pid, boot, start = helper:match("(%d+) (%S+) (%d+)$")
+	local pid, boot, start = helper:match("^%S+ (%d+) (%S+) (%d+)")
 	if not pid or boot ~= read("/proc/sys/kernel/random/boot_id"):match("%S+") then
 		return nil
 	end
@@ -37,8 +37,14 @@ local function load()
 				seen[name].state, seen[name].reason = state, reason
 			else
 				local pid = alive(reason)
-				live[name] = live[name] or pid
-				table.insert(pids, pid)
+				if pid then
+					live[name] = reason:match(" | (.*)$") or live[name] or ""
+					if not table.find(pids, pid) then
+						table.insert(pids, pid)
+					end
+				elseif seen[name].state == "idle" then
+					seen[name].reason = "no helper running"
+				end
 			end
 		end
 	end
@@ -46,7 +52,7 @@ local function load()
 	for _, state in { "waiting", "running", "idle" } do
 		for _, row in order do
 			if live[row.name] and row.state ~= "waiting" then
-				row.state, row.reason = "running", "running"
+				row.state, row.reason = "running", live[row.name]
 			end
 			if row.state == state then
 				table.insert(rows, row)
