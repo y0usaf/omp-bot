@@ -285,6 +285,12 @@ class BoardExtensionTests(unittest.TestCase):
         self.assertEqual(out["sentAfterBackoff"], 2)
         self.assertFalse(out["heldAfterOk"])
 
+    def test_a_note_waits_while_every_account_is_used_up(self):
+        out = self.run_scenario("wakeUsedUp")
+        self.assertTrue(out["usedUp"]["kept"])
+        self.assertGreater(out["usedUp"]["sent"], 10)
+        self.assertFalse(out["other"]["kept"])
+
     def test_note_finished_by_a_resumed_turn_is_not_sent_again(self):
         out = self.run_scenario("wakeResumedTurn")
         for name in ("resumed", "steered", "selfNote"):

@@ -120,7 +120,7 @@ export default function wake(pi) {
 		pi.logger?.warn?.(`wake: ${reason}`, { id: entry?.id });
 	};
 
-	const failEntry = (entry, handoff: boolean) => {
+	const failEntry = (entry, handoff: boolean, spent = false) => {
 		if (handoff) {
 			const safeguards = (Number(entry.safeguards) || 0) + 1;
 			if (!entry.user) {
@@ -143,7 +143,7 @@ export default function wake(pi) {
 			return;
 		}
 		const total = Math.max(fails + 1, (Number(entry.fails) || 0) + 1);
-		if (total >= MAX_FAILS) {
+		if (total >= MAX_FAILS && !spent) {
 			drop("dropping wake after repeated delivery failures", entry);
 			return;
 		}
@@ -294,7 +294,7 @@ export default function wake(pi) {
 		const continuing = Boolean(event?.willContinue && !event?.awaitingAsyncWork);
 		if (continuing) return;
 		if (failed) {
-			failEntry(current, safeguard(final));
+			failEntry(current, safeguard(final), /Every account for \S+ is used up\./.test(final.errorMessage ?? ""));
 			return;
 		}
 		current = undefined;

@@ -13,7 +13,7 @@ BUN = shutil.which("bun")
 
 @unittest.skipUnless(BUN, "needs bun")
 class GenRestartTest(unittest.TestCase):
-    def run_case(self, case):
+    def run_case(self, case, scenario="coreGen"):
         root = tempfile.mkdtemp(prefix="omp-bot-gen-")
         self.addCleanup(shutil.rmtree, root, True)
         state = os.path.join(root, "state")
@@ -27,7 +27,7 @@ class GenRestartTest(unittest.TestCase):
             "OMP_GEN_CASE": case,
         }
         out = subprocess.run(
-            [BUN, os.path.join(ROOT, "tests", "ext_harness.ts"), "coreGen"],
+            [BUN, os.path.join(ROOT, "tests", "ext_harness.ts"), scenario],
             env=env,
             cwd=root,
             capture_output=True,
@@ -54,6 +54,11 @@ class GenRestartTest(unittest.TestCase):
 
     def test_gen_unchanged_does_not_restart(self):
         self.assertEqual(self.run_case("unchanged")["shutdowns"], 0)
+
+    def test_only_a_picked_model_is_kept(self):
+        out = self.run_case("", "corePick")
+        opus = "anthropic/claude-opus-5-6"
+        self.assertEqual(out["steps"], [None, None, opus, "vercel/x@parasail"])
 
 
 if __name__ == "__main__":

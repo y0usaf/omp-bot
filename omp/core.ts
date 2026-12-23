@@ -74,6 +74,7 @@ export default function core(pi) {
 		return;
 	}
 	const restart = join(STATE, "bots", name, "restart");
+	const saved = join(STATE, "bots", name, "model");
 
 	pi.setLabel("Bot core");
 
@@ -86,7 +87,20 @@ export default function core(pi) {
 		};
 		const genAtStart = genFingerprint(name);
 		let genRestarting = false;
+		const changes = () => ((c as any).sessionManager?.getBranch?.() ?? []).filter(entry => entry.type === "model_change");
+		const bare = (model: string) => model.replace(/@[^/@]*$/, "");
+		let seen = changes().at(-1)?.id;
+		let current = c.model ? `${c.model.provider}/${c.model.id}` : "";
+		const keepPick = () => {
+			const all = changes();
+			for (const { role, model } of all.slice(all.findIndex(entry => entry.id === seen) + 1)) {
+				if (role === "temporary" || (role !== "fallback" && role !== "prewalk" && bare(model) !== current)) writeFileSync(saved, `${model}\n`);
+				current = bare(model);
+			}
+			seen = all.at(-1)?.id;
+		};
 		c.setInterval(() => {
+			keepPick();
 			const file = (c as any).sessionManager?.getSessionFile?.();
 			if (file && abortedRun(file) >= LOOP_ABORTS) {
 				relaunch(`omp-bot: ${LOOP_ABORTS} aborted turns in a row, restarting`);

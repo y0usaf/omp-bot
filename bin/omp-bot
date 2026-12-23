@@ -147,8 +147,6 @@ case $model in
 	model=${model%:*}
 	;;
 esac
-[ -z "$thinking" ] || set -- --thinking "$thinking" "$@"
-[ -z "$model" ] || set -- --model "$model" "$@"
 export OMP_BOT_HELPER_MODEL="$model"
 export OMP_BOT_HELPER_THINKING="$thinking"
 [ ! -f "$dir/config.yml" ] || set -- --config "$dir/config.yml" "$@"
@@ -258,7 +256,10 @@ while :; do
 	[ "$memory" != optchat ] || flock -n -E 75 -o "$dir/lock" "$root/bin/omp-bot-trim" "$dir/sessions" || true
 	session=$(ls -t "$dir/sessions"/*.jsonl 2>/dev/null | head -n 1) || session=
 	started=$(date +%s)
-	flock -n -E 75 -o "$dir/lock" sh -c 'owner=$1; shift; if [ -n "${TERN_PANE:-}" ]; then printf "%s\n" "$TERN_PANE" >"$owner.tmp" && mv -f "$owner.tmp" "$owner"; elif [ -z "${OMP_BOT_SERVED:-}" ]; then rm -f "$owner"; fi; exec "$@"' _ "$dir/owner" "$omp" -e "$root/omp/omp-bot.ts" ${session:+--restore} ${session:+"$session"} "$@" || code=$?
+	use=$(cat "$dir/model" 2>/dev/null) || use=
+	effort=
+	[ -n "$use" ] || { use=$model; effort=$thinking; }
+	flock -n -E 75 -o "$dir/lock" sh -c 'owner=$1; shift; if [ -n "${TERN_PANE:-}" ]; then printf "%s\n" "$TERN_PANE" >"$owner.tmp" && mv -f "$owner.tmp" "$owner"; elif [ -z "${OMP_BOT_SERVED:-}" ]; then rm -f "$owner"; fi; exec "$@"' _ "$dir/owner" "$omp" -e "$root/omp/omp-bot.ts" ${session:+--restore} ${session:+"$session"} ${use:+--model} ${use:+"$use"} ${effort:+--thinking} ${effort:+"$effort"} "$@" || code=$?
 	if [ "$code" = 75 ]; then
 		if [ "$reclaims" -lt 2 ] && reclaim_detached; then
 			reclaims=$((reclaims + 1))

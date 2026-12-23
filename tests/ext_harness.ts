@@ -405,6 +405,29 @@ const scenarios = {
 		await settle();
 		return { heldAfterErr, sentBeforeBackoff, sentAfterBackoff, heldAfterOk: existsSync(held) };
 	},
+	async wakeUsedUp() {
+		const { default: wake } = await import(join(ROOT, "omp/wake.ts"));
+		const botDir = join(process.env.OMP_BOT_STATE, "bots", process.env.OMP_BOT_NAME);
+		const held = join(botDir, "wake.json");
+		const run = async (errorMessage) => {
+			rmSync(held, { force: true });
+			mkdirSync(join(botDir, "wake"), { recursive: true });
+			writeFileSync(join(botDir, "wake", "01.json"), JSON.stringify({ id: "w1", text: "a helper finished", hop: 1, user: true }));
+			const note = api();
+			const ctx = context("main");
+			wake(note);
+			await note.handlers.session_start({}, ctx);
+			ctx.timers[0]();
+			for (let at = 0; at < 12; at++) {
+				ctx.timers[1]();
+				await settle();
+				await note.handlers.agent_end({ messages: [{ role: "assistant", stopReason: "error", errorMessage }] }, ctx);
+				now += 31 * 60000;
+			}
+			return { kept: existsSync(held), sent: note.user.length };
+		};
+		return { usedUp: await run("Every account for a/b is used up. The first resets Tue. Pick another model with /model."), other: await run("boom") };
+	},
 	async wakeResumedTurn() {
 		const { default: wake } = await import(join(ROOT, "omp/wake.ts"));
 		const botDir = join(process.env.OMP_BOT_STATE, "bots", process.env.OMP_BOT_NAME);
@@ -647,6 +670,29 @@ const scenarios = {
 			return { during, after: shutdowns };
 		}
 		return { shutdowns, relaunched: existsSync(relaunch), idle, pending };
+	},
+	async corePick() {
+		const { default: core } = await import(join(ROOT, "omp/core.ts"));
+		const dir = join(process.env.OMP_BOT_STATE, "bots", process.env.OMP_BOT_NAME);
+		mkdirSync(dir, { recursive: true });
+		const change = (id, model, role) => ({ type: "model_change", id, model, role });
+		const entries = [change("0", "anthropic/claude-opus-5-6", "default")];
+		const pi = api();
+		core(pi);
+		const ctx = context("main", { isIdle: () => false, model: { provider: "anthropic", id: "claude-opus-5-6" }, sessionManager: { getBranch: () => entries } });
+		await pi.handlers.session_start({}, ctx);
+		const steps = [];
+		const step = (...added) => {
+			entries.push(...added);
+			ctx.timers[0]();
+			const file = join(dir, "model");
+			steps.push(existsSync(file) ? readFileSync(file, "utf8").trim() : null);
+		};
+		step(change("1", "anthropic/claude-opus-5-6", "default"));
+		step(change("2", "openai-codex/gpt-6.2-sol", "fallback"), change("3", "openai-codex/gpt-6.2-sol", "default"));
+		step(change("4", "anthropic/claude-opus-5-6", "temporary"));
+		step(change("5", "vercel/x@parasail", "default"));
+		return { steps };
 	},
 	async restored_safeguard() {
 		const safeguardEntry = {
