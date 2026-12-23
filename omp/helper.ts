@@ -120,6 +120,7 @@ interface JobStatus extends JobBase {
 	usage?: UsageSummary;
 	receipt?: string;
 	last_event_at?: string;
+	held_ms?: number;
 	last_event?: string;
 	pid?: string;
 }
@@ -217,7 +218,7 @@ const addAssistantUsage = (acc: UsageSummary, msg: unknown): boolean => {
 	const provider = typeof m.provider === "string" ? m.provider : "";
 	const model = typeof m.model === "string" ? m.model : "";
 	const tag = provider && model ? `${provider}/${model}` : model || provider;
-	if (tag && !acc.models.includes(tag)) acc.models.push(tag);
+	if (tag && (output > 0 || m.stopReason !== "error") && !acc.models.includes(tag)) acc.models.push(tag);
 	return true;
 };
 
@@ -663,7 +664,7 @@ const emitSwarmWake = (swarm: string, botDir = dir) => {
 		const checkTag = r.check ? ` check=${r.check.exit_code}` : "";
 		const costTag = `${formatCost(r.usage?.cost_usd || 0)} (${r.usage?.total_tokens || 0}tok)`;
 		const blockedTag = reasons.length ? ` BLOCKED (${reasons.join(", ")})` : "";
-		lines.push(`- ${r.name}: ${r.state}${blockedTag}${checkTag} | ${costTag}${sha ? ` | ${sha} ${files}` : ""}${r.dirty ? " dirty" : ""} | ${join(m.h, "receipt.json")}`);
+		lines.push(`- ${r.name}: ${r.state}${blockedTag}${checkTag} | ${costTag} | ${r.usage?.models.join(", ") || "no model answered"}${sha ? ` | ${sha} ${files}` : ""}${r.dirty ? " dirty" : ""} | ${join(m.h, "receipt.json")}`);
 		workers.push({
 			name: r.name,
 			state: r.state,
@@ -728,7 +729,8 @@ function report(h: string) {
 	const reasons = receipt.promotable === true ? [] : receipt.block_reasons?.length ? receipt.block_reasons : ["unverified"];
 	if (reasons.length) meta.push(`BLOCKED (${reasons.join(", ")})`);
 	const u = receipt.usage;
-	meta.push(`Usage: ${formatCost(u.cost_usd)} (${u.total_tokens} tok, ${u.turns} turns${u.models.length ? `, ${u.models.join(",")}` : ""})`);
+	meta.push(`Usage: ${formatCost(u.cost_usd)} (${u.total_tokens} tok, ${u.turns} turns)`);
+	meta.push(`Model that did the work: ${u.models.join(", ") || "none answered"}`);
 	if (receipt.base_sha && receipt.head_sha) {
 		meta.push(`Git: ${receipt.base_sha.slice(0, 7)}..${receipt.head_sha.slice(0, 7)}${receipt.touched?.length ? ` (${receipt.touched.length} files)` : ""}${receipt.dirty ? " [dirty]" : ""}`);
 	}
@@ -994,12 +996,6 @@ const topicAllowedForDomain = (domain: "personal" | "work", topic: string): bool
 };
 
 const DEEPSEEK_SWARM_PRIMARY = "vercel-ai-gateway/deepseek/deepseek-v4.1-flash-1214@parasail";
-const DEEPSEEK_SWARM_PRIMARY_BASE = "vercel-ai-gateway/deepseek/deepseek-v4.1-flash-1214";
-const DEEPSEEK_SWARM_BACKUP = "stencil/deepseek/deepseek-v4.1-flash";
-const DEEPSEEK_SWARM_GW_FALLBACKS = [
-	"vercel-ai-gateway/deepseek/deepseek-v4.1-flash@fireworks",
-	"vercel-ai-gateway/deepseek/deepseek-v4.1-flash@baseten",
-];
 
 const isWorkDomain = (botName: string, domain = ""): boolean => {
 	return domain.trim().toLowerCase() === "work" || ["cu-bot", "cu-worker"].includes(botName.trim().toLowerCase());
@@ -1007,12 +1003,6 @@ const isWorkDomain = (botName: string, domain = ""): boolean => {
 
 const isStencilModel = (model: string): boolean => {
 	return model.trim().toLowerCase().startsWith("stencil/");
-};
-
-const deepSeekFallbackChain = (botName: string, domain = ""): string[] => {
-	return isWorkDomain(botName, domain)
-		? [...DEEPSEEK_SWARM_GW_FALLBACKS]
-		: [DEEPSEEK_SWARM_BACKUP, ...DEEPSEEK_SWARM_GW_FALLBACKS];
 };
 
 const readConfigDisabledProviders = (configPath: string): string[] => {
@@ -1029,37 +1019,12 @@ const readConfigDisabledProviders = (configPath: string): string[] => {
 
 const helperOmpConfig = (botName: string, domain: string, readOnly: boolean): Record<string, unknown> => {
 	const work = isWorkDomain(botName, domain);
-	const chain = deepSeekFallbackChain(botName, domain);
-	const fallbackChains: Record<string, string[]> = {
-		[DEEPSEEK_SWARM_PRIMARY]: chain,
-		[DEEPSEEK_SWARM_PRIMARY_BASE]: chain,
-	};
 	const configPaths = [join(homedir(), ".omp", "agent", "config.yml")];
 	const extraCfg = (process.env.OMP_BOT_HELPER_CONFIG || "").trim();
 	if (extraCfg && existsSync(extraCfg)) configPaths.push(extraCfg);
-	if (work) {
-		for (const configPath of configPaths) {
-			const raw = read(configPath);
-			const fm = /"fallbackChains"\s*:\s*(\{[\s\S]*?\})\s*(?:,|\})/.exec(raw);
-			if (!fm) continue;
-			try {
-				const existing = JSON.parse(fm[1]) as Record<string, unknown>;
-				for (const [k, v] of Object.entries(existing)) {
-					if (Array.isArray(v) && v.some(x => typeof x === "string" && isStencilModel(x))) {
-						fallbackChains[k] = v.filter((x): x is string => typeof x === "string" && !isStencilModel(x));
-					}
-				}
-			} catch {}
-		}
-	}
 	const cfg: Record<string, unknown> = {
 		advisor: { enabled: false },
-		retry: {
-			modelFallback: true,
-			fallbackOn: "any",
-			rateLimitWalksChain: true,
-			fallbackChains,
-		},
+		retry: { fallbackOn: "any", waitForUsageReset: true },
 	};
 	if (work) {
 		const disabled = new Set<string>();
@@ -1350,7 +1315,7 @@ if (cmd === "start") {
 		}
 	};
 
-	const deadlineMs = performance.now() + job.max_time * 1000;
+	let deadlineMs = performance.now() + job.max_time * 1000;
 	const remainingMs = () => Math.max(0, deadlineMs - performance.now());
 	const gateReserveMs = Math.min(120000, Math.max(2000, Math.floor(job.max_time * 150)), Math.floor(job.max_time * 1000 * 0.25));
 	const spinLimitForJob = () => (typeof job.spin_limit === "number" ? job.spin_limit : defaultSpinLimit);
@@ -1499,7 +1464,7 @@ if (cmd === "start") {
 	};
 
 	const buildOmpArgs = (prompt: string) => {
-		const args: string[] = ["--no-session"];
+		const args: string[] = [`--session-dir=${join(h, "session")}`];
 		if (process.env.OMP_BOT_HELPER_MODEL) args.push("--model", process.env.OMP_BOT_HELPER_MODEL);
 		if (process.env.OMP_BOT_HELPER_THINKING) args.push("--thinking", process.env.OMP_BOT_HELPER_THINKING);
 		if (process.env.OMP_BOT_HELPER_CONFIG && existsSync(process.env.OMP_BOT_HELPER_CONFIG)) {
@@ -1607,6 +1572,8 @@ if (cmd === "start") {
 			let stallTimer: ReturnType<typeof setTimeout> | null = null;
 			let stallEscalation: ReturnType<typeof setTimeout> | null = null;
 			let closeGuard: ReturnType<typeof setTimeout> | null = null;
+			let endAt = performance.now() + Math.max(1, opts.timeoutMs);
+			let heldUntil = 0;
 
 			const stamp = () => new Date().toISOString().slice(11, 19);
 			const logLine = (msg: string) => {
@@ -1689,6 +1656,15 @@ if (cmd === "start") {
 									const em = typeof m.errorMessage === "string" ? m.errorMessage.slice(0, 120) : "";
 									noteEvent(`assistant: ${sr || "end"}${em ? ` (${em})` : ""}`, true, true);
 								}
+							} else if (t === "auto_retry_start") {
+								const wait = Number(obj.delayMs) || 0;
+								heldUntil = performance.now() + wait;
+								deadlineMs += wait;
+								endAt += wait;
+								armTimeout();
+								resetStallTimer();
+								saveStatus({ held_ms: (st.held_ms ?? 0) + wait });
+								noteEvent(`waiting ${Math.ceil(wait / 1000)}s: ${String(obj.errorMessage || "").slice(0, 240)}`, true, true);
 							} else if (t === "turn_end") {
 								noteEvent("turn end", true, false);
 							} else if (t === "agent_end") {
@@ -1723,6 +1699,20 @@ if (cmd === "start") {
 				noteEvent("output", false, false);
 			};
 
+			const armTimeout = () => {
+				if (timeoutTimer) clearTimeout(timeoutTimer);
+				timeoutTimer = setTimeout(() => {
+					if (exited || settled) return;
+					timedOut = true;
+					logLine("overall max-time deadline reached");
+					if (pgid > 0) {
+						killSafe(-pgid, "SIGTERM");
+						timeoutEscalation = sigkill(pgid);
+					}
+				}, Math.max(1, endAt - performance.now()));
+				timeoutTimer.unref();
+			};
+
 			const resetStallTimer = () => {
 				if (opts.stallTimeoutMs <= 0 || exited || settled) return;
 				if (stallTimer) clearTimeout(stallTimer);
@@ -1737,7 +1727,7 @@ if (cmd === "start") {
 						killSafe(-pgid, "SIGTERM");
 						stallEscalation = sigkill(pgid);
 					}
-				}, opts.stallTimeoutMs);
+				}, opts.stallTimeoutMs + Math.max(0, heldUntil - performance.now()));
 				stallTimer.unref();
 			};
 
@@ -1821,17 +1811,7 @@ if (cmd === "start") {
 
 			if (stopping) signalChild(pgid);
 
-			const effectiveTimeout = Math.max(1, opts.timeoutMs);
-			timeoutTimer = setTimeout(() => {
-				if (exited || settled) return;
-				timedOut = true;
-				logLine("overall max-time deadline reached");
-				if (pgid > 0) {
-					killSafe(-pgid, "SIGTERM");
-					timeoutEscalation = sigkill(pgid);
-				}
-			}, effectiveTimeout);
-			timeoutTimer.unref();
+			armTimeout();
 
 			resetStallTimer();
 
@@ -2170,7 +2150,7 @@ if (cmd === "start") {
 			const waitDeadline = Date.now() + jobWaitSec * 1000;
 			let lastRenew = Date.now();
 			let receipt: WorkerReceipt | undefined;
-			while (Date.now() < waitDeadline) {
+			while (Date.now() < waitDeadline + (readStatus(jh)?.held_ms ?? 0)) {
 				const st = readStatus(jh);
 				if (st && isTerminal(st.state) && existsSync(join(jh, "receipt.json"))) {
 					receipt = readJson<WorkerReceipt>(join(jh, "receipt.json"));

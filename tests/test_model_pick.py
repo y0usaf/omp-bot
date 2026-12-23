@@ -243,6 +243,30 @@ class ModelPickTests(unittest.TestCase):
         self.turn("hello again")
         self.assertEqual(set(self.api.models()), {"spare"})
 
+    def test_a_helper_waits_for_the_reset_and_names_its_model(self):
+        self.stop()
+        self.api.spent.update({"key-one": 90, "key-two": 45})
+        env = {**self.env, "OMP_HELPER_BIN": OMP, "OMP_BOT_HELPER_MODEL": "fake/usual"}
+        subprocess.run([os.path.join(ROOT, "bin/omp-bot-helper"), "--bot", "Charlie", "start", "--timeout", "15", "waiter", "say hello"], env=env, cwd=self.tmp, check=True, capture_output=True)
+        job = os.path.join(self.state, "bots/Charlie/helper-jobs/waiter")
+        def status():
+            with open(os.path.join(job, "status.json"), encoding="utf-8") as fh:
+                return json.load(fh)
+        self.wait(lambda: "waiting" in status().get("last_event", ""), 30)
+        self.assertIn(OUT % "fake/usual", status()["last_event"])
+        self.assertEqual(status()["state"], "running")
+        self.api.spent.clear()
+        self.wait(lambda: status()["state"] not in ("starting", "running"), 100)
+        self.assertEqual(status()["state"], "done", status())
+        self.assertGreater(status()["held_ms"], 15000)
+        self.assertEqual(set(self.api.models()), {"usual"})
+        self.assertTrue(glob.glob(os.path.join(job, "session/**/*.jsonl"), recursive=True))
+        note = os.path.join(self.state, "bots/Charlie/wake/*.json")
+        self.wait(lambda: glob.glob(note), 10)
+        with open(glob.glob(note)[0], encoding="utf-8") as fh:
+            notes = fh.read()
+        self.assertIn("Model that did the work: fake/usual", notes)
+
     def test_a_picked_model_that_is_gone_says_so_and_nothing_else_answers(self):
         self.turn("one")
         self.stop()

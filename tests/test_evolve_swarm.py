@@ -395,7 +395,7 @@ printf '%s\\n' '{"type":"agent_end","messages":[]}'
             jd = os.path.join(jobs_root, bot, "helper-jobs")
             self.assertFalse(os.path.isdir(jd) and os.listdir(jd))
 
-    def test_swarm_deepseek_stencil_backup_and_work_guard(self):
+    def test_swarm_config_has_no_model_chain_and_work_guard(self):
         self.write_text_omp()
         cfg_dir = os.path.join(self.root, "home", ".omp", "agent")
         os.makedirs(cfg_dir, exist_ok=True)
@@ -403,19 +403,9 @@ printf '%s\\n' '{"type":"agent_end","messages":[]}'
             fh.write(json.dumps({
                 "disabledProviders": ["ollama"],
                 "modelRoles": {"default": "agy/gemini-4-neon"},
-                "retry": {
-                    "fallbackChains": {
-                        "custom": ["stencil/deepseek/deepseek-v4.1-flash", "openai/gpt-6-luna"],
-                    }
-                },
             }) + "\n")
         primary = "vercel-ai-gateway/deepseek/deepseek-v4.1-flash-1214@parasail"
-        primary_base = "vercel-ai-gateway/deepseek/deepseek-v4.1-flash-1214"
         backup = "stencil/deepseek/deepseek-v4.1-flash"
-        gw_fallbacks = [
-            "vercel-ai-gateway/deepseek/deepseek-v4.1-flash@fireworks",
-            "vercel-ai-gateway/deepseek/deepseek-v4.1-flash@baseten",
-        ]
 
         self.h.post("Alpha", topic="t/personal-ds", body="task-personal", root=True)
         res = self.run_sg("Bravo", self.common("t/personal-ds"))
@@ -423,11 +413,7 @@ printf '%s\\n' '{"type":"agent_end","messages":[]}'
         bravo_jobs = os.path.join(self.root, "state", "bots", "Bravo", "helper-jobs")
         job_dir = sorted(d for d in os.listdir(bravo_jobs) if d.startswith("swarm-"))[-1]
         personal_cfg = json.loads(open(os.path.join(bravo_jobs, job_dir, "config.yml"), encoding="utf-8").read())
-        self.assertTrue(personal_cfg["retry"]["modelFallback"])
-        self.assertEqual(personal_cfg["retry"]["fallbackOn"], "any")
-        self.assertTrue(personal_cfg["retry"]["rateLimitWalksChain"])
-        self.assertEqual(personal_cfg["retry"]["fallbackChains"][primary], [backup, *gw_fallbacks])
-        self.assertEqual(personal_cfg["retry"]["fallbackChains"][primary_base], [backup, *gw_fallbacks])
+        self.assertEqual(personal_cfg["retry"], {"fallbackOn": "any", "waitForUsageReset": True})
         self.assertNotIn("stencil", personal_cfg.get("disabledProviders", []))
 
         self.h.post("Alpha", topic="t/work-ds", body="task-work", root=True)
@@ -441,9 +427,7 @@ printf '%s\\n' '{"type":"agent_end","messages":[]}'
         self.assertEqual(work_args[work_args.index("--model") + 1], primary)
         work_job = sorted(d for d in os.listdir(bravo_jobs) if d.startswith("swarm-"))[-1]
         work_cfg = json.loads(open(os.path.join(bravo_jobs, work_job, "config.yml"), encoding="utf-8").read())
-        self.assertEqual(work_cfg["retry"]["fallbackChains"][primary], gw_fallbacks)
-        self.assertEqual(work_cfg["retry"]["fallbackChains"][primary_base], gw_fallbacks)
-        self.assertEqual(work_cfg["retry"]["fallbackChains"]["custom"], ["openai/gpt-6-luna"])
+        self.assertEqual(work_cfg["retry"], personal_cfg["retry"])
         self.assertIn("stencil", work_cfg["disabledProviders"])
         self.assertIn("ollama", work_cfg["disabledProviders"])
 
@@ -471,9 +455,7 @@ printf '%s\\n' '{"type":"agent_end","messages":[]}'
             self.assertEqual(ok_start.returncode, 0, ok_start.stdout + ok_start.stderr)
             cu_cfg_path = os.path.join(self.root, "state", "bots", bot_name, "helper-jobs", "ok-ds", "config.yml")
             cu_cfg = json.loads(open(cu_cfg_path, encoding="utf-8").read())
-            self.assertNotIn(backup, cu_cfg["retry"]["fallbackChains"][primary])
-            self.assertNotIn(backup, cu_cfg["retry"]["fallbackChains"][primary_base])
-            self.assertNotIn(backup, cu_cfg["retry"]["fallbackChains"]["custom"])
+            self.assertEqual(cu_cfg["retry"], personal_cfg["retry"])
             self.assertIn("stencil", cu_cfg["disabledProviders"])
 
 
