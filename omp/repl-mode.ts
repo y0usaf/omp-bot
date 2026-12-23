@@ -511,7 +511,7 @@ export default async function codemode(pi: any): Promise<void> {
 			clearTimeout(timer);
 			appendFileSync(path, held);
 			killLuin(proc);
-			pi.sendMessage({ customType: "bash-aside", content: `The command that was set aside for a user message has ended: ${how}. Its full output is in ${path}`, display: true, attribution: "agent" }, { deliverAs: "aside" });
+			pi.sendMessage({ customType: "bash-aside", content: `The command that was set aside for a user message has ended: ${how}. Its full output is in ${path}`, display: false, attribution: "agent" }, { deliverAs: "aside" });
 		};
 		const timer = setTimeout(() => end("timed out"), Math.max(1, endsAt - Date.now()));
 		luinAside.add(proc);
