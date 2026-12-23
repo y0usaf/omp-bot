@@ -12,7 +12,6 @@ import {
 	openSync,
 	readdirSync,
 	readFileSync,
-	realpathSync,
 	renameSync,
 	rmSync,
 	statSync,
@@ -139,7 +138,7 @@ const fail = (text: string): never => {
 };
 
 const usage =
-	"usage: omp-bot-helper [--bot NAME] start [FLAGS] NAME [TASK] | list [--json] | say NAME WHAT IT IS DOING | tail NAME | kill NAME | clean (NAME|--swarm ID) [--force] | prune | reap | watchdog [--all-bots] [--grace SEC] [--orphan-grace SEC] [--json] | daemon [--sock PATH] [--watchdog-sec SEC] | swarm --topic TOPIC --domain personal|work --max-tasks N [--idle-wait SEC] [--model MODEL] [--no-review] [START FLAGS]";
+	"usage: omp-bot-helper [--bot NAME] start [FLAGS] NAME [TASK] | list [--json] | say NAME WHAT IT IS DOING | tail NAME | kill NAME | clean (NAME|--swarm ID) [--force] | reap | watchdog [--all-bots] [--grace SEC] [--orphan-grace SEC] [--json] | daemon [--sock PATH] [--watchdog-sec SEC] | swarm --topic TOPIC --domain personal|work --max-tasks N [--idle-wait SEC] [--model MODEL] [--no-review] [START FLAGS]";
 
 const rawArgs = process.argv.slice(2);
 let cliBot = "";
@@ -170,6 +169,7 @@ const swarmsDir = join(dir, "swarms");
 const [cmd, ...cmdArgs] = restArgs;
 
 const removed = new Map([
+	["prune", "; use clean NAME or clean --swarm ID"],
 	["rank", "; compare the receipts of the swarm yourself"],
 	["--score-cmd", "; use --gate or --check"],
 	["--score-dir", ""],
@@ -2688,170 +2688,6 @@ if (cmd === "start") {
 	} else {
 		cleanOne(name, true);
 	}
-} else if (cmd === "prune") {
-	if (cmdArgs.length > 0) fail(usage);
-	const safeReal = (p: string) => {
-		try {
-			return realpathSync(p);
-		} catch {
-			return "";
-		}
-	};
-	const livePaths = new Set<string>();
-	const trackedByPath = new Map<string, { h: string; st: JobStatus }[]>();
-	const candidates = new Set<string>();
-
-	for (const n of jobs()) {
-		const h = join(home, n);
-		const st = readStatus(h);
-		const active = live(h) > 0 || liveChild(h) > 0 || (st ? !isTerminal(st.state) : false);
-		if (active) {
-			for (const p of [st?.worktree, st?.cwd, read(join(h, "cwd"))]) {
-				if (p) {
-					const r = safeReal(p);
-					if (r) livePaths.add(r);
-				}
-			}
-			continue;
-		}
-		if (st?.worktree) {
-			candidates.add(st.worktree);
-			const key = safeReal(st.worktree) || st.worktree;
-			const list = trackedByPath.get(key) || [];
-			list.push({ h, st });
-			trackedByPath.set(key, list);
-		}
-	}
-
-	const wtRoot = join(dir, "worktrees");
-	if (existsSync(wtRoot)) {
-		for (const entry of readdirSync(wtRoot).sort()) {
-			candidates.add(join(wtRoot, entry));
-		}
-	}
-
-	let pruned = 0;
-	let skipped = 0;
-	const seenReal = new Set<string>();
-	const clearTracked = (key: string) => {
-		for (const rec of trackedByPath.get(key) || []) {
-			if (rec.st.worktree) writeStatus(rec.h, { ...rec.st, worktree: "" });
-		}
-	};
-
-	for (const wt of Array.from(candidates).sort()) {
-		if (!pathExists(wt)) {
-			for (const rec of trackedByPath.get(wt) || []) {
-				if (rec.st.repo && existsSync(rec.st.repo)) git(rec.st.repo, ["worktree", "prune"]);
-				writeStatus(rec.h, { ...rec.st, worktree: "" });
-			}
-			continue;
-		}
-		let stEntry;
-		try {
-			stEntry = lstatSync(wt);
-		} catch {
-			continue;
-		}
-		if (!stEntry.isDirectory()) {
-			console.log(`skip ${wt}: not a real directory`);
-			skipped += 1;
-			continue;
-		}
-		const realWt = safeReal(wt);
-		if (!realWt) {
-			console.log(`skip ${wt}: cannot resolve path`);
-			skipped += 1;
-			continue;
-		}
-		if (seenReal.has(realWt)) continue;
-		seenReal.add(realWt);
-
-		if (Array.from(livePaths).some(p => p === realWt || p.startsWith(`${realWt}/`))) {
-			console.log(`skip ${wt}: owned by active job`);
-			skipped += 1;
-			continue;
-		}
-		const gitFile = join(realWt, ".git");
-		let gitFileStat;
-		try {
-			gitFileStat = lstatSync(gitFile);
-		} catch {
-			console.log(`skip ${wt}: missing .git file`);
-			skipped += 1;
-			continue;
-		}
-		if (!gitFileStat.isFile()) {
-			console.log(`skip ${wt}: .git is not a regular file`);
-			skipped += 1;
-			continue;
-		}
-		const topRes = git(realWt, ["rev-parse", "--show-toplevel"]);
-		if (topRes.status !== 0 || safeReal((topRes.stdout || "").trim()) !== realWt) {
-			console.log(`skip ${wt}: git toplevel mismatch`);
-			skipped += 1;
-			continue;
-		}
-		const commonRes = git(realWt, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-		if (commonRes.status !== 0 || !(commonRes.stdout || "").trim()) {
-			console.log(`skip ${wt}: cannot resolve parent repo`);
-			skipped += 1;
-			continue;
-		}
-		const commonDir = resolve((commonRes.stdout || "").trim());
-		const tracked = trackedByPath.get(realWt) || trackedByPath.get(wt) || [];
-		const parentRepo = resolve(commonDir, "..");
-		if (!existsSync(parentRepo) || git(parentRepo, ["rev-parse", "--git-dir"]).status !== 0) {
-			console.log(`skip ${wt}: invalid parent repo ${parentRepo}`);
-			skipped += 1;
-			continue;
-		}
-		const dirtyRes = git(realWt, ["status", "--porcelain"]);
-		if (dirtyRes.status !== 0) {
-			console.log(`skip ${wt}: git status failed`);
-			skipped += 1;
-			continue;
-		}
-		if ((dirtyRes.stdout || "").trim().length > 0) {
-			console.log(`skip ${wt}: dirty working tree`);
-			skipped += 1;
-			continue;
-		}
-		let baseRef = "";
-		for (const ref of ["refs/heads/main", "refs/heads/master", "refs/remotes/origin/main", "refs/remotes/origin/master"]) {
-			if (git(parentRepo, ["rev-parse", "--verify", "--quiet", ref]).status === 0) {
-				baseRef = ref;
-				break;
-			}
-		}
-		if (!baseRef) {
-			console.log(`skip ${wt}: no main/master ref in ${parentRepo}`);
-			skipped += 1;
-			continue;
-		}
-		const headRes = git(realWt, ["rev-parse", "HEAD"]);
-		const headSha = headRes.status === 0 ? (headRes.stdout || "").trim() : "";
-		const unmodifiedAtBase = Boolean(headSha && tracked.length > 0 && tracked.every(rec => rec.st.base_sha && rec.st.base_sha === headSha));
-		const mergedRes = unmodifiedAtBase ? { status: 0 } : git(realWt, ["merge-base", "--is-ancestor", "HEAD", baseRef]);
-		if (mergedRes.status !== 0) {
-			console.log(`skip ${wt}: HEAD not merged into ${baseRef}`);
-			skipped += 1;
-			continue;
-		}
-		const rmRes = git(parentRepo, ["worktree", "remove", "--", realWt]);
-		if (rmRes.status !== 0) {
-			console.log(`skip ${wt}: git worktree remove failed: ${(rmRes.stderr || rmRes.stdout || "").trim()}`);
-			skipped += 1;
-			continue;
-		}
-		git(parentRepo, ["worktree", "prune"]);
-		clearTracked(realWt);
-		clearTracked(wt);
-		for (const rec of tracked) cleaned(rec.h, rec.st);
-		console.log(`pruned ${wt}`);
-		pruned += 1;
-	}
-	console.log(`Done: ${pruned} pruned, ${skipped} skipped.`);
 } else if (cmd === "daemon") {
 	let sockPath = process.env.OMP_HELPERD_SOCK || join(process.env.XDG_RUNTIME_DIR || "/tmp", "omp-bot", "helperd.sock");
 	let watchdogSec = 30;

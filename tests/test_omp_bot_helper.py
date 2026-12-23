@@ -172,12 +172,6 @@ printf '%s\n' '{"type":"agent_end","messages":[]}'
             self.assertLess(time.time(), w4_deadline, "w4 receipt never written")
             time.sleep(0.1)
 
-        pruned = subprocess.run([BUN, HELPER, "--bot", "Test", "prune"], env=env, cwd=repo, check=True, capture_output=True, text=True, timeout=30)
-        self.assertIn("1 pruned, 2 skipped", pruned.stdout)
-        self.assertFalse(os.path.exists(os.path.join(bot_dir, "worktrees", "w3")))
-        self.assertTrue(os.path.exists(os.path.join(bot_dir, "worktrees", "w1")))
-        self.assertTrue(os.path.exists(os.path.join(bot_dir, "worktrees", "w2")))
-
         cleaned = subprocess.run([BUN, HELPER, "--bot", "Test", "clean", "--swarm", "wave1", "--force"], env=env, cwd=repo, check=True, capture_output=True, text=True, timeout=30)
         self.assertIn("Cleaned worktree for w1", cleaned.stdout)
         self.assertIn("Cleaned worktree for w2", cleaned.stdout)
