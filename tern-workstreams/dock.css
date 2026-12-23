@@ -53,3 +53,8 @@ html:has(main#panel.ph-chat) .plugin-mount:has(.ws) {
     display: none;
   }
 }
+
+html:has(.lo-head) .plugin-mount:has(.ws),
+html:has(#carly:not([hidden])) .plugin-mount:has(.ws) {
+  display: none;
+}
