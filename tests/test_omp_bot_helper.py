@@ -332,7 +332,7 @@ printf '%s\n' '{"type":"agent_end","messages":[]}'
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("--frobnicate", bad.stderr)
 
-    def test_read_only_rejects_check_and_score_even_with_zero_rounds(self):
+    def test_read_only_rejects_check_even_with_zero_rounds(self):
         root = tempfile.mkdtemp(prefix="omp-helper-ro-")
         self.addCleanup(shutil.rmtree, root, True)
         for sub in ("state", "home", "work"):
@@ -344,7 +344,6 @@ printf '%s\n' '{"type":"agent_end","messages":[]}'
             ("c0", ["--check-rounds", "0", "--check", "true"], "--check"),
             ("c0b", ["--check", "true", "--check-rounds=0"], "--check"),
             ("g0", ["--gate-rounds", "0", "--gate", "true"], "--check"),
-            ("sc", ["--score-cmd", "echo score=1"], "--score-cmd"),
         )
         for name, flags, want in cases:
             res = subprocess.run(

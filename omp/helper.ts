@@ -82,9 +82,6 @@ interface WorkerReceipt {
 	salvage_stat?: string;
 	salvage_files?: string[];
 	spin?: SpinInfo;
-	score?: number | null;
-	score_dir?: "min" | "max";
-	score_cmd?: string;
 	commit?: boolean;
 	usage: UsageSummary;
 	out: string;
@@ -114,8 +111,6 @@ interface JobSpec extends JobBase {
 	stall_timeout?: number;
 	spin_limit?: number;
 	max_diff_lines?: number;
-	score_cmd?: string;
-	score_dir?: "min" | "max";
 	resume_from?: string;
 }
 
@@ -144,7 +139,7 @@ const fail = (text: string): never => {
 };
 
 const usage =
-	"usage: omp-bot-helper [--bot NAME] start [FLAGS] NAME [TASK] | list [--json] | say NAME WHAT IT IS DOING | tail NAME | kill NAME | clean (NAME|--swarm ID) [--force] | prune | reap | watchdog [--all-bots] [--grace SEC] [--orphan-grace SEC] [--json] | daemon [--sock PATH] [--watchdog-sec SEC] | rank SWARM [--top N] [--json] | swarm --topic TOPIC --domain personal|work --max-tasks N [--idle-wait SEC] [--model MODEL] [--no-review] [START FLAGS]";
+	"usage: omp-bot-helper [--bot NAME] start [FLAGS] NAME [TASK] | list [--json] | say NAME WHAT IT IS DOING | tail NAME | kill NAME | clean (NAME|--swarm ID) [--force] | prune | reap | watchdog [--all-bots] [--grace SEC] [--orphan-grace SEC] [--json] | daemon [--sock PATH] [--watchdog-sec SEC] | swarm --topic TOPIC --domain personal|work --max-tasks N [--idle-wait SEC] [--model MODEL] [--no-review] [START FLAGS]";
 
 const rawArgs = process.argv.slice(2);
 let cliBot = "";
@@ -173,6 +168,16 @@ const dir = bot ? join(STATE, "bots", bot) : join(STATE, "bots");
 const home = join(dir, "helper-jobs");
 const swarmsDir = join(dir, "swarms");
 const [cmd, ...cmdArgs] = restArgs;
+
+const removed = new Map([
+	["rank", "; compare the receipts of the swarm yourself"],
+	["--score-cmd", "; use --gate or --check"],
+	["--score-dir", ""],
+]);
+const refuseRemoved = (arg: string) => {
+	if (removed.has(arg)) fail(`${arg} was removed${removed.get(arg)}`);
+};
+refuseRemoved(cmd);
 
 const defaultSpinLimit = (() => {
 	const n = Number.parseInt(process.env.OMP_HELPER_SPIN_LIMIT || "", 10);
@@ -631,8 +636,6 @@ const writeReceipt = (
 		}
 	}
 	if (extraReasons?.length) for (const r of extraReasons) if (r && !blockReasons.includes(r)) blockReasons.push(r);
-	const hasValidScore = typeof extraFields?.score === "number" && Number.isFinite(extraFields.score);
-	if (job?.score_cmd && !hasValidScore && !blockReasons.includes("score_invalid")) blockReasons.push("score_invalid");
 	const cleanCommit = isRepoJob && st.state === "done" && !dirty && Boolean(baseSha && headSha && headSha !== baseSha);
 	const receipt: WorkerReceipt = {
 		name: st.name,
@@ -654,7 +657,6 @@ const writeReceipt = (
 		...(touched.length ? { touched } : {}),
 		...(diffStat ? { diff_stat: diffStat } : {}),
 		...(checkInfo ? { check: checkInfo } : {}),
-		...(job?.score_cmd ? { score: hasValidScore ? (extraFields!.score as number) : null, score_dir: (extraFields?.score_dir as "min" | "max" | undefined) || job.score_dir || "min", score_cmd: job.score_cmd } : {}),
 		...(salvage?.salvage_ref ? { salvage_ref: salvage.salvage_ref } : {}),
 		...(salvage ? { salvage_patch: salvage.salvage_patch, salvage_stat: salvage.salvage_stat, salvage_files: salvage.salvage_files } : {}),
 		...extraFields,
@@ -801,20 +803,6 @@ const killed = (h: string, st: JobStatus) => {
 	writeFileSync(join(h, "rc"), "killed");
 	report(h);
 	return true;
-};
-
-const parseScoreOutput = (text: string): number | null => {
-	const explicit = [...text.matchAll(/(?:^|[^A-Za-z0-9_])score\s*=\s*([^\s,;]+)/gi)];
-	if (explicit.length > 0) {
-		const raw = explicit[explicit.length - 1][1].replace(/[)\]}]+$/g, "");
-		if (!/^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/.test(raw)) return null;
-		const n = Number(raw);
-		return Number.isFinite(n) ? n : null;
-	}
-	const bare = [...text.matchAll(/(?<![A-Za-z0-9_.])[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?(?![A-Za-z0-9_]|\.\d)/g)];
-	if (bare.length === 0) return null;
-	const n = Number(bare[bare.length - 1][0]);
-	return Number.isFinite(n) ? n : null;
 };
 
 const parseIntClamped = (raw: string, flag: string, min: number, max: number) => {
@@ -1182,9 +1170,6 @@ if (cmd === "start") {
 	let maxDiffLines = 0;
 	let spinLimit = defaultSpinLimit;
 	let resumeFrom = "";
-	let scoreCmd = "";
-	let scoreDir: "min" | "max" = "min";
-	let scoreDirExplicit = false;
 	let workstream = "";
 	let doing = "";
 	const taskWords: string[] = [];
@@ -1205,8 +1190,6 @@ if (cmd === "start") {
 		"--max-diff-lines",
 		"--spin-limit",
 		"--resume-from",
-		"--score-cmd",
-		"--score-dir",
 		"--max-time",
 		"--stall-timeout",
 		"--class",
@@ -1260,12 +1243,6 @@ if (cmd === "start") {
 				else if (flag === "--max-diff-lines") maxDiffLines = parseIntClamped(val, "--max-diff-lines", 1, 10000000);
 				else if (flag === "--spin-limit") spinLimit = parseIntClamped(val, "--spin-limit", 0, 1000);
 				else if (flag === "--resume-from") resumeFrom = val;
-				else if (flag === "--score-cmd") scoreCmd = val;
-				else if (flag === "--score-dir") {
-					if (val !== "min" && val !== "max") fail(`--score-dir must be min or max (got "${val}")`);
-					scoreDir = val;
-					scoreDirExplicit = true;
-				}
 				else if (flag === "--check-timeout") checkTimeout = parseIntClamped(val, "--check-timeout", 10, 3600);
 				else if (flag === "--max-time") maxTime = parseIntClamped(val, "--max-time", 30, 28800);
 				else if (flag === "--stall-timeout") stallTimeout = parseIntClamped(val, "--stall-timeout", 0, 28800);
@@ -1278,6 +1255,7 @@ if (cmd === "start") {
 				}
 				continue;
 			}
+			refuseRemoved(flag);
 			if (a.startsWith("-") && a !== "-") fail(`unknown option "${a}"`);
 		}
 		if (!name) {
@@ -1326,10 +1304,7 @@ if (cmd === "start") {
 
 	const checkRounds = checkRoundsExplicit !== undefined ? checkRoundsExplicit : gateUsed || maxDiffLines > 0 ? 1 : 2;
 	if (readOnly && ((checkRoundsExplicit !== undefined && checkRoundsExplicit > 0) || checkCmd)) fail("--read-only cannot be combined with --check/--gate or --check-rounds > 0");
-	if (readOnly && scoreCmd) fail("--read-only cannot be combined with --score-cmd");
 	if (checkCmd && !checkCmd.trim()) fail("--check command is empty");
-	if (scoreCmd && !scoreCmd.trim()) fail("--score-cmd command is empty");
-	if (scoreDirExplicit && !scoreCmd) fail("--score-dir requires --score-cmd");
 
 	let cwd = process.cwd();
 	let repo = "";
@@ -1445,7 +1420,6 @@ if (cmd === "start") {
 		spin_limit: spinLimit,
 		...(maxDiffLines > 0 ? { max_diff_lines: maxDiffLines } : {}),
 		...(resumeFrom ? { resume_from: resumeFrom } : {}),
-		...(scoreCmd.trim() ? { score_cmd: scoreCmd.trim(), score_dir: scoreDir } : {}),
 	};
 	writeAtomic(join(h, "job.json"), `${JSON.stringify(jobSpec, null, 2)}\n`);
 
@@ -1540,7 +1514,6 @@ if (cmd === "start") {
 	let lastCheckReceipt: CheckReceipt | undefined;
 	const runtimeReasons: string[] = [];
 	let spinReceipt: SpinInfo | undefined;
-	let scoreValue: number | null = null;
 
 	const signalChild = (pgid: number) => {
 		if (pgid <= 0) return;
@@ -1589,12 +1562,7 @@ if (cmd === "start") {
 			finished_at: new Date().toISOString(),
 		});
 		writeFileSync(join(h, "rc"), rcVal);
-		if (job.score_cmd && scoreValue === null && !runtimeReasons.includes("score_invalid")) runtimeReasons.push("score_invalid");
-		const extraReceipt: Partial<WorkerReceipt> = {
-			...(spinReceipt ? { spin: spinReceipt } : {}),
-			...(job.score_cmd ? { score: scoreValue, score_dir: job.score_dir || "min", score_cmd: job.score_cmd } : {}),
-		};
-		writeReceipt(h, st, lastCheckReceipt, runtimeReasons.length ? runtimeReasons : undefined, Object.keys(extraReceipt).length ? extraReceipt : undefined);
+		writeReceipt(h, st, lastCheckReceipt, runtimeReasons.length ? runtimeReasons : undefined, spinReceipt ? { spin: spinReceipt } : undefined);
 		reapChildren(dir, job.run_id);
 		report(h);
 		writeSwarmStatus(dir);
@@ -2195,25 +2163,6 @@ if (cmd === "start") {
 			}
 		}
 
-		if (job.score_cmd) {
-			const scoreOutPath = join(h, "score.out");
-			const scoreRem = remainingMs();
-			if (scoreRem > 0) {
-				const scoreTimeoutMs = Math.min(job.check_timeout * 1000, Math.max(1000, scoreRem));
-				const scoreRes = await runDetached("sh", ["-c", job.score_cmd], { cwd: job.cwd, env: childCleanEnv(), timeoutMs: scoreTimeoutMs, outPath: scoreOutPath });
-				if (stopping) {
-					finalize("killed", "killed");
-					process.exit(0);
-				}
-				if (scoreRes.code === 0 && !scoreRes.timedOut) scoreValue = parseScoreOutput(readRaw(scoreOutPath));
-			}
-			if (scoreValue === null) runtimeReasons.push("score_invalid");
-			else if (!Number.isFinite(scoreValue)) {
-				scoreValue = null;
-				runtimeReasons.push("score_invalid");
-			}
-		}
-
 		finalize("done", "0");
 		process.exit(0);
 	};
@@ -2228,116 +2177,6 @@ if (cmd === "start") {
 		} catch {}
 		finalize("failed", "1", { summary: `supervisor error: ${msg}` });
 		process.exit(1);
-	}
-} else if (cmd === "rank") {
-	let swarm = "";
-	let top = 3;
-	let jsonOut = false;
-	let scoreDirOverride = "";
-	for (let i = 0; i < cmdArgs.length; i++) {
-		const a = cmdArgs[i];
-		const eq = a.indexOf("=");
-		const flag = eq > 0 ? a.slice(0, eq) : a;
-		if (flag === "--top") {
-			const val = eq > 0 ? a.slice(eq + 1) : cmdArgs[++i];
-			if (val === undefined) fail("--top requires a value");
-			top = parseIntClamped(val, "--top", 1, 10000);
-			continue;
-		}
-		if (flag === "--score-dir" || flag === "--dir") {
-			const val = eq > 0 ? a.slice(eq + 1) : cmdArgs[++i];
-			if (val !== "min" && val !== "max") fail(`--score-dir must be min or max (got "${val}")`);
-			scoreDirOverride = val;
-			continue;
-		}
-		if (a === "--json") {
-			jsonOut = true;
-			continue;
-		}
-		if (a.startsWith("-")) fail(usage);
-		if (swarm) fail(usage);
-		swarm = a;
-	}
-	if (!swarm) fail(usage);
-	if (!/^[A-Za-z0-9._-]+$/.test(swarm) || swarm.startsWith(".")) fail(`bad swarm id "${swarm}"`);
-	const matched: { receipt: WorkerReceipt; receiptPath: string }[] = [];
-	for (const n of jobs()) {
-		const hp = join(home, n, "receipt.json");
-		const r = readJson<WorkerReceipt>(hp);
-		if (!r) continue;
-		const st = readJson<JobStatus>(join(home, n, "status.json"));
-		const sw = r.swarm || st?.swarm || "";
-		if (sw === swarm) matched.push({ receipt: r, receiptPath: hp });
-	}
-	let scoreDir: "min" | "max" = scoreDirOverride === "max" ? "max" : "min";
-	if (!scoreDirOverride) {
-		const withDir = matched.find(m => m.receipt.score_dir === "max" || m.receipt.score_dir === "min");
-		if (withDir?.receipt.score_dir) scoreDir = withDir.receipt.score_dir;
-	}
-	const eligible: { receipt: WorkerReceipt; receiptPath: string }[] = [];
-	for (const m of matched) {
-		const r = m.receipt;
-		const gateOk = !r.check || r.check.exit_code === 0;
-		const scored = typeof r.score === "number" && Number.isFinite(r.score);
-		if (r.promotable === true && r.state === "done" && gateOk && scored) eligible.push(m);
-	}
-	eligible.sort((a, b) => {
-		const sa = a.receipt.score as number;
-		const sb = b.receipt.score as number;
-		const cmp = scoreDir === "max" ? sb - sa : sa - sb;
-		return cmp !== 0 ? cmp : a.receipt.name.localeCompare(b.receipt.name);
-	});
-	const entry = (m: { receipt: WorkerReceipt; receiptPath: string }, idx: number) => ({
-		rank: idx + 1,
-		name: m.receipt.name,
-		score: m.receipt.score as number,
-		state: m.receipt.state,
-		promotable: m.receipt.promotable,
-		commit: Boolean(m.receipt.commit),
-		base_sha: m.receipt.base_sha || "",
-		head_sha: m.receipt.head_sha || "",
-		diff_stat: m.receipt.diff_stat || "",
-		touched: m.receipt.touched || [],
-		worktree: m.receipt.worktree || "",
-		worktree_cleaned: Boolean(m.receipt.worktree_cleaned),
-		check_exit: m.receipt.check ? m.receipt.check.exit_code : null,
-		block_reasons: m.receipt.block_reasons || [],
-		receipt: m.receiptPath,
-	});
-	const leaderboard = eligible.map(entry);
-	const winners = leaderboard.slice(0, top);
-	const filteredOut = matched.length - eligible.length;
-	if (jsonOut) {
-		console.log(
-			JSON.stringify(
-				{
-					swarm,
-					score_dir: scoreDir,
-					top,
-					total: matched.length,
-					promotable: eligible.length,
-					filtered_out: filteredOut,
-					leaderboard,
-					winners,
-				},
-				null,
-				2,
-			),
-		);
-	} else if (!leaderboard.length) {
-		console.log(`Swarm ${swarm}: no promotable scored candidates (${matched.length} receipts, score_dir=${scoreDir}).`);
-	} else {
-		console.log(`Swarm ${swarm} leaderboard (score_dir=${scoreDir}, ${leaderboard.length} promotable of ${matched.length} receipts):`);
-		for (const row of leaderboard) {
-			const diff = row.diff_stat || `${row.touched.length}f`;
-			const sha = row.head_sha ? row.head_sha.slice(0, 12) : "(no commit)";
-			console.log(`${String(row.rank).padStart(3)}. score=${row.score} ${row.name} ${sha} ${diff} receipt=${row.receipt}`);
-		}
-		console.log(`Top ${winners.length} winning commit(s):`);
-		for (const row of winners) {
-			const sha = row.head_sha || "(no commit)";
-			console.log(`- ${row.name} score=${row.score} commit=${sha} diff=${row.diff_stat || "(none)"} receipt=${row.receipt}`);
-		}
 	}
 } else if (cmd === "swarm" || cmd === "selfgov") {
 	let topic = "";
@@ -2359,8 +2198,6 @@ if (cmd === "start") {
 		"--max-diff-lines",
 		"--spin-limit",
 		"--resume-from",
-		"--score-cmd",
-		"--score-dir",
 		"--max-time",
 		"--stall-timeout",
 		"--class",
@@ -2400,6 +2237,7 @@ if (cmd === "start") {
 		}
 		if (a === "--") fail(usage);
 		if (a.startsWith("-")) {
+			refuseRemoved(flag);
 			passthrough.push(a);
 			if (startValueFlags.has(flag)) {
 				let val = "";
@@ -2520,7 +2358,6 @@ if (cmd === "start") {
 			}
 			if (!receipt) throw new Error(`helper job ${jobName} did not finish`);
 			const reasons = receipt.block_reasons?.length ? receipt.block_reasons.join(",") : "none";
-			const scoreTag = typeof receipt.score === "number" ? String(receipt.score) : "none";
 			const out = read(join(jh, "out"));
 			const summary = (receipt.summary || out.split("\n").filter(Boolean).pop() || "").replace(/\s+/g, " ").slice(0, 200);
 			const reply = async (body: string) => {
@@ -2528,7 +2365,7 @@ if (cmd === "start") {
 				if (!posted.ok) throw new Error(`board post failed: ${boardErr(posted)}`);
 			};
 			await reply([
-				`[swarm] job=${jobName} state=${receipt.state} rc=${receipt.rc} promotable=${receipt.promotable ? "true" : "false"} score=${scoreTag} block=${reasons}`,
+				`[swarm] job=${jobName} state=${receipt.state} rc=${receipt.rc} promotable=${receipt.promotable ? "true" : "false"} block=${reasons}`,
 				`summary=${summary}`,
 				`commit=${receipt.head_sha || ""}`,
 				`diff=${receipt.diff_stat || ""}`,
