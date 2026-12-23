@@ -124,7 +124,6 @@ interface JobStatus extends JobBase {
 	receipt?: string;
 	last_event_at?: string;
 	last_event?: string;
-	legacy?: boolean;
 	pid?: string;
 }
 
@@ -484,42 +483,14 @@ const writeSwarmStatus = (botDir: string) => {
 	writeAtomic(join(botDir, "swarm-status.json"), `${JSON.stringify({ v: 1, updated_at: new Date().toISOString(), active, recent_blocked: blocked.slice(0, 10), counts: { running, done, blocked: blockedCount } }, null, 2)}\n`);
 };
 
-const legacyStatus = (h: string, n: string): JobStatus => {
-	const rc = read(join(h, "rc"));
-	const st: JobState = rc ? rcState(rc) : live(h) ? "running" : "lost";
-	return {
-		name: n,
-		state: st,
-		run_id: "",
-		started_at: "",
-		finished_at: "",
-		cwd: read(join(h, "cwd")),
-		worktree: "",
-		repo: "",
-		read_only: false,
-		check_rounds: 0,
-		child_pid: "",
-		rc,
-		summary: "",
-		task: read(join(h, "task")),
-		legacy: true,
-	};
-};
-
-const stateLabel = (h: string) => {
-	const st = readStatus(h);
-	if (st) {
-		if (!isTerminal(st.state)) return live(h) ? "running" : "lost (no exit recorded; killed by a reboot or crash)";
-		if (st.state === "done") return "done";
-		if (st.state === "killed") return "stopped by kill";
-		if (st.state === "lost") return "lost (killed by a reboot or crash before it finished)";
-		if (st.state === "timeout") return "timed out";
-		if (st.state === "check_failed") return "check failed";
-		return `failed (exit ${st.rc || "1"})`;
-	}
-	const rc = read(join(h, "rc"));
-	if (rc) return rc === "0" ? "done" : rc === "killed" ? "stopped by kill" : rc === "timeout" ? "timed out" : `failed (exit ${rc})`;
-	return live(h) ? "running" : "lost (no exit recorded; killed by a reboot or crash)";
+const stateLabel = (h: string, st: JobStatus) => {
+	if (!isTerminal(st.state)) return live(h) ? "running" : "lost (no exit recorded; killed by a reboot or crash)";
+	if (st.state === "done") return "done";
+	if (st.state === "killed") return "stopped by kill";
+	if (st.state === "lost") return "lost (killed by a reboot or crash before it finished)";
+	if (st.state === "timeout") return "timed out";
+	if (st.state === "check_failed") return "check failed";
+	return `failed (exit ${st.rc || "1"})`;
 };
 
 const tailText = (text: string, max: number) => (text.length > max ? `…${text.slice(-max)}` : text);
@@ -754,8 +725,9 @@ const emitSwarmWake = (swarm: string, botDir = dir) => {
 function report(h: string) {
 	const n = h.slice(home.length + 1);
 	const st = readStatus(h);
-	const receipt = st ? readJson<WorkerReceipt>(join(h, "receipt.json")) || writeReceipt(h, st) : undefined;
-	if (st?.swarm) {
+	if (!st) return;
+	const receipt = readJson<WorkerReceipt>(join(h, "receipt.json")) || writeReceipt(h, st);
+	if (st.swarm) {
 		emitSwarmWake(st.swarm);
 		return;
 	}
@@ -765,20 +737,18 @@ function report(h: string) {
 	const fallback = [log ? tailText(log, 4000) : "", err ? tailText(err, 1500) : ""].filter(Boolean).join("\n--- stderr ---\n");
 	const tail = out ? tailText(out, 6000) : fallback || "(no output)";
 	const meta: string[] = [];
-	if (st?.worktree) meta.push(`Worktree: ${st.worktree}`);
-	if (receipt) {
-		meta.push(`Receipt: ${join(h, "receipt.json")}`);
-		const reasons = receipt.promotable === true ? [] : receipt.block_reasons?.length ? receipt.block_reasons : ["unverified"];
-		if (reasons.length) meta.push(`BLOCKED (${reasons.join(", ")})`);
-		const u = receipt.usage;
-		meta.push(`Usage: ${formatCost(u.cost_usd)} (${u.total_tokens} tok, ${u.turns} turns${u.models.length ? `, ${u.models.join(",")}` : ""})`);
-		if (receipt.base_sha && receipt.head_sha) {
-			meta.push(`Git: ${receipt.base_sha.slice(0, 7)}..${receipt.head_sha.slice(0, 7)}${receipt.touched?.length ? ` (${receipt.touched.length} files)` : ""}${receipt.dirty ? " [dirty]" : ""}`);
-		}
+	if (st.worktree) meta.push(`Worktree: ${st.worktree}`);
+	meta.push(`Receipt: ${join(h, "receipt.json")}`);
+	const reasons = receipt.promotable === true ? [] : receipt.block_reasons?.length ? receipt.block_reasons : ["unverified"];
+	if (reasons.length) meta.push(`BLOCKED (${reasons.join(", ")})`);
+	const u = receipt.usage;
+	meta.push(`Usage: ${formatCost(u.cost_usd)} (${u.total_tokens} tok, ${u.turns} turns${u.models.length ? `, ${u.models.join(",")}` : ""})`);
+	if (receipt.base_sha && receipt.head_sha) {
+		meta.push(`Git: ${receipt.base_sha.slice(0, 7)}..${receipt.head_sha.slice(0, 7)}${receipt.touched?.length ? ` (${receipt.touched.length} files)` : ""}${receipt.dirty ? " [dirty]" : ""}`);
 	}
-	if (st?.summary) meta.push(`Summary: ${st.summary}`);
-	const header = `Helper ${n} ${stateLabel(h)}. Task: ${read(join(h, "task")).slice(0, 300)}`;
-	const body = meta.length ? `${header}\n${meta.join("\n")}\n\n${tail}\n\nFull output: ${join(h, "out")}` : `${header}\n\n${tail}\n\nFull output: ${join(h, "out")}`;
+	if (st.summary) meta.push(`Summary: ${st.summary}`);
+	const header = `Helper ${n} ${stateLabel(h, st)}. Task: ${read(join(h, "task")).slice(0, 300)}`;
+	const body = `${header}\n${meta.join("\n")}\n\n${tail}\n\nFull output: ${join(h, "out")}`;
 	note(dir, body, 1, true);
 }
 
@@ -2365,25 +2335,18 @@ if (cmd === "start") {
 		if (!pidStr || liveId(pidStr)) continue;
 		const st = readStatus(h);
 		if (read(join(h, "pid")) !== pidStr) continue;
-		if (st) {
-			if (!isTerminal(st.state)) {
-				const cpid = liveId(st.child_pid || "");
-				if (cpid > 0) killGroupSafe(cpid, "SIGKILL");
-				writeStatus(h, {
-					...st,
-					state: "lost",
-					child_pid: "",
-					finished_at: new Date().toISOString(),
-					rc: "lost",
-				});
-				writeFileSync(join(h, "rc"), "lost");
-				report(h);
-			}
-		} else if (!read(join(h, "rc"))) {
-			if (read(join(h, "pid")) !== pidStr) continue;
-			writeFileSync(join(h, "rc"), "lost");
-			report(h);
-		}
+		if (!st || isTerminal(st.state)) continue;
+		const cpid = liveId(st.child_pid || "");
+		if (cpid > 0) killGroupSafe(cpid, "SIGKILL");
+		writeStatus(h, {
+			...st,
+			state: "lost",
+			child_pid: "",
+			finished_at: new Date().toISOString(),
+			rc: "lost",
+		});
+		writeFileSync(join(h, "rc"), "lost");
+		report(h);
 	}
 	writeSwarmStatus(dir);
 } else if (cmd === "watchdog") {
@@ -2487,21 +2450,15 @@ if (cmd === "start") {
 		if (a === "--json") jsonMode = true;
 		else fail(`unknown option "${a}"`);
 	}
-	const names = jobs();
-	if (jsonMode) {
-		const rows = names.map(n => {
-			const h = join(home, n);
-			const st = readStatus(h);
-			return st ? { ...st, name: st.name || n } : legacyStatus(h, n);
-		});
-		console.log(JSON.stringify(rows, null, 2));
-	} else {
-		if (!names.length) console.log("no helpers");
-		for (const n of names) {
-			const h = join(home, n);
-			const taskLine = read(join(h, "task")).split("\n")[0].slice(0, 80);
-			console.log(`${n}\t${stateLabel(h)}\t${taskLine}`);
-		}
+	const rows = jobs().flatMap(n => {
+		const st = readStatus(join(home, n));
+		return st ? [{ n, st }] : [];
+	});
+	if (jsonMode) console.log(JSON.stringify(rows.map(({ n, st }) => ({ ...st, name: st.name || n })), null, 2));
+	else if (!rows.length) console.log("no helpers");
+	else for (const { n, st } of rows) {
+		const h = join(home, n);
+		console.log(`${n}\t${stateLabel(h, st)}\t${read(join(h, "task")).split("\n")[0].slice(0, 80)}`);
 	}
 } else if (cmd === "say") {
 	const [name, ...words] = cmdArgs;
@@ -2531,11 +2488,11 @@ if (cmd === "start") {
 	if (!name) fail(usage);
 	const h = at(name);
 	const pid = live(h);
-	const st = readStatus(h);
-	const orphanChildId = !pid && st ? st.child_pid || "" : "";
+	const st = readStatus(h) ?? fail(pid ? `${name} has no readable status.json; stop pid ${pid} yourself` : `${name} is not running`);
+	const orphanChildId = !pid ? st.child_pid || "" : "";
 	const orphanChildPid = orphanChildId ? liveId(orphanChildId) : 0;
 	if (!pid && !orphanChildPid) fail(`${name} is not running`);
-	if (pid && st) {
+	if (pid) {
 		killSafe(pid, "SIGTERM");
 		for (let i = 0; i < 50 && live(h); i++) await sleep(100);
 		if (live(h)) {
@@ -2555,7 +2512,7 @@ if (cmd === "start") {
 			}
 			killed(h, after);
 		}
-	} else if (orphanChildPid > 0 && st) {
+	} else {
 		killGroupSafe(orphanChildPid, "SIGTERM");
 		for (let i = 0; i < 50 && liveId(orphanChildId); i++) await sleep(100);
 		if (liveId(orphanChildId)) {
@@ -2565,17 +2522,6 @@ if (cmd === "start") {
 		const after = readStatus(h);
 		if (after && after.run_id === st.run_id) {
 			if (!killed(h, after) && after.child_pid) writeStatus(h, { ...after, child_pid: "" });
-		}
-	} else {
-		killSafe(-pid, "SIGTERM");
-		for (let i = 0; i < 50 && live(h); i++) await sleep(100);
-		if (live(h)) {
-			killSafe(-pid, "SIGKILL");
-			for (let i = 0; i < 20 && live(h); i++) await sleep(50);
-		}
-		if (!read(join(h, "rc"))) {
-			writeFileSync(join(h, "rc"), "killed");
-			report(h);
 		}
 	}
 	writeSwarmStatus(dir);
