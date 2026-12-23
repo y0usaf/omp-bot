@@ -165,6 +165,8 @@ const [cmd, ...cmdArgs] = restArgs;
 const removed = new Map([
 	["prune", "; use clean NAME or clean --swarm ID"],
 	["rank", "; compare the receipts of the swarm yourself"],
+	["report", "; read receipt.json and out in the folder of the job"],
+	["--no-worktree", "; without --worktree a job has none"],
 	["--score-cmd", "; use --gate or --check"],
 	["--score-dir", ""],
 	["--max-diff-lines", "; count the lines in a --gate command"],
@@ -1098,7 +1100,6 @@ if (cmd === "start") {
 	let timeoutClass = "";
 	let timeoutExplicit: number | undefined;
 	let gateUsed = false;
-	let noWorktree = false;
 	let spinLimit = defaultSpinLimit;
 	let workstream = "";
 	let doing = "";
@@ -1124,7 +1125,7 @@ if (cmd === "start") {
 		"--timeout",
 		"--workstream",
 	]);
-	const boolFlags = new Set(["--force", "--read-only", "--no-worktree"]);
+	const boolFlags = new Set(["--force", "--read-only"]);
 
 	for (let i = 0; i < cmdArgs.length; i++) {
 		const a = cmdArgs[i];
@@ -1138,7 +1139,6 @@ if (cmd === "start") {
 			if (boolFlags.has(a)) {
 				if (a === "--force") force = true;
 				else if (a === "--read-only") readOnly = true;
-				else if (a === "--no-worktree") noWorktree = true;
 				continue;
 			}
 			if (valueFlags.has(flag)) {
@@ -1199,7 +1199,6 @@ if (cmd === "start") {
 	if (timeoutExplicit !== undefined) maxTime = timeoutExplicit;
 	else if (timeoutClass === "mechanical") maxTime = 300;
 	else if (timeoutClass === "deep") maxTime = 1500;
-	if (noWorktree && worktreeRepo) fail("--no-worktree cannot be combined with --worktree");
 	const h = at(name);
 	if (live(h) || liveChild(h)) fail(`${name} is already active or locked; refusing to start a duplicate`);
 	mkdirSync(home, { recursive: true });
@@ -2245,10 +2244,6 @@ if (cmd === "start") {
 	} catch (err) {
 		fail(err instanceof Error ? err.message : String(err));
 	}
-} else if (cmd === "report") {
-	const [name] = cmdArgs;
-	if (!name) fail(usage);
-	report(at(name));
 } else if (cmd === "reap") {
 	for (const n of jobs()) {
 		const h = join(home, n);
