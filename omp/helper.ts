@@ -1182,6 +1182,7 @@ if (cmd === "start") {
 	let scoreCmd = "";
 	let scoreDir: "min" | "max" = "min";
 	let scoreDirExplicit = false;
+	let workstream = "";
 	const taskWords: string[] = [];
 	let endOfFlags = false;
 
@@ -1206,6 +1207,7 @@ if (cmd === "start") {
 		"--stall-timeout",
 		"--class",
 		"--timeout",
+		"--workstream",
 	]);
 	const boolFlags = new Set(["--force", "--read-only", "--no-worktree"]);
 
@@ -1232,6 +1234,7 @@ if (cmd === "start") {
 					val = cmdArgs[++i];
 				}
 				if (flag === "--cwd") cwdArg = val;
+				else if (flag === "--workstream") workstream = /[|\n]/.test(val) || !val.trim() ? fail("--workstream needs a name on one line, without |") : val.trim();
 				else if (flag === "--worktree") worktreeRepo = val;
 				else if (flag === "--ref") worktreeRef = val;
 				else if (flag === "--swarm") {
@@ -1469,6 +1472,7 @@ if (cmd === "start") {
 	if (childIdent) {
 		writeAtomic(lockPath, `${childIdent}\n`);
 		lockHandedOff = true;
+		if (workstream) appendFileSync(join(STATE, "workstreams.txt"), `\n${workstream} | running | ${bot}/${name} ${childIdent}`);
 	}
 	writeSwarmStatus(dir);
 	console.log(`Started ${name} (pid ${launchedPid}). Its result arrives as a note to yourself; end this turn instead of waiting.`);
@@ -2351,6 +2355,7 @@ if (cmd === "start") {
 		"--stall-timeout",
 		"--class",
 		"--timeout",
+		"--workstream",
 	]);
 	let budgetSec = 3600;
 	let timeoutSec = 0;
