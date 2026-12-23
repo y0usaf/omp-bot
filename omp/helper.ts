@@ -408,8 +408,33 @@ const writeAtomic = (path: string, content: string) => {
 	}
 };
 const readStatus = (h: string) => readJson<JobStatus>(join(h, "status.json"));
-const writeStatus = (h: string, st: JobStatus) => writeAtomic(join(h, "status.json"), `${JSON.stringify(st, null, 2)}\n`);
+const writeStatus = (h: string, st: JobStatus) => {
+	writeAtomic(join(h, "status.json"), `${JSON.stringify(st, null, 2)}\n`);
+	if (isTerminal(st.state)) editWorkstreams(rows => rows.filter(row => row.match(JOB_ROW)?.[2] !== jobKey(h)));
+};
 const isTerminal = (s: string) => s !== "starting" && s !== "running";
+const jobKey = (h: string) => `${h.split("/").at(-3)}/${h.split("/").at(-1)}`;
+const JOB_ROW = /^([^|]+) \| running \| (\S+) (\d+ \S+ \d+)(?: \||$)/;
+const editWorkstreams = (edit: (rows: string[]) => string[]) => {
+	let fd = -1;
+	try {
+		fd = openSync(`${WORKSTREAMS}.lock`, "a");
+		if (spawnSync("flock", ["-w", "20", "3"], { stdio: ["ignore", "ignore", "ignore", fd] }).status !== 0) throw new Error("no lock after 20 seconds");
+		const old = existsSync(WORKSTREAMS) ? readFileSync(WORKSTREAMS, "utf8") : "";
+		const rows = old.split("\n").filter(row => {
+			const job = row.match(JOB_ROW);
+			return job ? liveId(job[3]) > 0 : row !== "";
+		});
+		const text = edit(rows).map(row => `${row}\n`).join("");
+		if (text !== old) writeAtomic(WORKSTREAMS, text);
+		return true;
+	} catch (err) {
+		console.error(`omp-bot-helper: workstreams.txt was not updated: ${err instanceof Error ? err.message : String(err)}`);
+		return false;
+	} finally {
+		if (fd >= 0) closeSync(fd);
+	}
+};
 
 const boot = () => read("/proc/sys/kernel/random/boot_id");
 const started = (pid: number) => {
@@ -1333,7 +1358,7 @@ if (cmd === "start") {
 	if (childIdent) {
 		writeAtomic(lockPath, `${childIdent}\n`);
 		lockHandedOff = true;
-		if (workstream) appendFileSync(WORKSTREAMS, `\n${workstream} | running | ${bot}/${name} ${childIdent}${doing && ` | ${doing}`}`);
+		editWorkstreams(rows => (workstream && !isTerminal(readStatus(h)?.state ?? "lost") ? [...rows, `${workstream} | running | ${bot}/${name} ${childIdent}${doing && ` | ${doing}`}`] : rows));
 	}
 	writeSwarmStatus(dir);
 	console.log(`Started ${name} (pid ${launchedPid}). Its result arrives as a note to yourself; end this turn instead of waiting.`);
@@ -2379,10 +2404,19 @@ if (cmd === "start") {
 } else if (cmd === "say") {
 	const [name, ...words] = cmdArgs;
 	const text = stepText(words.join(" "));
-	const ident = live(at(name || fail(usage))) ? read(join(at(name), "pid")).trim() : fail(`${name} is not running`);
-	const row = read(WORKSTREAMS).split("\n").find(line => line.includes(` | running | ${bot}/${name} ${ident}`));
-	if (!row) fail(`${name} was started without --workstream`);
-	else appendFileSync(WORKSTREAMS, `\n${row.split(" | ")[0]} | running | ${bot}/${name} ${ident} | ${text}`);
+	if (!live(at(name || fail(usage)))) fail(`${name} is not running`);
+	let found = false;
+	const saved = editWorkstreams(rows =>
+		rows.flatMap(row => {
+			const job = row.match(JOB_ROW);
+			if (job?.[2] !== `${bot}/${name}`) return [row];
+			if (found) return [];
+			found = true;
+			return [`${job[1]} | running | ${job[2]} ${job[3]} | ${text}`];
+		}),
+	);
+	if (!saved) process.exit(1);
+	if (!found) fail(`${name} was started without --workstream`);
 } else if (cmd === "tail") {
 	const [name] = cmdArgs;
 	if (!name) fail(usage);
