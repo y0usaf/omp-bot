@@ -97,8 +97,6 @@ interface JobBase {
 	swarm?: string;
 	swarm_size?: number;
 	read_only: boolean;
-	depth?: number;
-	parent_run_id?: string;
 }
 
 interface JobSpec extends JobBase {
@@ -461,7 +459,7 @@ const jobs = () => jobsIn(dir);
 
 const writeSwarmStatus = (botDir: string) => {
 	const hd = join(botDir, "helper-jobs");
-	const active: { name: string; swarm: string; started_at: string; depth: number; pid: number }[] = [];
+	const active: { name: string; swarm: string; started_at: string; pid: number }[] = [];
 	const blocked: { name: string; swarm?: string; state: JobState; reasons: string[]; finished_at: string }[] = [];
 	let running = 0, done = 0, blockedCount = 0;
 	for (const n of jobsIn(botDir)) {
@@ -470,7 +468,7 @@ const writeSwarmStatus = (botDir: string) => {
 		if (!st) continue;
 		if (!isTerminal(st.state)) {
 			running += 1;
-			active.push({ name: n, swarm: st.swarm || "", started_at: st.started_at || "", depth: st.depth ?? 0, pid: live(h) || liveChild(h) });
+			active.push({ name: n, swarm: st.swarm || "", started_at: st.started_at || "", pid: live(h) || liveChild(h) });
 			continue;
 		}
 		const r = readJson<WorkerReceipt>(join(h, "receipt.json"));
@@ -907,21 +905,6 @@ const killPids = async (pids: number[]) => {
 	while (Date.now() < killUntil && uniq.some(pidAlive)) await sleep(25);
 };
 
-const reapChildren = (botDir: string, parentRunId: string) => {
-	if (!parentRunId) return;
-	const hd = join(botDir, "helper-jobs");
-	for (const n of jobsIn(botDir)) {
-		const h = join(hd, n);
-		const st = readStatus(h);
-		if (!st || st.parent_run_id !== parentRunId || (st.depth ?? 0) !== 2 || isTerminal(st.state)) continue;
-		const wp = live(h);
-		const pids = [...new Set([wp, liveChild(h), ...(wp > 0 ? procDescendants(wp) : [])].filter(p => p > 0))];
-		for (const pid of pids) { killGroupSafe(pid, "SIGKILL"); killSafe(pid, "SIGKILL"); }
-		killed(h, st);
-	}
-	writeSwarmStatus(botDir);
-};
-
 const notifyBroken = (botDir: string, h: string, name: string, reason: string) => {
 	const marker = join(h, "notified");
 	try {
@@ -961,7 +944,6 @@ const markReaped = (
 	writeFileSync(join(h, "rc"), rc);
 	const extra = `watchdog_reaped:${reason}`;
 	writeReceipt(h, next, undefined, [extra]);
-	reapChildren(botDir, next.run_id);
 	if (next.swarm) emitSwarmWake(next.swarm, botDir);
 	else notifyBroken(botDir, h, name, reason);
 	writeSwarmStatus(botDir);
@@ -1141,14 +1123,9 @@ const helperOmpConfig = (botName: string, domain: string, readOnly: boolean): Re
 	return cfg;
 };
 
+if (["start", "swarm", "selfgov"].includes(cmd) && Number(process.env.OMP_HELPER_DEPTH) > 0) fail("a helper cannot start helpers; nested helpers were removed");
+
 if (cmd === "start") {
-	const rawDepth = (process.env.OMP_HELPER_DEPTH || "0").trim();
-	const parentDepth = /^\d+$/.test(rawDepth) ? Number.parseInt(rawDepth, 10) : 0;
-	if (parentDepth >= 2) fail("max helper recursion depth 2 reached");
-	const parentRunId = (process.env.OMP_HELPER_PARENT_RUN_ID || "").trim();
-	const rawParentDeadline = (process.env.OMP_HELPER_PARENT_DEADLINE_MS || "").trim();
-	const parentDeadlineMs = /^\d+$/.test(rawParentDeadline) ? Number.parseInt(rawParentDeadline, 10) : 0;
-	const jobDepth = parentDepth + 1;
 	let name = "";
 	let cwdArg = "";
 	let worktreeRepo = "";
@@ -1275,20 +1252,6 @@ if (cmd === "start") {
 	else if (timeoutClass === "deep") maxTime = 1500;
 	if (noWorktree && worktreeRepo) fail("--no-worktree cannot be combined with --worktree");
 	if (resumeFrom && !worktreeRepo) fail("--resume-from requires --worktree");
-	if (parentDepth === 1) {
-		if (worktreeRepo) fail("nested worktrees are not allowed at depth 2");
-		readOnly = true;
-		maxTime = Math.min(maxTime, 300);
-		if (parentDeadlineMs > 0) maxTime = Math.min(maxTime, Math.max(1, Math.floor((parentDeadlineMs - Date.now()) / 1000) - 30));
-		if (parentRunId) {
-			const active = jobs().filter(n => {
-				const jh = join(home, n);
-				const st = readStatus(jh);
-				return Boolean(st && st.parent_run_id === parentRunId && !isTerminal(st.state) && (live(jh) > 0 || liveChild(jh) > 0));
-			});
-			if (active.length >= 4) fail("max 4 active children per parent_run_id reached");
-		}
-	}
 	const h = at(name);
 	if (live(h) || liveChild(h)) fail(`${name} is already active or locked; refusing to start a duplicate`);
 	mkdirSync(home, { recursive: true });
@@ -1410,8 +1373,6 @@ if (cmd === "start") {
 		...(swarm ? { swarm } : {}),
 		...(swarmSize > 0 ? { swarm_size: swarmSize } : {}),
 		read_only: readOnly,
-		depth: jobDepth,
-		...(parentRunId ? { parent_run_id: parentRunId } : {}),
 		check: checkCmd.trim(),
 		check_rounds: checkRounds,
 		check_timeout: checkTimeout,
@@ -1436,8 +1397,6 @@ if (cmd === "start") {
 		...(swarm ? { swarm } : {}),
 		...(swarmSize > 0 ? { swarm_size: swarmSize } : {}),
 		read_only: readOnly,
-		depth: jobDepth,
-		...(parentRunId ? { parent_run_id: parentRunId } : {}),
 		check_rounds: 0,
 		child_pid: "",
 		rc: "",
@@ -1486,7 +1445,6 @@ if (cmd === "start") {
 	};
 
 	const deadlineMs = performance.now() + job.max_time * 1000;
-	const deadlineEpochMs = Date.now() + job.max_time * 1000;
 	const remainingMs = () => Math.max(0, deadlineMs - performance.now());
 	const gateReserveMs =
 		job.check || (job.max_diff_lines || 0) > 0
@@ -1498,9 +1456,7 @@ if (cmd === "start") {
 	const replMode = process.env.OMP_HELPER_REPL_MODE !== "0" && !helperModel.startsWith("agy/") && !job.read_only;
 	const jobOmpEnv = () => {
 		const env = childCleanEnv();
-		env.OMP_HELPER_DEPTH = String(job.depth ?? 1);
-		env.OMP_HELPER_PARENT_RUN_ID = job.run_id;
-		env.OMP_HELPER_PARENT_DEADLINE_MS = String(deadlineEpochMs);
+		env.OMP_HELPER_DEPTH = "1";
 		if (replMode) env.OMP_REPL_MODE_LANG = (env.OMP_REPL_MODE_LANG || "").trim() || "luin-shell";
 		else delete env.OMP_REPL_MODE_LANG;
 		return env;
@@ -1563,7 +1519,6 @@ if (cmd === "start") {
 		});
 		writeFileSync(join(h, "rc"), rcVal);
 		writeReceipt(h, st, lastCheckReceipt, runtimeReasons.length ? runtimeReasons : undefined, spinReceipt ? { spin: spinReceipt } : undefined);
-		reapChildren(dir, job.run_id);
 		report(h);
 		writeSwarmStatus(dir);
 	};
@@ -2422,7 +2377,6 @@ if (cmd === "start") {
 					rc: "lost",
 				});
 				writeFileSync(join(h, "rc"), "lost");
-				reapChildren(dir, st.run_id);
 				report(h);
 			}
 		} else if (!read(join(h, "rc"))) {
@@ -2624,7 +2578,6 @@ if (cmd === "start") {
 			report(h);
 		}
 	}
-	if (st) reapChildren(dir, st.run_id);
 	writeSwarmStatus(dir);
 	console.log(`Stopped ${name}; a note with its partial output follows.`);
 } else if (cmd === "clean") {

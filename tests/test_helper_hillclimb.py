@@ -435,7 +435,6 @@ printf '%s\n' '{"type":"agent_end","messages":[]}'
         act = [a for a in snap["active"] if a["name"] == "active1"]
         self.assertEqual(len(act), 1, snap)
         self.assertEqual(act[0]["swarm"], "sw1")
-        self.assertEqual(act[0]["depth"], 1)
         self.assertTrue(act[0]["started_at"])
         self.assertGreater(act[0]["pid"], 0)
         blocked_names = {b["name"]: b for b in snap["recent_blocked"]}
@@ -456,91 +455,19 @@ printf '%s\n' '{"type":"agent_end","messages":[]}'
         self.assertEqual(snap3["counts"]["running"], 0)
         self.assertGreaterEqual(snap3["counts"]["blocked"], 2)
 
-    def test_depth_two_meeseeks_guard(self):
+    def test_a_helper_cannot_start_helpers(self):
         self.write_omp("""#!/bin/sh
-prompt=""
-for last in "$@"; do prompt="$last"; done
-case "$prompt" in
-  *capture-env*)
-    printf 'depth=%s\n' "${OMP_HELPER_DEPTH:-}" > "$ENV_CAPTURE"
-    printf 'parent=%s\n' "${OMP_HELPER_PARENT_RUN_ID:-}" >> "$ENV_CAPTURE"
-    printf 'deadline=%s\n' "${OMP_HELPER_PARENT_DEADLINE_MS:-}" >> "$ENV_CAPTURE"
-    ;;
-  *leaf-sleep*)
-    echo $$ > "$LEAF_PID_FILE"
-    sleep 30
-    ;;
-  *parent-spawn-leaf*)
-    "$TEST_NODE" "$TEST_HELPER" --bot Test start --cwd "$TEST_WORK" --timeout 60 leafreap leaf-sleep >/dev/null 2>&1
-    i=0
-    while [ ! -f "$LEAF_PID_FILE" ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done
-    ;;
-  *sleep-active*)
-    sleep 30
-    ;;
-esac
+"$TEST_NODE" "$TEST_HELPER" --bot Test start --read-only --cwd "$TEST_WORK" nested hi 2> "$NESTED_ERR"
+echo $? >> "$NESTED_ERR"
 printf '%s\n' '{"type":"agent_end","messages":[]}'
 """)
-        cap = os.path.join(self.root, "envcap")
-        self.env["ENV_CAPTURE"] = cap
-        self.run_helper(["start", "--read-only", "--cwd", self.work, "--timeout", "30", "top1", "capture-env"], check=True)
-        self.wait_terminal("top1")
-        cap_lines = dict(line.split("=", 1) for line in open(cap, encoding="utf-8").read().splitlines())
-        self.assertEqual(cap_lines["depth"], "1")
-        top_job = json.load(open(os.path.join(self.jobs_dir, "top1", "job.json"), encoding="utf-8"))
-        self.assertEqual(top_job["depth"], 1)
-        self.assertEqual(cap_lines["parent"], top_job["run_id"])
-        self.assertGreater(int(cap_lines["deadline"]), int(time.time() * 1000))
-
-        env1 = {
-            "OMP_HELPER_DEPTH": "1",
-            "OMP_HELPER_PARENT_RUN_ID": "prun1",
-            "OMP_HELPER_PARENT_DEADLINE_MS": str(int(time.time() * 1000) + 90000),
-        }
-        self.run_helper(["start", "--cwd", self.work, "--timeout", "900", "leafclamp", "capture-env"], env=env1, check=True)
-        self.wait_terminal("leafclamp")
-        leaf_job = json.load(open(os.path.join(self.jobs_dir, "leafclamp", "job.json"), encoding="utf-8"))
-        self.assertTrue(leaf_job["read_only"])
-        self.assertEqual(leaf_job["depth"], 2)
-        self.assertEqual(leaf_job["parent_run_id"], "prun1")
-        self.assertLessEqual(leaf_job["max_time"], 60)
-        self.assertGreaterEqual(leaf_job["max_time"], 1)
-        leaf_cap = dict(line.split("=", 1) for line in open(cap, encoding="utf-8").read().splitlines())
-        self.assertEqual(leaf_cap["depth"], "2")
-
-        bad_wt = self.run_helper(["start", "--worktree", self.repo(), "--timeout", "60", "badleaf", "capture-env"], env=env1)
-        self.assertNotEqual(bad_wt.returncode, 0)
-        self.assertIn("nested worktrees", bad_wt.stderr)
-
-        rejected = self.run_helper(["start", "--read-only", "--cwd", self.work, "tooDeep", "capture-env"], env={"OMP_HELPER_DEPTH": "2"})
-        self.assertEqual(rejected.returncode, 2)
-        self.assertIn("max helper recursion depth 2 reached", rejected.stderr)
-        self.assertFalse(os.path.exists(os.path.join(self.jobs_dir, "tooDeep")))
-
-        envmax = {
-            "OMP_HELPER_DEPTH": "1",
-            "OMP_HELPER_PARENT_RUN_ID": "prun-max",
-            "OMP_HELPER_PARENT_DEADLINE_MS": str(int(time.time() * 1000) + 200000),
-        }
-        for i in range(4):
-            self.run_helper(["start", "--cwd", self.work, "--timeout", "60", f"c{i}", "sleep-active"], env=envmax, check=True)
-        fifth = self.run_helper(["start", "--cwd", self.work, "--timeout", "60", "c4", "sleep-active"], env=envmax)
-        self.assertNotEqual(fifth.returncode, 0)
-        self.assertIn("max 4 active children per parent_run_id", fifth.stderr)
-        for i in range(4):
-            self.run_helper(["kill", f"c{i}"], timeout=30)
-
-        leaf_pid_file = os.path.join(self.root, "leaf.pid")
-        self.env["LEAF_PID_FILE"] = leaf_pid_file
-        self.run_helper(["start", "--read-only", "--cwd", self.work, "--timeout", "120", "parent", "parent-spawn-leaf"], check=True)
-        self.wait_terminal("parent", timeout=20)
-        leaf_pid = int(open(leaf_pid_file, encoding="utf-8").read().strip())
-        deadline = time.time() + 5
-        while time.time() < deadline and pid_alive(leaf_pid):
-            time.sleep(0.05)
-        self.assertFalse(pid_alive(leaf_pid), "depth-2 child process survived parent exit")
-        leaf_st = self.wait_terminal("leafreap", timeout=5)
-        self.assertEqual(leaf_st["state"], "killed")
+        err = os.path.join(self.root, "nested-err")
+        self.env["NESTED_ERR"] = err
+        self.run_helper(["start", "--read-only", "--cwd", self.work, "--timeout", "30", "top", "nest"], check=True)
+        self.wait_terminal("top")
+        with open(err, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "omp-bot-helper: a helper cannot start helpers; nested helpers were removed\n2\n")
+        self.assertFalse(os.path.exists(os.path.join(self.jobs_dir, "nested")))
 
 
 if __name__ == "__main__":
