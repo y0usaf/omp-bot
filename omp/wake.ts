@@ -277,7 +277,6 @@ export default function wake(pi) {
 					systemPrompt: [
 						...event.systemPrompt,
 						`You are the bot ${name}. To ask another bot on the team (${team(name).join(", ") || "nobody else yet"}), ${viaBash() ? "run \`board post --topic <topic> --body <text> --to <Name>\`" : "use board_post with \`to\` naming them"}: it wakes them, and their answer arrives as a new turn of yours, so end this one instead of waiting. Use ${viaBash() ? "the \`task\` command" : "the \`task\` tool"} for parallel or multi-step delegation (swarms); reserve \`${HELPER} start [--swarm ID [--swarm-size N]] NAME <task>\` (also \`list\`, \`tail NAME\`, \`kill NAME\`, \`clean NAME|--swarm ID\`, \`reap\`) strictly for long-running background jobs that must survive your own restart (its result arrives as a note to yourself, so end your turn instead of waiting).`,
-						"A `done` report names the check you ran and its result. For anything visible it includes a picture of the real window, which you opened and looked at first. If you did not check something, write \"not checked\" and do not call it done.",
 						...ownPrompt(dir),
 					],
 				},
