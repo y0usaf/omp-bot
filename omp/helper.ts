@@ -106,7 +106,6 @@ interface JobSpec extends JobBase {
 	max_time: number;
 	stall_timeout?: number;
 	spin_limit?: number;
-	resume_from?: string;
 }
 
 interface JobStatus extends JobBase {
@@ -169,6 +168,7 @@ const removed = new Map([
 	["--score-cmd", "; use --gate or --check"],
 	["--score-dir", ""],
 	["--max-diff-lines", "; count the lines in a --gate command"],
+	["--resume-from", "; apply the salvage.patch named in the receipt of the job yourself"],
 ]);
 const refuseRemoved = (arg: string) => {
 	if (removed.has(arg)) fail(`${arg} was removed${removed.get(arg)}`);
@@ -1100,7 +1100,6 @@ if (cmd === "start") {
 	let gateUsed = false;
 	let noWorktree = false;
 	let spinLimit = defaultSpinLimit;
-	let resumeFrom = "";
 	let workstream = "";
 	let doing = "";
 	const taskWords: string[] = [];
@@ -1119,7 +1118,6 @@ if (cmd === "start") {
 		"--gate",
 		"--gate-rounds",
 		"--spin-limit",
-		"--resume-from",
 		"--max-time",
 		"--stall-timeout",
 		"--class",
@@ -1171,7 +1169,6 @@ if (cmd === "start") {
 					gateUsed = true;
 				} else if (flag === "--gate-rounds") checkRoundsExplicit = parseIntClamped(val, "--gate-rounds", 0, 5);
 				else if (flag === "--spin-limit") spinLimit = parseIntClamped(val, "--spin-limit", 0, 1000);
-				else if (flag === "--resume-from") resumeFrom = val;
 				else if (flag === "--check-timeout") checkTimeout = parseIntClamped(val, "--check-timeout", 10, 3600);
 				else if (flag === "--max-time") maxTime = parseIntClamped(val, "--max-time", 30, 28800);
 				else if (flag === "--stall-timeout") stallTimeout = parseIntClamped(val, "--stall-timeout", 0, 28800);
@@ -1203,7 +1200,6 @@ if (cmd === "start") {
 	else if (timeoutClass === "mechanical") maxTime = 300;
 	else if (timeoutClass === "deep") maxTime = 1500;
 	if (noWorktree && worktreeRepo) fail("--no-worktree cannot be combined with --worktree");
-	if (resumeFrom && !worktreeRepo) fail("--resume-from requires --worktree");
 	const h = at(name);
 	if (live(h) || liveChild(h)) fail(`${name} is already active or locked; refusing to start a duplicate`);
 	mkdirSync(home, { recursive: true });
@@ -1233,25 +1229,8 @@ if (cmd === "start") {
 		cwd = join(wtRoot, name);
 	}
 
-	let resume: WorkerReceipt | undefined;
-	if (resumeFrom) {
-		const rh = at(resumeFrom);
-		const rr = readJson<WorkerReceipt>(join(rh, "receipt.json"));
-		if (!rr || (!rr.salvage_ref && !rr.salvage_patch)) fail(`--resume-from "${resumeFrom}" has no salvage data`);
-		resume = rr;
-	}
 	let task = (taskWords.length ? taskWords.join(" ") : readFileSync(0, "utf8")).trim() || fail("the task is empty");
 	if (workstream) task += `\n\ny0usaf sees one line about this job. Now, and each time you move to a new step, run: omp-bot-helper --bot ${bot} say ${name} "what you are doing", in at most 40 plain characters and with no code or job names, like "fixing two wrong cases" or "waiting for the build".`;
-	if (resume) {
-		const note = [
-			`RESUME FROM ${resumeFrom} (state=${resume.state}, rc=${resume.rc})`,
-			`salvage_ref: ${resume.salvage_ref || "(none)"}`,
-			`diff: ${resume.salvage_stat || "(none)"}`,
-			`files: ${(resume.salvage_files || []).join(", ") || "(none)"}`,
-			"note: previous edits were restored into this worktree; continue and finish the task below.",
-		].join("\n");
-		task = `${note}\n\n${task}`;
-	}
 
 	const prev = readStatus(h);
 	const defaultWt = join(wtRoot, name);
@@ -1280,16 +1259,6 @@ if (cmd === "start") {
 		const add = git(repo, ["worktree", "add", "--detach", "--", worktree, worktreeRef || "HEAD"]);
 		if (add.status !== 0) fail(`git worktree add failed: ${(add.stderr || add.stdout || "").trim()}`);
 		cwd = worktree;
-		if (resume) {
-			let restored = false;
-			const patchPath = resume.salvage_patch || join(home, resumeFrom, "salvage.patch");
-			if (patchPath && existsSync(patchPath) && readRaw(patchPath).length > 0) restored = git(worktree, ["apply", "--binary", "--whitespace=nowarn", patchPath]).status === 0;
-			if (!restored && resume.salvage_ref) {
-				restored = git(worktree, ["cherry-pick", "--no-commit", resume.salvage_ref]).status === 0;
-				if (!restored) git(worktree, ["cherry-pick", "--abort"]);
-			}
-			if (!restored) fail(`--resume-from "${resumeFrom}" could not restore salvage`);
-		}
 	} else {
 		clearWorktrees([prev?.worktree, defaultWt], "");
 	}
@@ -1331,7 +1300,6 @@ if (cmd === "start") {
 		max_time: maxTime,
 		stall_timeout: stallTimeout,
 		spin_limit: spinLimit,
-		...(resumeFrom ? { resume_from: resumeFrom } : {}),
 	};
 	writeAtomic(join(h, "job.json"), `${JSON.stringify(jobSpec, null, 2)}\n`);
 
@@ -2076,7 +2044,6 @@ if (cmd === "start") {
 		"--gate",
 		"--gate-rounds",
 		"--spin-limit",
-		"--resume-from",
 		"--max-time",
 		"--stall-timeout",
 		"--class",

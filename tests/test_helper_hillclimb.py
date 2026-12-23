@@ -132,10 +132,8 @@ class HelperHillclimbTests(unittest.TestCase):
                 out.append(json.load(fh)["text"])
         return out
 
-    def test_timeout_untracked_salvage_and_resume_from(self):
+    def test_timeout_untracked_salvage(self):
         repo = self.repo()
-        seen = os.path.join(self.root, "resume-seen")
-        self.env["RESUME_SEEN"] = seen
         self.write_omp("""#!/bin/sh
 case "$*" in
   *timeout-salvage*)
@@ -150,9 +148,6 @@ case "$*" in
     echo done-lemma > proof/done.lean
     printf '%s\n' '{"type":"agent_end","messages":[]}'
     exit 0
-    ;;
-  *inspect-resume*)
-    { test -f proof/lemma.lean && echo untracked_yes || echo untracked_no; cat a.txt; } > "$RESUME_SEEN"
     ;;
 esac
 printf '%s\n' '{"type":"agent_end","messages":[]}'
@@ -170,16 +165,6 @@ printf '%s\n' '{"type":"agent_end","messages":[]}'
         self.assertEqual(subprocess.run(["git", "-C", repo, "show", "refs/salvage/t1:a.txt"], env=self.env, check=True, capture_output=True, text=True).stdout.strip(), "changed")
         patch = open(r1["salvage_patch"], encoding="utf-8").read()
         self.assertIn("proof/lemma.lean", patch)
-
-        self.run_helper(["start", "--worktree", repo, "--resume-from", "t1", "t2", "inspect-resume"], check=True)
-        self.wait_terminal("t2")
-        task = open(os.path.join(self.jobs_dir, "t2", "task"), encoding="utf-8").read()
-        self.assertTrue(task.startswith("RESUME FROM t1 (state=timeout"))
-        first5 = task.split("\n")[:5]
-        self.assertEqual(len(first5), 5)
-        self.assertIn("salvage_ref: refs/salvage/t1", task)
-        self.assertIn("proof/lemma.lean", task)
-        self.assertEqual(open(seen, encoding="utf-8").read(), "untracked_yes\nchanged\n")
 
         self.run_helper(["start", "--worktree", repo, "--timeout", "30", "d1", "done-dirty"], check=True)
         self.wait_terminal("d1")
