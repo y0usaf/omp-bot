@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readlinkSync, statSync, writeSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, statSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { MCPCliBridge } from "./cli-bridge.ts";
 import { limited } from "./limit.ts";
@@ -425,7 +425,32 @@ export default async function codemode(pi: any): Promise<void> {
 		luinCwd = undefined;
 		if (proc) killLuin(proc);
 	};
+	const family = (root: number): number[] => {
+		const kids = new Map<number, number[]>();
+		const found = new Set([root]);
+		for (const name of readdirSync("/proc")) {
+			if (!/^\d+$/.test(name)) continue;
+			try {
+				const stat = readFileSync(`/proc/${name}/stat`, "utf8");
+				const [, up, , session] = stat.slice(stat.lastIndexOf(")") + 2).split(" ").map(Number);
+				kids.set(up, [...(kids.get(up) ?? []), Number(name)]);
+				if (session === root) found.add(Number(name));
+			} catch {}
+		}
+		for (const pid of found) for (const kid of kids.get(pid) ?? []) found.add(kid);
+		return [...found];
+	};
+	const killFamily = (root: number): void => {
+		const stopped = new Set<number>();
+		for (let fresh = family(root); fresh.length; fresh = family(root).filter(pid => !stopped.has(pid)))
+			for (const pid of fresh) {
+				stopped.add(pid);
+				try { process.kill(pid, "SIGSTOP"); } catch {}
+			}
+		for (const pid of stopped) try { process.kill(pid, "SIGKILL"); } catch {}
+	};
 	const killLuin = (proc: any): void => {
+		if (process.platform === "linux" && proc.pid && proc.exitCode === null && proc.signalCode === null) try { killFamily(proc.pid); } catch {}
 		try { proc.stdin.end(); } catch {}
 		try {
 			if (process.platform !== "win32" && proc.pid) process.kill(-proc.pid, "SIGKILL");
