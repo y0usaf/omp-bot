@@ -31,12 +31,15 @@ const hooks = new Set<number>();
 const loaded = new Set<string>();
 let up = false, restoring = false;
 
-const saved = (owner: string) => join(STATE, "bots", owner, `monitors.${hostname()}.json`);
+const others = join(STATE, "watches"), tail = `.${hostname()}.json`;
+const isBot = (owner: string) => /^[A-Za-z0-9_.-]{1,64}$/.test(owner);
+const saved = (owner: string) => isBot(owner) ? join(STATE, "bots", owner, `monitors${tail}`) : join(others, `${encodeURIComponent(owner)}${tail}`);
 const save = (owner: string) => {
-	if (!up || restoring || !loaded.has(owner) || !existsSync(join(STATE, "bots", owner))) return;
+	if (!up || restoring || !loaded.has(owner) || (isBot(owner) && !existsSync(join(STATE, "bots", owner)))) return;
 	const f = saved(owner), reqs = [...mons.values()].filter(m => m.owner === owner).map(m => ({ ...m.req, state: { next: m.next, digest: m.digest, seen: [...m.seen.keys()], last: m.last, pending: m.pending, omitted: m.omitted, ended: m.ended, wakes: m.wakes, lastWake: m.lastWake } }));
 	try {
 		if (!reqs.length) return rmSync(f, { force: true });
+		mkdirSync(dirname(f), { recursive: true });
 		writeFileSync(`${f}.tmp`, JSON.stringify(reqs), { mode: 0o600 });
 		renameSync(`${f}.tmp`, f);
 	} catch (e) { process.stderr.write(`monitord: cannot save watches of ${owner}: ${(e as Error).message}\n`); }
@@ -49,10 +52,13 @@ const load = (owner: string) => {
 	restoring = true;
 	const errors = reqs.map(({ state, ...r }) => start(r, state)).filter(r => !r.ok).map(r => r.error);
 	restoring = false;
-	if (errors.length) note(join(STATE, "bots", owner), `[monitor] could not restart after a daemon restart: ${errors.join("; ")}`, 0, true);
+	if (errors.length) isBot(owner) ? note(join(STATE, "bots", owner), `[monitor] could not restart after a daemon restart: ${errors.join("; ")}`, 0, true) : process.stderr.write(`monitord: could not restart watches of ${owner}: ${errors.join("; ")}\n`);
 	save(owner);
 };
-const loadAll = () => { try { readdirSync(join(STATE, "bots")).forEach(load); } catch {} };
+const loadAll = () => {
+	try { readdirSync(join(STATE, "bots")).forEach(load); } catch {}
+	try { readdirSync(others).filter(f => f.endsWith(tail)).forEach(f => load(decodeURIComponent(f.slice(0, -tail.length)))); } catch {}
+};
 
 const publish = (m, event: string, text: string, extra = {}) => {
 	const msg = `${JSON.stringify({ v: 1, event, name: m.id, ts: Date.now(), text, ...extra })}\n`;
