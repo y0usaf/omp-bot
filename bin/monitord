@@ -130,7 +130,7 @@ const advance = m => {
 };
 const run = m => {
 	const sh = m.cmd.length === 1;
-	const child = spawn(sh ? "/bin/sh" : m.cmd[0], sh ? ["-c", m.cmd[0]] : m.cmd.slice(1), { detached: true, stdio: ["ignore", "pipe", "pipe"] });
+	const child = spawn(sh ? "/bin/sh" : m.cmd[0], sh ? ["-c", m.cmd[0]] : m.cmd.slice(1), { env: { ...process.env, ...m.req.env }, detached: true, stdio: ["ignore", "pipe", "pipe"] });
 	child.on("error", () => {});
 	if (!child.pid) return false;
 	Object.assign(m, { child, pgid: child.pid, born: stat(String(child.pid))[19] });

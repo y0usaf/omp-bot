@@ -289,11 +289,10 @@ function posted(answer) {
 	else lines.push(`posted seq ${answer.seq} id ${value(answer.id)} at hop ${answer.hop}`);
 	const woken = Array.isArray(answer.woken) ? answer.woken.map(value) : [];
 	const skipped = Array.isArray(answer.skipped) ? answer.skipped : [];
-	if (woken.length) lines.push(`woken: ${woken.join(", ")}`);
+	if (woken.length) lines.push(`woken: ${woken.join(", ")}${answer.held_ms ? `, in ${Math.ceil(answer.held_ms / 60000)} min: this chain is long, so its wakes are spaced out. Don't post it again` : ""}`);
 	for (const skip of skipped) lines.push(`not woken: ${value(skip?.bot) || "unknown"} (${value(skip?.reason) || "refused"})`);
 	if (answer.delivered === false && woken.length === 0 && !answer.replayed) {
-		if (answer.reason === "chain_cap") lines.push("nobody was woken: this chain hit its hop limit. The post is stored; say what matters to the user instead of retrying.");
-		else if (answer.reason === "chain_cycle") lines.push("nobody was woken: this reply repeats a wake cycle. The post is stored; don't retry the same cycle.");
+		if (answer.reason === "chain_cycle") lines.push("nobody was woken: this reply repeats a wake cycle. The post is stored; don't retry the same cycle.");
 		else lines.push("nobody woken (silent post)");
 	}
 	return withHint(lines, answer).join("\n");
@@ -371,7 +370,7 @@ async function lookup(topic, unit, signal, ctx) {
 }
 
 function stub(mentions) {
-	const lines = mentions.slice(0, 10).map(mention => `- ${value(mention.id)} from ${value(mention.author)} in ${value(mention.topic)} (hop ${Number(mention.hop) || 0})${mention.chain_cap ? ": this chain is at its hop limit, so a reply cannot wake anyone" : ""}`);
+	const lines = mentions.slice(0, 10).map(mention => `- ${value(mention.id)} from ${value(mention.author)} in ${value(mention.topic)} (hop ${Number(mention.hop) || 0})`);
 	if (mentions.length > 10) lines.push(`- and ${mentions.length - 10} more`);
 	return [
 		STUB,
@@ -591,9 +590,9 @@ function register(pi) {
 				if (Buffer.byteLength(topic) > 256) return badRequest("topic is longer than 256 bytes");
 				if (!body.trim()) return badRequest(`${boardCmd("post")} needs a body`);
 				if (Buffer.byteLength(body) > BODY_MAX) return badRequest(`body is ${Buffer.byteLength(body)} bytes; the board caps a post at ${BODY_MAX}`);
-				const routed = route(to);
-				const request: Record<string, unknown> = { op: "post", id, topic, to: routed.to, body };
 				const reply = value(params?.reply_to).trim() || (isSub ? "" : answering);
+				const routed = reply ? { to, notes: [] } : route(to);
+				const request: Record<string, unknown> = { op: "post", id, topic, to: routed.to, body };
 				if (reply) request.reply_to = reply;
 				rooted = isSub ? false : takeRoot() && mayRoot;
 				if (rooted) request.root = true;

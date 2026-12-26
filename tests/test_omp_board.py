@@ -388,10 +388,9 @@ class ChainTests(unittest.TestCase):
         capped = self.h.post("Bravo", topic=topic, to=["Delta"], body="cap")
         self.assertEqual(capped["chain"], chain)
         self.assertEqual(capped["hop"], 8)
-        self.assertFalse(capped["delivered"])
-        self.assertEqual(capped["woken"], [])
-        self.assertEqual(capped["skipped"], [{"bot": "Delta", "reason": "chain_cap"}])
-        self.assertEqual(capped["reason"], "chain_cap")
+        self.assertEqual(capped["woken"], ["Delta"])
+        self.assertGreater(capped["held_ms"], 59000)
+        self.assertNotIn(capped["seq"], [m["seq"] for m in self.h.wake("Delta", action="pull")["mentions"]])
 
     def test_default_cap_allows_distinct_replies_through_hop_fifteen(self):
         self.h.close()
@@ -403,9 +402,47 @@ class ChainTests(unittest.TestCase):
             posted = self.h.post(sender, topic=topic, to=[recipient], body=f"step {hop}", reply_to=prior["id"])
             self.assertEqual(posted["chain"], prior["chain"])
             self.assertEqual(posted["hop"], hop)
-            self.assertEqual(posted["woken"], [recipient] if hop < 16 else [])
-            self.assertEqual(posted.get("reason"), None if hop < 16 else "chain_cap")
+            self.assertEqual(posted["woken"], [recipient])
+            self.assertEqual("held_ms" in posted, hop == 16)
             prior = posted
+
+    def test_past_the_limit_every_wake_arrives_and_a_loop_slows_down(self):
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        from board import db, ulid
+        real, clock = ulid.now_ms, [1800000000000]
+        ulid.now_ms = lambda: clock[0]
+        try:
+            board = db.Board(os.path.join(self.h.tmp, "loop.db"), "testhost", bots=["Alpha", "Bravo"])
+            who = {name: {"bot": name, "read": ["*"], "write": ["*"], "may_root": True} for name in ("Alpha", "Bravo")}
+            sent = board.post(who["Alpha"], {"topic": "t/loop", "to": ["Bravo"], "body": "0", "root": True})
+            sender, other, times = "Bravo", "Alpha", []
+            for turn in range(1, 30):
+                while not (seen := board.wake_pull(who[sender], {})["mentions"]):
+                    clock[0] += 1000
+                board.wake_ack(who[sender], {"through": seen[-1]["seq"]})
+                times.append(clock[0])
+                sent = board.post(who[sender], {"topic": "t/loop", "to": [other], "body": str(turn), "reply_to": sent["id"]})
+                self.assertEqual(sent["woken"], [other])
+                sender, other = other, sender
+                if clock[0] - times[0] > 86400000:
+                    break
+            gaps = [b - a for a, b in zip(times, times[1:])]
+            self.assertEqual(gaps[:15], [0] * 15)
+            self.assertEqual([round(gap / 60000) for gap in gaps[15:20]], [1, 2, 4, 8, 16])
+            self.assertLess(len(times), 28)
+        finally:
+            ulid.now_ms = real
+
+    def test_a_direct_reply_skips_the_detour(self):
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        from board import db
+        board = db.Board(os.path.join(self.h.tmp, "via.db"), "testhost", via={"Alpha": "Zulu"})
+        def post(bot, body, to=(), reply_to=""):
+            return board.post({"bot": bot, "read": ["*"], "write": ["*"]}, {"topic": "t/relay", "to": list(to), "body": body, "reply_to": reply_to})
+        asked = post("Alpha", "ask", ["Bravo"])
+        self.assertEqual(post("Bravo", "new", ["Alpha"])["woken"], ["Zulu"])
+        self.assertEqual(post("Bravo", "answer", ["Alpha"], asked["id"])["woken"], ["Alpha"])
+        self.assertEqual(post("Bravo", "aside", ["Alpha"], post("Delta", "note")["id"])["woken"], ["Zulu"])
 
     def test_twelve_wakes_each_way_on_independent_branches(self):
         topic = "t/relay"
@@ -796,7 +833,7 @@ class WakeTests(unittest.TestCase):
         self.assertEqual(pull["max_seq"], second["seq"])
         self.assertEqual(pull["pending"], [first["seq"], second["seq"]])
         for mention in pull["mentions"]:
-            self.assertEqual(set(mention.keys()), {"seq", "id", "topic", "author", "hop", "chain_cap"})
+            self.assertEqual(set(mention.keys()), {"seq", "id", "topic", "author", "hop"})
             self.assertEqual(mention["author"], "Alpha")
             self.assertNotIn("body", mention)
 

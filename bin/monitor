@@ -13,7 +13,7 @@ const flag = (k: string) => args.includes(k);
 if (op === "start") {
 	const dash = args.indexOf("--");
 	if (dash < 0 || dash === args.length - 1) die(usage);
-	Object.assign(req, { cmd: args.slice(dash + 1), on: [], owner: env.OMP_BOT_NAME || env.USER || "anon" });
+	Object.assign(req, { cmd: args.slice(dash + 1), on: [], owner: env.OMP_BOT_NAME || env.USER || "anon", env: { PATH: env.PATH, NOISHE_BOT: env.NOISHE_BOT } });
 	for (let i = 0, o = args.slice(0, dash); i < o.length; i++) {
 		if (o[i] === "--once") req.once = true;
 		else if (o[i] === "--stream") delete req.every;

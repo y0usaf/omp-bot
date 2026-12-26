@@ -8,6 +8,7 @@ import threading
 from . import ulid
 
 HOPS_DEFAULT = 16
+HOLD_MS = 60000
 HOP_WINDOW_MS = 3600000
 ACKED_TTL_MS = 3600000
 UNACKED_TTL_MS = 86400000
@@ -335,8 +336,8 @@ class Board:
 
     def _pending(self, conn, bot):
         rows = conn.execute(
-            "SELECT seq FROM mentions WHERE bot = ? AND acked = 0 ORDER BY seq LIMIT ?",
-            (bot, PENDING_LIMIT),
+            "SELECT seq FROM mentions WHERE bot = ? AND acked = 0 AND at <= ? ORDER BY seq LIMIT ?",
+            (bot, ulid.now_ms(), PENDING_LIMIT),
         ).fetchall()
         return [row[0] for row in rows]
 
@@ -411,7 +412,7 @@ class Board:
             return name
         return hop
 
-    def _recipients(self, value, bot, topic):
+    def _recipients(self, value, bot, topic, answered=None):
         if value is None:
             return []
         if not isinstance(value, list):
@@ -422,7 +423,7 @@ class Board:
                 raise BoardError("bad_request", "recipient must be a name")
             if name == bot:
                 raise BoardError("bad_request", "self mention is not allowed")
-            target = self._route(name, bot)
+            target = name if name == answered else self._route(name, bot)
             if self.bots and target not in self.bots:
                 raise BoardError("bad_request", f"unknown recipient {target}")
             if not self._recipient_ok(target, topic):
@@ -458,9 +459,11 @@ class Board:
 
     def _wake(self, conn, seq, chain, hop, recipients, now, reply_to, bot, topic, body):
         if not recipients:
-            return [], []
+            return [], [], 0
+        at = now
         if hop >= self.hops:
-            return [], [{"bot": name, "reason": "chain_cap"} for name in recipients]
+            last = conn.execute("SELECT max(at) FROM mentions WHERE chain = ?", (chain,)).fetchone()[0]
+            at = max(now, int(last or 0) + (HOLD_MS << min(hop - self.hops, 30)))
         blocked = self._reply_cycles(conn, chain, hop, reply_to, bot, topic, body, recipients)
         woken = []
         skipped = []
@@ -470,10 +473,10 @@ class Board:
                 continue
             conn.execute(
                 "INSERT INTO mentions (bot, seq, chain, hop, at, acked) VALUES (?, ?, ?, ?, ?, 0)",
-                (name, seq, chain, hop, now),
+                (name, seq, chain, hop, at),
             )
             woken.append(name)
-        return woken, skipped
+        return woken, skipped, at - now
 
     def _audit(self, conn, bot, topic, body, now):
         chain_sender = self._chain_sender(conn, bot, now)
@@ -506,7 +509,8 @@ class Board:
         reply_to = req.get("reply_to") or ""
         if reply_to and not ulid.is_valid_ulid(reply_to):
             raise BoardError("bad_request", "reply_to must be a ULID")
-        recipients = self._recipients(req.get("to"), bot, topic)
+        answered = self.conn().execute("SELECT author FROM posts WHERE id = ?", (reply_to,)).fetchone()
+        recipients = self._recipients(req.get("to"), bot, topic, answered and answered[0])
         to_json = json.dumps(recipients)
         now = ulid.now_ms()
         with self._write() as conn:
@@ -574,7 +578,7 @@ class Board:
                     "INSERT INTO mentions (bot, seq, chain, hop, at, acked) VALUES (?, ?, ?, 0, ?, 1)",
                     (bot, seq, chain, now),
                 )
-            woken, skipped = self._wake(conn, seq, chain, hop, recipients, now, reply_to, bot, topic, body)
+            woken, skipped, held = self._wake(conn, seq, chain, hop, recipients, now, reply_to, bot, topic, body)
             pending = self._pending(conn, bot)
         response = {
             "ok": True,
@@ -586,6 +590,7 @@ class Board:
             "delivered": bool(woken),
             "woken": woken,
             "skipped": skipped,
+            "held_ms": held if woken else 0,
             "pending": pending,
         }
         if skipped and not woken:
@@ -834,16 +839,16 @@ class Board:
         conn = self.conn()
         limit = _clamp(req.get("limit"), 1, READ_LIMIT_MAX, 50)
         acl_sql, acl_params = _acl_sql(ident["read"], "p")
+        now = ulid.now_ms()
         rows = conn.execute(
             "SELECT m.seq, m.chain, m.hop, p.id, p.topic, p.author "
             "FROM mentions m JOIN posts p ON p.seq = m.seq "
-            "WHERE m.bot = ? AND m.acked = 0 AND " + acl_sql + " ORDER BY m.seq LIMIT ?",
-            [bot] + acl_params + [limit],
+            "WHERE m.bot = ? AND m.acked = 0 AND m.at <= ? AND " + acl_sql + " ORDER BY m.seq LIMIT ?",
+            [bot, now] + acl_params + [limit],
         ).fetchall()
-        now = ulid.now_ms()
         chain_sender = self._chain_sender(conn, bot, now)
         top = conn.execute(
-            "SELECT max(seq) FROM mentions WHERE bot = ? AND acked = 0", (bot,)
+            "SELECT max(seq) FROM mentions WHERE bot = ? AND acked = 0 AND at <= ?", (bot, now)
         ).fetchone()
         return {
             "ok": True,
@@ -854,7 +859,6 @@ class Board:
                     "topic": row["topic"],
                     "author": row["author"],
                     "hop": row["hop"],
-                    "chain_cap": row["hop"] + 1 >= self.hops,
                 }
                 for row in rows
             ],
@@ -874,7 +878,7 @@ class Board:
         if len(seqs) > MAX_ACK_SEQS:
             raise BoardError("bad_request", "too many seqs")
         clauses = []
-        params = [bot]
+        params = [bot, ulid.now_ms()]
         if seqs:
             numbers = [_seq(seq) for seq in seqs]
             clauses.append("seq IN (" + ",".join("?" for _ in numbers) + ")")
@@ -882,7 +886,7 @@ class Board:
         if through is not None:
             params.append(_seq(through))
             clauses.append("seq <= ?")
-        sql = "UPDATE mentions SET acked = 1 WHERE bot = ? AND acked = 0 AND (" + " OR ".join(clauses) + ")"
+        sql = "UPDATE mentions SET acked = 1 WHERE bot = ? AND acked = 0 AND at <= ? AND (" + " OR ".join(clauses) + ")"
         with self._write() as conn:
             acked = conn.execute(sql, params).rowcount
             pending = conn.execute(

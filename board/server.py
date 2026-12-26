@@ -17,7 +17,7 @@ MAX_CONNS = 256
 MAX_CONNS_PER_BOT = 16
 PRUNE_INTERVAL = 60.0
 MAX_INT = 1 << 62
-POST_REASONS = ("chain_cap", "chain_cycle")
+POST_REASONS = ("chain_cycle",)
 CLAIM_KEYS = ("topic", "unit", "holder", "epoch", "lease_until", "done", "mine")
 
 
@@ -304,6 +304,8 @@ class Server:
             "skipped": list(result.get("skipped") or []),
             "delivered": bool(result.get("delivered")),
         }
+        if result.get("held_ms"):
+            reply["held_ms"] = result["held_ms"]
         if not reply["woken"] and result.get("reason") in POST_REASONS:
             reply["reason"] = result["reason"]
         if result.get("replayed"):
