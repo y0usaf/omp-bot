@@ -427,6 +427,11 @@ const liveId = (idStr: string) => {
 	return Number.isInteger(n) && n > 0 && !!id && id === boot() && !!start && start === started(n) ? n : 0;
 };
 const live = (h: string) => liveId(read(join(h, "pid")));
+const bootedMs = () => Number(/^btime (\d+)/m.exec(read("/proc/stat"))?.[1] || 0) * 1000;
+const onOtherMachine = (h: string, startedMs: number) => {
+	const id = read(join(h, "pid")).split(" ")[1];
+	return !!id && id !== boot() && startedMs > bootedMs();
+};
 const liveChild = (h: string) => liveId(readStatus(h)?.child_pid || "");
 
 const killSafe = (pid: number, sig: NodeJS.Signals) => {
@@ -2280,6 +2285,7 @@ if (cmd === "start") {
 			const nowMs = Date.now();
 			const spec = readJson<JobSpec>(join(h, "job.json"));
 			const startedMs = Date.parse(st.started_at || "");
+			if (onOtherMachine(h, startedMs)) continue;
 			const wrapperPid = live(h);
 			const childPid = liveChild(h);
 			const maxTime = spec?.max_time || 900;

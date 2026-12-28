@@ -210,6 +210,22 @@ class HelperWatchdogTest(unittest.TestCase):
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertEqual(len(self.wake_texts()), 1)
 
+    def test_job_of_another_machine_is_left_alone(self):
+        with open("/proc/uptime", encoding="utf-8") as fh:
+            uptime = float(fh.read().split()[0])
+        states = {}
+        for name, ago in (("since-boot", 90), ("before-boot", uptime + 600)):
+            job = self.make_job(name, self.spawn_wrapper(), 86400 * 365, ago)
+            with open(os.path.join(job, "pid"), "w", encoding="utf-8") as fh:
+                fh.write("4242 00000000-0000-0000-0000-000000000000 777")
+            states[name] = job
+        run = subprocess.run([HELPER, "watchdog", "--all-bots"], env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        for name, want in (("since-boot", "running"), ("before-boot", "lost")):
+            with open(os.path.join(states[name], "status.json"), encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh)["state"], want, name)
+        self.assertFalse(os.path.exists(os.path.join(states["since-boot"], "rc")))
+
     def test_daemon_spawns_helper_cleanly_over_unix_socket(self):
         sock = os.path.join(self.root, "helperd.sock")
         fake_omp = os.path.join(self.root, "fake-omp")
