@@ -249,7 +249,7 @@ printf '%s\n' '{"type":"agent_end","messages":[]}'
         self.assertIn("BLOCKED (state=timeout", text)
         self.assertIn("dirty", text)
 
-    def test_timeout_classes_set_deadlines_and_reject_invalid_flags(self):
+    def test_time_limit_only_when_asked_and_invalid_flags_are_refused(self):
         root = tempfile.mkdtemp(prefix="omp-helper-classes-")
         self.addCleanup(shutil.rmtree, root, True)
         for sub in ("state", "home", "work", "bin"):
@@ -262,7 +262,7 @@ printf '%s\n' '{"type":"agent_end","messages":[]}'
                "XDG_RUNTIME_DIR": os.path.join(root, "home"), "OMP_HELPER_BIN": omp, "FAKE_OMP_OUT": os.path.join(root, "seen")}
         work = os.path.join(root, "work")
         jobs_dir = os.path.join(root, "state", "bots", "Test", "helper-jobs")
-        for name, flag, want in (("mech", "--class mechanical", 300), ("deep", "--class deep", 1500), ("explicit", "--class deep --timeout 45", 45)):
+        for name, flag, want in (("none", "", 0), ("explicit", "--timeout 45", 45), ("long", "--max-time 100000", 100000)):
             subprocess.run(
                 [BUN, HELPER, "--bot", "Test", "start", "--read-only", "--cwd", work] + flag.split() + [name, "say hi"],
                 env=env, cwd=work, check=True, capture_output=True, timeout=60,
@@ -270,7 +270,7 @@ printf '%s\n' '{"type":"agent_end","messages":[]}'
             with open(os.path.join(jobs_dir, name, "job.json"), encoding="utf-8") as fh:
                 self.assertEqual(json.load(fh)["max_time"], want)
         bad_class = subprocess.run(
-            [BUN, HELPER, "--bot", "Test", "start", "--class", "bogus", "--read-only", "--cwd", work, "bad", "say hi"],
+            [BUN, HELPER, "--bot", "Test", "start", "--class", "deep", "--read-only", "--cwd", work, "bad", "say hi"],
             env=env, cwd=work, capture_output=True, text=True, timeout=30,
         )
         self.assertNotEqual(bad_class.returncode, 0)

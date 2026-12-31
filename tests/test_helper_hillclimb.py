@@ -175,7 +175,7 @@ printf '%s\n' '{"type":"agent_end","messages":[]}'
         self.assertIn("proof/done.lean", rd["salvage_files"])
         self.assertFalse(rd["promotable"])
 
-    def test_spin_detector_fails_fast_and_salvages(self):
+    def test_repeated_errors_and_silence_tell_the_starter_and_do_not_kill(self):
         repo = self.repo()
         self.write_omp("""#!/bin/sh
 echo spin-dirty > spin-untracked.txt
@@ -185,22 +185,16 @@ while [ $i -lt 30 ]; do
   printf '%s\n' '{"type":"tool_execution_end","toolName":"bash","isError":true,"args":{"command":"false"}}'
   i=$((i+1))
 done
-sleep 20
+sleep 3
+printf '%s\n' '{"type":"agent_end","messages":[]}'
 """)
-        started = time.time()
-        self.run_helper(["start", "--worktree", repo, "--timeout", "30", "--spin-limit", "3", "s1", "spin-loop"], check=True)
-        st = self.wait_terminal("s1", timeout=15)
-        elapsed = time.time() - started
-        self.assertLess(elapsed, 10)
-        self.assertEqual(st["state"], "failed")
-        r = self.read_receipt("s1")
-        self.assertEqual(r["state"], "failed")
-        self.assertFalse(r["promotable"])
-        self.assertTrue(any(x.startswith("spin_detected:repeated_tool_error") for x in r["block_reasons"]), r["block_reasons"])
-        self.assertEqual(r["spin"]["failures"], 3)
-        self.assertEqual(r["spin"]["identical"], 3)
-        self.assertEqual(r["salvage_ref"], "refs/salvage/s1")
-        self.assertIn("spin-untracked.txt", r["salvage_files"])
+        self.run_helper(["start", "--worktree", repo, "--spin-limit", "3", "--stall-timeout", "1", "s1", "spin-loop"], check=True)
+        self.wait_terminal("s1", timeout=20)
+        self.assertEqual(self.read_receipt("s1")["state"], "done")
+        told = [t for t in self.wake_texts() if "It is still running" in t]
+        self.assertEqual(len(told), 2, told)
+        self.assertIn("same tool error 3 times", told[0])
+        self.assertIn("printed nothing for 1s", told[1])
 
     def test_gate(self):
         repo = self.repo()
@@ -286,6 +280,21 @@ printf '%s\n' '{"type":"agent_end","messages":[]}'
         old = time.time() - started_ago
         os.utime(out, (old, old))
         return job_dir
+
+    def test_watchdog_leaves_a_job_without_a_time_limit_alone(self):
+        wrapper, child = self.spawn_sleep_wrapper(), self.spawn_sleep_wrapper()
+        job_dir = self.make_job("unlimited", wrapper, max_time=0, started_ago=100000)
+        path = os.path.join(job_dir, "status.json")
+        with open(path, encoding="utf-8") as fh:
+            status = json.load(fh)
+        status["child_pid"] = identity(child.pid)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(status, fh)
+        res = self.run_helper(["watchdog", "--grace", "0", "--json"], timeout=30)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout), [])
+        self.assertIsNone(wrapper.poll())
+        self.assertIsNone(child.poll())
 
     def test_wake_atomic_dedup_and_swarm_broken_suppression(self):
         proc = self.spawn_sleep_wrapper()

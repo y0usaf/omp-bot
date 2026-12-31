@@ -54,8 +54,6 @@ interface CheckReceipt {
 	artifact?: string;
 }
 
-interface SpinInfo { detail: string; failures: number; identical: number; last_event?: string }
-
 interface WorkerReceipt {
 	name: string;
 	swarm?: string;
@@ -80,7 +78,6 @@ interface WorkerReceipt {
 	salvage_patch?: string;
 	salvage_stat?: string;
 	salvage_files?: string[];
-	spin?: SpinInfo;
 	commit?: boolean;
 	usage: UsageSummary;
 	out: string;
@@ -170,6 +167,7 @@ const removed = new Map([
 	["--score-dir", ""],
 	["--max-diff-lines", "; count the lines in a --gate command"],
 	["--resume-from", "; apply the salvage.patch named in the receipt of the job yourself"],
+	["--class", "; a helper runs until done, pass --timeout SEC only when the job needs a time limit"],
 ]);
 const refuseRemoved = (arg: string) => {
 	if (removed.has(arg)) fail(`${arg} was removed${removed.get(arg)}`);
@@ -548,7 +546,6 @@ const writeReceipt = (
 	st: JobStatus,
 	checkInfo?: CheckReceipt,
 	extraReasons?: string[],
-	extraFields?: Partial<WorkerReceipt>,
 ): WorkerReceipt => {
 	const receiptPath = join(h, "receipt.json");
 	const job = readJson<JobSpec>(join(h, "job.json"));
@@ -621,7 +618,6 @@ const writeReceipt = (
 		...(checkInfo ? { check: checkInfo } : {}),
 		...(salvage?.salvage_ref ? { salvage_ref: salvage.salvage_ref } : {}),
 		...(salvage ? { salvage_patch: salvage.salvage_patch, salvage_stat: salvage.salvage_stat, salvage_files: salvage.salvage_files } : {}),
-		...extraFields,
 		usage: st.usage || emptyUsage(),
 		out: join(h, "out"),
 		...(st.summary ? { summary: st.summary } : {}),
@@ -1065,9 +1061,8 @@ if (cmd === "start") {
 	let checkCmd = "";
 	let checkRoundsExplicit: number | undefined;
 	let checkTimeout = 300;
-	let maxTime = 3600;
+	let maxTime = 0;
 	let stallTimeout = 600;
-	let timeoutClass = "";
 	let timeoutExplicit: number | undefined;
 	let gateUsed = false;
 	let spinLimit = defaultSpinLimit;
@@ -1089,7 +1084,6 @@ if (cmd === "start") {
 		"--spin-limit",
 		"--max-time",
 		"--stall-timeout",
-		"--class",
 		"--timeout",
 	]);
 	const boolFlags = new Set(["--force", "--read-only"]);
@@ -1131,14 +1125,11 @@ if (cmd === "start") {
 				} else if (flag === "--gate-rounds") checkRoundsExplicit = parseIntClamped(val, "--gate-rounds", 0, 5);
 				else if (flag === "--spin-limit") spinLimit = parseIntClamped(val, "--spin-limit", 0, 1000);
 				else if (flag === "--check-timeout") checkTimeout = parseIntClamped(val, "--check-timeout", 10, 3600);
-				else if (flag === "--max-time") maxTime = parseIntClamped(val, "--max-time", 30, 28800);
+				else if (flag === "--max-time") maxTime = parseIntClamped(val, "--max-time", 30, 2_000_000);
 				else if (flag === "--stall-timeout") stallTimeout = parseIntClamped(val, "--stall-timeout", 0, 28800);
-				else if (flag === "--class") {
-					if (val !== "mechanical" && val !== "deep") fail(`--class must be mechanical or deep (got "${val}")`);
-					timeoutClass = val;
-				} else if (flag === "--timeout") {
+				else if (flag === "--timeout") {
 					if (!/^\d+$/.test(val.trim()) || Number(val) <= 0) fail(`--timeout requires a positive integer (got "${val}")`);
-					timeoutExplicit = parseIntClamped(val, "--timeout", 1, 28800);
+					timeoutExplicit = parseIntClamped(val, "--timeout", 1, 2_000_000);
 				}
 				continue;
 			}
@@ -1158,8 +1149,6 @@ if (cmd === "start") {
 	const requestedModel = (process.env.OMP_BOT_HELPER_MODEL || "").trim();
 	if (isWorkDomain(bot, jobDomain) && isStencilModel(requestedModel)) fail(`domain work / CU-Bot may not use stencil model "${requestedModel}"`);
 	if (timeoutExplicit !== undefined) maxTime = timeoutExplicit;
-	else if (timeoutClass === "mechanical") maxTime = 300;
-	else if (timeoutClass === "deep") maxTime = 1500;
 	const h = at(name);
 	if (live(h) || liveChild(h)) fail(`${name} is already active or locked; refusing to start a duplicate`);
 	mkdirSync(home, { recursive: true });
@@ -1321,7 +1310,7 @@ if (cmd === "start") {
 		}
 	};
 
-	let deadlineMs = performance.now() + job.max_time * 1000;
+	let deadlineMs = job.max_time > 0 ? performance.now() + job.max_time * 1000 : Number.POSITIVE_INFINITY;
 	const remainingMs = () => Math.max(0, deadlineMs - performance.now());
 	const gateReserveMs = Math.min(120000, Math.max(2000, Math.floor(job.max_time * 150)), Math.floor(job.max_time * 1000 * 0.25));
 	const spinLimitForJob = () => (typeof job.spin_limit === "number" ? job.spin_limit : defaultSpinLimit);
@@ -1343,7 +1332,14 @@ if (cmd === "start") {
 	const totalUsage = emptyUsage();
 	let lastCheckReceipt: CheckReceipt | undefined;
 	const runtimeReasons: string[] = [];
-	let spinReceipt: SpinInfo | undefined;
+	const tellStarter = (what: string) => {
+		const how = `It is still running: \`omp-bot-helper tail ${name}\` shows it, \`omp-bot-helper kill ${name}\` stops it.`;
+		try {
+			note(dir, `Helper ${name} ${what}. ${how} Task: ${job.task.slice(0, 300)}`, 1, true);
+		} catch (err) {
+			console.error(`omp-bot-helper: could not tell the starter: ${err instanceof Error ? err.message : String(err)}`);
+		}
+	};
 
 	const signalChild = (pgid: number) => {
 		if (pgid <= 0) return;
@@ -1392,7 +1388,7 @@ if (cmd === "start") {
 			finished_at: new Date().toISOString(),
 		});
 		writeFileSync(join(h, "rc"), rcVal);
-		writeReceipt(h, st, lastCheckReceipt, runtimeReasons.length ? runtimeReasons : undefined, spinReceipt ? { spin: spinReceipt } : undefined);
+		writeReceipt(h, st, lastCheckReceipt, runtimeReasons.length ? runtimeReasons : undefined);
 		report(h);
 		writeSwarmStatus(dir);
 	};
@@ -1526,12 +1522,9 @@ if (cmd === "start") {
 		code: number;
 		signal: NodeJS.Signals | null;
 		timedOut: boolean;
-		stalled: boolean;
-		stallReason?: string;
-		spin?: SpinInfo;
 		error?: string;
 	}> => {
-		if (stopping) return Promise.resolve({ code: 143, signal: "SIGTERM", timedOut: false, stalled: false });
+		if (stopping) return Promise.resolve({ code: 143, signal: "SIGTERM", timedOut: false });
 		return new Promise(resolveRun => {
 			let child: ChildProcess;
 			try {
@@ -1542,7 +1535,7 @@ if (cmd === "start") {
 					stdio: ["ignore", "pipe", "pipe"],
 				});
 			} catch (err) {
-				resolveRun({ code: 127, signal: null, timedOut: false, stalled: false, error: String(err) });
+				resolveRun({ code: 127, signal: null, timedOut: false, error: String(err) });
 				return;
 			}
 
@@ -1565,10 +1558,7 @@ if (cmd === "start") {
 			let latestAssistantText = "";
 			let wrotePassHeader = false;
 			let timedOut = false;
-			let stalled = false;
-			let stallReason: string | undefined;
-			let spinInfo: SpinInfo | undefined;
-			let lastToolKey = "", errStreak = 0, sameErrKey = "", sameErrCount = 0;
+			let lastToolKey = "", errStreak = 0, sameErrKey = "", sameErrCount = 0, toldErrors = false;
 			let exited = false;
 			let exitCode: number | null = null;
 			let exitSignal: NodeJS.Signals | null = null;
@@ -1576,7 +1566,6 @@ if (cmd === "start") {
 			let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
 			let timeoutEscalation: ReturnType<typeof setTimeout> | null = null;
 			let stallTimer: ReturnType<typeof setTimeout> | null = null;
-			let stallEscalation: ReturnType<typeof setTimeout> | null = null;
 			let closeGuard: ReturnType<typeof setTimeout> | null = null;
 			let endAt = performance.now() + Math.max(1, opts.timeoutMs);
 			let heldUntil = 0;
@@ -1613,12 +1602,11 @@ if (cmd === "start") {
 				else try { s = JSON.stringify(raw); } catch { s = String(raw); }
 				return `${tool}:${s}`;
 			};
-			const tripSpin = (detail: string) => {
-				if (spinInfo || exited || settled) return;
-				spinInfo = { detail, failures: errStreak, identical: sameErrCount, last_event: lastEvent || undefined };
-				logLine(`spin detected: ${detail}`);
-				noteEvent(`spin detected: ${detail}`, true, true);
-				if (pgid > 0) { killSafe(-pgid, "SIGTERM"); stallEscalation = sigkill(pgid); }
+			const tellErrors = (what: string) => {
+				if (toldErrors || exited || settled) return;
+				toldErrors = true;
+				noteEvent(what, true, true);
+				tellStarter(what);
 			};
 
 			const handleLine = (raw: string) => {
@@ -1644,12 +1632,13 @@ if (cmd === "start") {
 									errStreak += 1;
 									sameErrCount = key === sameErrKey ? sameErrCount + 1 : 1;
 									sameErrKey = key;
-									if (opts.spinLimit > 0 && sameErrCount >= opts.spinLimit) tripSpin(`repeated_tool_error:${key.slice(0, 100)}:${sameErrCount}`);
-									else if (opts.spinLimit > 0 && errStreak >= Math.max(10, opts.spinLimit + 4)) tripSpin(`tool_error_streak:${errStreak}:${key.slice(0, 100)}`);
+									if (opts.spinLimit > 0 && sameErrCount >= opts.spinLimit) tellErrors(`has had the same tool error ${sameErrCount} times in a row (${key.slice(0, 100)})`);
+									else if (opts.spinLimit > 0 && errStreak >= Math.max(10, opts.spinLimit + 4)) tellErrors(`has had ${errStreak} tool errors in a row (last: ${key.slice(0, 100)})`);
 								} else {
 									errStreak = 0;
 									sameErrKey = "";
 									sameErrCount = 0;
+									toldErrors = false;
 								}
 								noteEvent(`tool end: ${String(obj.toolName || "?")}${isErr ? " (error)" : ""}`, true, true);
 							} else if (t === "message_end") {
@@ -1707,6 +1696,7 @@ if (cmd === "start") {
 
 			const armTimeout = () => {
 				if (timeoutTimer) clearTimeout(timeoutTimer);
+				if (!Number.isFinite(endAt)) return;
 				timeoutTimer = setTimeout(() => {
 					if (exited || settled) return;
 					timedOut = true;
@@ -1724,15 +1714,10 @@ if (cmd === "start") {
 				if (stallTimer) clearTimeout(stallTimer);
 				stallTimer = setTimeout(() => {
 					if (exited || settled) return;
-					stalled = true;
-					timedOut = true;
 					const secs = Math.max(1, Math.round(opts.stallTimeoutMs / 1000));
-					stallReason = `Stalled for ${secs}s with no output${lastEvent ? ` (last: ${lastEvent})` : ""}`;
-					logLine(stallReason);
-					if (pgid > 0) {
-						killSafe(-pgid, "SIGTERM");
-						stallEscalation = sigkill(pgid);
-					}
+					const what = `has printed nothing for ${secs}s${lastEvent ? ` (last: ${lastEvent})` : ""}`;
+					logLine(what);
+					tellStarter(what);
 				}, opts.stallTimeoutMs + Math.max(0, heldUntil - performance.now()));
 				stallTimer.unref();
 			};
@@ -1741,7 +1726,6 @@ if (cmd === "start") {
 				if (timeoutTimer) clearTimeout(timeoutTimer);
 				if (timeoutEscalation) clearTimeout(timeoutEscalation);
 				if (stallTimer) clearTimeout(stallTimer);
-				if (stallEscalation) clearTimeout(stallEscalation);
 				if (closeGuard) clearTimeout(closeGuard);
 				if (signalEscalationTimer) {
 					clearTimeout(signalEscalationTimer);
@@ -1764,8 +1748,8 @@ if (cmd === "start") {
 				if (pgid > 0) killSafe(-pgid, "SIGKILL");
 				activeChildPgid = 0;
 				saveStatus({ child_pid: "" });
-				if (errMsg) resolveRun({ code: 127, signal: null, timedOut, stalled, stallReason, ...(spinInfo ? { spin: spinInfo } : {}), error: errMsg });
-				else resolveRun({ code: exitCode ?? (exitSignal ? 1 : 0), signal: exitSignal, timedOut, stalled, stallReason, ...(spinInfo ? { spin: spinInfo } : {}) });
+				if (errMsg) resolveRun({ code: 127, signal: null, timedOut, error: errMsg });
+				else resolveRun({ code: exitCode ?? (exitSignal ? 1 : 0), signal: exitSignal, timedOut });
 			};
 
 			child.stdout?.on("data", (chunk: Buffer) => {
@@ -1866,7 +1850,7 @@ if (cmd === "start") {
 		});
 	};
 
-	const runCheckLoop = async (): Promise<{ status: "passed"; checkFile: string } | { status: "killed" } | { status: "timeout"; summary?: string } | { status: "omp_failed"; code: number } | { status: "spin_failed"; spin: SpinInfo } | { status: "check_failed"; summary: string }> => {
+	const runCheckLoop = async (): Promise<{ status: "passed"; checkFile: string } | { status: "killed" } | { status: "timeout" } | { status: "omp_failed"; code: number } | { status: "check_failed"; summary: string }> => {
 		const block = (summary: string, output: string) => {
 			runtimeReasons.push("gate_failed");
 			appendFileSync(join(h, "out"), `\n=== ${summary} ===\n${tailText(output, 4000) || "(no output)"}\n`);
@@ -1916,8 +1900,7 @@ if (cmd === "start") {
 			].join("\n");
 			const fixRes = await runOmpPass(fixPrompt, `check-fix ${st.check_rounds}`, Math.max(1, budget));
 			if (stopping) return { status: "killed" };
-			if (fixRes.spin) return { status: "spin_failed", spin: fixRes.spin };
-			if (fixRes.timedOut && remainingMs() <= 0) return { status: "timeout", summary: fixRes.stallReason };
+			if (fixRes.timedOut && remainingMs() <= 0) return { status: "timeout" };
 			if (!fixRes.timedOut && fixRes.code !== 0) return { status: "omp_failed", code: fixRes.code || 1 };
 		}
 	};
@@ -1941,14 +1924,8 @@ if (cmd === "start") {
 			finalize("killed", "killed");
 			process.exit(0);
 		}
-		if (initRes.spin) {
-			spinReceipt = initRes.spin;
-			runtimeReasons.push(`spin_detected:${initRes.spin.detail}`);
-			finalize("failed", "1", { summary: `spin detected: ${initRes.spin.detail}` });
-			process.exit(0);
-		}
 		if (initRes.timedOut || remainingMs() <= 0) {
-			finalize("timeout", "124", { summary: initRes.stallReason || `Exceeded --max-time ${job.max_time}s` });
+			finalize("timeout", "124", { summary: `Exceeded --max-time ${job.max_time}s` });
 			process.exit(0);
 		}
 		if (initRes.code !== 0) {
@@ -1964,18 +1941,12 @@ if (cmd === "start") {
 				process.exit(0);
 			}
 			if (cr.status === "timeout") {
-				finalize("timeout", "124", { summary: cr.summary || `Exceeded --max-time ${job.max_time}s` });
+				finalize("timeout", "124", { summary: `Exceeded --max-time ${job.max_time}s` });
 				process.exit(0);
 			}
 			if (cr.status === "omp_failed") {
 				const rcStr = String(cr.code || 1);
 				finalize("failed", rcStr, { summary: `omp fix pass exited ${rcStr}` });
-				process.exit(0);
-			}
-			if (cr.status === "spin_failed") {
-				spinReceipt = cr.spin;
-				runtimeReasons.push(`spin_detected:${cr.spin.detail}`);
-				finalize("failed", "1", { summary: `spin detected: ${cr.spin.detail}` });
 				process.exit(0);
 			}
 			if (cr.status === "check_failed") {
@@ -2019,12 +1990,10 @@ if (cmd === "start") {
 		"--spin-limit",
 		"--max-time",
 		"--stall-timeout",
-		"--class",
 		"--timeout",
 	]);
-	let budgetSec = 3600;
+	let budgetSec = 0;
 	let timeoutSec = 0;
-	let jobClass = "";
 	let idleWaitSec = 0;
 	let model = "";
 	let review = true;
@@ -2068,7 +2037,6 @@ if (cmd === "start") {
 				const secs = Number.parseInt(val, 10);
 				if (flag === "--max-time" && secs > 0) budgetSec = secs;
 				else if (flag === "--timeout" && secs > 0) timeoutSec = secs;
-				else if (flag === "--class") jobClass = val;
 			}
 			continue;
 		}
@@ -2079,9 +2047,7 @@ if (cmd === "start") {
 	if (!topicAllowedForDomain(domain, topic)) fail(`domain ${domain} may not claim tasks on topic ${topic}`);
 	if (!maxTasksSet) fail("swarm requires --max-tasks N");
 	if (timeoutSec) budgetSec = timeoutSec;
-	else if (jobClass === "mechanical") budgetSec = 300;
-	else if (jobClass === "deep") budgetSec = 1500;
-	const jobWaitSec = budgetSec + 120;
+	const jobWaitSec = budgetSec ? budgetSec + 120 : Number.POSITIVE_INFINITY;
 	const peerEnv: Record<string, string | undefined> = { ...process.env, OMP_BOT_STATE: STATE, OMP_BOT_HELPER_DOMAIN: domain };
 	const inherited = (process.env.OMP_BOT_HELPER_MODEL || "").trim() || /modelRoles"?\s*:\s*\{?[^}]*?\bdefault"?\s*:\s*"?([^",}\s]+)/.exec(read(join(homedir(), ".omp", "agent", "config.yml")))?.[1] || "";
 	if (model) {
@@ -2145,8 +2111,8 @@ if (cmd === "start") {
 			const taskId = String(picked.id);
 			const jobName = `swarm-${process.pid}-${completed + 1}`;
 			const taskBody = String(picked.body).trim();
-			const budgetNote = `[budget] Hard limit ${budgetSec}s. At ${Math.floor(budgetSec * 0.75)}s wrap up: commit/flush deliverables and report before SIGTERM.`;
-			const startRes = spawnSync(process.execPath, [resolve(process.argv[1]), "--bot", bot, "start", ...passthrough, jobName, `${taskBody}\n\n${budgetNote}`], {
+			const budgetNote = budgetSec ? `\n\n[budget] Hard limit ${budgetSec}s. At ${Math.floor(budgetSec * 0.75)}s wrap up: commit/flush deliverables and report before SIGTERM.` : "";
+			const startRes = spawnSync(process.execPath, [resolve(process.argv[1]), "--bot", bot, "start", ...passthrough, jobName, `${taskBody}${budgetNote}`], {
 				cwd: process.cwd(),
 				env: peerEnv,
 				encoding: "utf8",
@@ -2155,6 +2121,7 @@ if (cmd === "start") {
 			const jh = join(home, jobName);
 			const waitDeadline = Date.now() + jobWaitSec * 1000;
 			let lastRenew = Date.now();
+			let aliveAt = Date.now();
 			let receipt: WorkerReceipt | undefined;
 			while (Date.now() < waitDeadline + (readStatus(jh)?.held_ms ?? 0)) {
 				const st = readStatus(jh);
@@ -2162,6 +2129,8 @@ if (cmd === "start") {
 					receipt = readJson<WorkerReceipt>(join(jh, "receipt.json"));
 					break;
 				}
+				if (live(jh)) aliveAt = Date.now();
+				else if (Date.now() - aliveAt > 10000) break;
 				if (Date.now() - lastRenew > 30000) {
 					try {
 						const renewed = await boardCall({ op: "claim", topic, unit: pickedUnit, holder_id: holder, epoch: pickedEpoch, ttl_ms: 600000 });
@@ -2288,8 +2257,8 @@ if (cmd === "start") {
 			if (onOtherMachine(h, startedMs)) continue;
 			const wrapperPid = live(h);
 			const childPid = liveChild(h);
-			const maxTime = spec?.max_time || 900;
-			if (!isTerminal(st.state) && Number.isFinite(startedMs) && startedMs + (maxTime + grace) * 1000 < nowMs) {
+			const maxTime = spec?.max_time || 0;
+			if (maxTime > 0 && !isTerminal(st.state) && Number.isFinite(startedMs) && startedMs + (maxTime + grace) * 1000 < nowMs) {
 				await killPids([wrapperPid, childPid]);
 				results.push(markReaped(botDir, h, name, st, "timeout", "124", "deadline_exceeded"));
 				continue;
